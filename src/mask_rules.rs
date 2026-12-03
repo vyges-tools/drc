@@ -39,7 +39,7 @@
 //!   outward from the edge, widened by `ext` on each side; any shape of the target in the open
 //!   window violates. The target is L itself, the layer `to=`, or (`toeol`, `toeol=L2`) another line end of
 //!   L (of L2) facing it, itself widened by `ext`. `lenlt` / `lenge` keep only line ends shorter than /
-//!   at least that long.
+//!   at least that long; with `toeol` both ends of the pair must be in that band.
 //! - `oddcycle A B d`: the shapes of A and B (each polygon a node; a polygon of A overlapping
 //!   one of B is a stitch, not a constraint) joined wherever two are closer than `d`; an odd
 //!   cycle cannot be two-coloured by any assignment. Each odd cycle found is one result.
@@ -1216,10 +1216,8 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
                 let m = &merged[layer];
-                let ends: Vec<Edge> = line_ends(m, *eol_max, *adj_min)
-                    .into_iter()
-                    .filter(|e| len_lt.is_none_or(|v| e.len() < v) && len_ge.is_none_or(|v| e.len() >= v))
-                    .collect();
+                let in_band = |e: &Edge| len_lt.is_none_or(|v| e.len() < v) && len_ge.is_none_or(|v| e.len() >= v);
+                let ends: Vec<Edge> = line_ends(m, *eol_max, *adj_min).into_iter().filter(in_band).collect();
                 let mut found = Vec::new();
                 match to {
                     EolTarget::SameLayer | EolTarget::Layer(_) => {
@@ -1241,7 +1239,8 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                         }
                     }
                     EolTarget::LineEnd(other) => {
-                        let all = line_ends(other.map_or(m, |l| &merged[&l]), *eol_max, *adj_min);
+                        // both ends of the pair are line ends of the rule, so the length band holds for both
+                        let all: Vec<Edge> = line_ends(other.map_or(m, |l| &merged[&l]), *eol_max, *adj_min).into_iter().filter(in_band).collect();
                         let mut seen = BTreeSet::new();
                         for e in &ends {
                             let w = eol_window(e, *d, *ext);
@@ -2437,6 +2436,22 @@ mod tests {
         // a stitched wire (1/1 and 1/2 overlapping) between two shapes: no cycle through it
         let st = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 90, 0, 200, 30), bx(1, 1, 50, 80, 150, 110)];
         assert_eq!(count(r, st), 0);
+    }
+
+    /// Rule (eol toeol with a length band): the space between two facing edges, each convex at both
+    /// ends and each longer than the lower bound and no longer than the upper one. An edge outside
+    /// the band on either side is no case, whichever of the two comes first.
+    #[test]
+    fn a_length_band_holds_for_both_facing_line_ends() {
+        let r = "eol E 1/1 85 eolmax=130 lenge=111 toeol";
+        let pair = |h1: i32, h2: i32, gap: i32| vec![bx(1, 1, 0, 0, 500, h1), bx(1, 1, 500 + gap, 0, 1000 + gap, h2)];
+        assert_eq!(count(r, pair(120, 120, 80)), 1);
+        assert_eq!(count(r, pair(120, 120, 85)), 0, "at the value is legal");
+        assert_eq!((count(r, pair(111, 130, 84)), count(r, pair(110, 120, 80)), count(r, pair(120, 110, 80))), (1, 0, 0), "lower bound, either side");
+        assert_eq!((count(r, pair(131, 120, 80)), count(r, pair(120, 131, 80))), (0, 0), "upper bound, either side");
+        // side to side only: no shared run, no case
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 120), bx(1, 1, 580, 120, 1000, 240)]), 0);
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 120), bx(1, 1, 580, 119, 1000, 239)]), 1);
     }
 
     /// Rule (stitch): each place the two masks overlap or abut is one result; apart, none.
