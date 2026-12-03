@@ -22,6 +22,7 @@
 //! rectangle   R.RECT        20/3+20/4
 //! size        R.SIZE        20/3 20/4 300 200
 //! widespace   R.WIDE        20/0 20/1 20/2 120 50                    [to=W] [run=R]
+//! endside     R.ENDSIDE     20/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -87,6 +88,11 @@
 //!   inclusive) each face B no more than `s` away, and whose sides face A again `dlo`..`dhi`
 //!   away (inclusive). Every measurement is side to side with a shared run of at least `run`;
 //!   the measured parts of each edge are merged before the next step.
+//! - `endside L d`: a line end (`eolmax`, `adjmin` as in `eol`) facing, closer than `d`, the side of
+//!   a part of L narrower than `narrow` (a side is any edge that is not itself a line end under
+//!   `sideeol` / `sideadj`), while the first `depth` of its own two sides face L at `lo` up to but
+//!   not including `hi`, in more than one place. Facing is side to side, each of the two edges
+//!   widened by `ext` at both ends. One result per line end.
 //! - `rectangle L...`: a merged polygon (of the union) that is not a rectangle.
 //! - `size L... w h`: a merged polygon that is not a `w` by `h` rectangle, either way round.
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
@@ -166,7 +172,23 @@ pub enum Kind {
     /// A wire of `a` `wlo`..`whi` wide with `b` no more than `s` away on both sides, whose sides
     /// face `a` again `dlo`..`dhi` away; each step side to side over a run of at least `run`.
     Sandwich { a: Layer, b: Layer, wlo: i64, whi: i64, s: i64, run: i64, dlo: i64, dhi: i64 },
+    /// A line end facing the side of a narrow part, its own two sides facing metal in a band.
+    EndSide { layer: Layer, d: i64, p: EndSideParams },
     NotChecked { why: String },
+}
+
+/// The values of an `endside` rule besides its spacing (see the module text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndSideParams {
+    pub eol_max: i64,
+    pub adj_min: i64,
+    pub ext: i64,
+    pub depth: i64,
+    pub narrow: i64,
+    pub side_eol: i64,
+    pub side_adj: i64,
+    pub lo: i64,
+    pub hi: i64,
 }
 
 /// Which polygons an `area` rule measures.
@@ -205,6 +227,7 @@ impl MaskRule {
             Kind::WideSpace { .. } => "widespace",
             Kind::Joint { .. } => "joint",
             Kind::Sandwich { .. } => "sandwich",
+            Kind::EndSide { .. } => "endside",
             Kind::NotChecked { .. } => "notchecked",
         }
     }
@@ -462,12 +485,32 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
                     to,
                 }
             }
+            "endside" => {
+                want(2)?;
+                let v = |k: &str| opt(k)?.filter(|v| *v > 0).ok_or_else(|| err(&format!("endside needs {k}=, positive")));
+                let p = EndSideParams {
+                    eol_max: v("eolmax")?,
+                    adj_min: v("adjmin")?,
+                    ext: v("ext")?,
+                    depth: v("depth")?,
+                    narrow: v("narrow")?,
+                    side_eol: v("sideeol")?,
+                    side_adj: v("sideadj")?,
+                    lo: v("lo")?,
+                    hi: v("hi")?,
+                };
+                if p.lo >= p.hi || p.depth > p.adj_min {
+                    return Err(err("endside wants lo below hi and depth no more than adjmin"));
+                }
+                Kind::EndSide { layer: layer(0)?, d: num(1)?, p }
+            }
             _ => return Err(err("unknown rule kind")),
         };
         let allowed: &[&str] = match kind {
             "eol" => &["eolmax", "adjmin", "ext", "lenlt", "lenge", "to", "toeol"],
             "ratio" => &["window", "step", "min", "max", "exempt", "inside", "minextent"],
             "area" => &["shape"],
+            "endside" => &["eolmax", "adjmin", "ext", "depth", "narrow", "sideeol", "sideadj", "lo", "hi"],
             "widespace" => &["to", "run", "jog"],
             _ => &[],
         };
@@ -1116,6 +1159,9 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
                 want.extend(layers.iter().copied());
             }
+            Kind::EndSide { layer, .. } => {
+                want.insert(*layer);
+            }
             Kind::NotChecked { .. } => {}
         }
         if let Region::Exclude(l) | Region::Only(l) = r.region {
@@ -1213,6 +1259,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             }
             Kind::OddCycle { a, b, d } => (*d, odd_cycles(&merged[a], &merged[b], *d)),
             Kind::Stitch { a, b, singular } => (0, stitches(&merged[a], &merged[b], *singular)),
+            Kind::EndSide { layer, d, p } => (*d, end_sides(&merged[layer], *d, p)),
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
                 let m = &merged[layer];
@@ -1778,6 +1825,103 @@ fn sandwiches(a: &Merged, b: &Merged, w: (i64, i64), s: i64, run: i64, d: (i64, 
         }
     }
     out
+}
+
+/// Line ends facing the side of a narrow part while both their own sides face metal in a band.
+fn end_sides(m: &Merged, d: i64, p: &EndSideParams) -> Vec<Marker> {
+    let sides = narrow_sides(m, p);
+    let all = m.edges();
+    let is = RegionIndex::build(&sides.iter().map(bbox_edge).collect::<Vec<_>>());
+    let ia = RegionIndex::build(&all.iter().map(bbox_edge).collect::<Vec<_>>());
+    let mut out = Vec::new();
+    for e in line_ends(m, p.eol_max, p.adj_min) {
+        let Some((side, gap)) = near_side(&e, &sides, &is, d, p.ext) else { continue };
+        if flank_places(&e, &all, &ia, p) > 1 {
+            out.push(Marker::Edges { a: seg(&e), b: seg(&side), value: gap });
+        }
+    }
+    out
+}
+
+/// The parts of the boundary that lie on a part of the region narrower than `narrow`, without the
+/// edges that are line ends (`side_eol`, `side_adj`).
+fn narrow_sides(m: &Merged, p: &EndSideParams) -> Vec<Edge> {
+    // narrower than `narrow`: what an opening by one unit less does not keep
+    let narrow = Merged::from_tiles(&boolean::boolean(&m.tiles, &wide_part(m, p.narrow - 1).tiles, Op::Not));
+    let ends: BTreeSet<[i32; 4]> = line_ends(m, p.side_eol, p.side_adj).iter().map(seg).collect();
+    let edges: Vec<Edge> = m.edges().into_iter().filter(|e| !ends.contains(&seg(e))).collect();
+    let idx = RegionIndex::build(&edges.iter().map(bbox_edge).collect::<Vec<_>>());
+    let mut out = Vec::new();
+    for n in narrow.edges() {
+        for j in idx.within(&bbox_edge(&n), 1, None) {
+            let e = &edges[j as usize];
+            if e.axis() != n.axis() || outward_edge(e) != outward_edge(&n) || offset_across(e, &n) != 0 {
+                continue;
+            }
+            let ((elo, ehi), (nlo, nhi)) = (axis_span(e), axis_span(&n));
+            let (lo, hi) = (elo.max(nlo), ehi.min(nhi));
+            if lo < hi {
+                out.push(part_of_edge(e, lo, hi));
+            }
+        }
+    }
+    out
+}
+
+/// The part of `e` between `lo` and `hi` along its axis, running the same way.
+fn part_of_edge(e: &Edge, lo: i32, hi: i32) -> Edge {
+    let (s, t) = if e.axis() == Axis::Horizontal { (e.a.0, e.b.0) } else { (e.a.1, e.b.1) };
+    let (s, t) = if s < t { (lo, hi) } else { (hi, lo) };
+    let at = |c: i32| if e.axis() == Axis::Horizontal { (c, e.a.1) } else { (e.a.0, c) };
+    Edge { a: at(s), b: at(t) }
+}
+
+/// The distance from `e` out to the edge `f` facing it, and the part of `e` (clipped to it) that
+/// sees `f`, both edges widened by `ext` at each end.
+fn facing(e: &Edge, f: &Edge, ext: i64) -> Option<(i64, (i32, i32))> {
+    let oe = outward_edge(e);
+    if f.axis() != e.axis() || outward_edge(f) != (-oe.0, -oe.1) {
+        return None;
+    }
+    let gap = offset_across(e, f);
+    let ((elo, ehi), (flo, fhi)) = (axis_span(e), axis_span(f));
+    let x = ext as i32;
+    (gap > 0 && (elo - x).max(flo - x) < (ehi + x).min(fhi + x)).then(|| {
+        let on = |c: i32| c.clamp(elo, ehi);
+        (gap, (on(flo - x), on(fhi + x)))
+    })
+}
+
+/// The nearest of `sides` facing the line end `e` closer than `d`.
+fn near_side(e: &Edge, sides: &[Edge], idx: &RegionIndex, d: i64, ext: i64) -> Option<(Edge, i64)> {
+    idx.within(&bbox_edge(e), (d + 2 * ext) as i32, None)
+        .into_iter()
+        .filter_map(|j| facing(e, &sides[j as usize], ext).map(|(g, _)| (sides[j as usize], g)))
+        .filter(|(_, g)| *g < d)
+        .min_by_key(|(f, g)| (*g, seg(f)))
+}
+
+/// In how many places the first `depth` of the two sides of the line end `e` face the region at
+/// `lo` up to but not including `hi`: the measured parts, merged on each side.
+fn flank_places(e: &Edge, all: &[Edge], idx: &RegionIndex, p: &EndSideParams) -> usize {
+    let (ox, oy) = outward_edge(e);
+    let (bx, by) = ((-ox * p.depth) as i32, (-oy * p.depth) as i32);
+    // the metal is on the left of travel: the side before the end arrives at `a`, the one after leaves `b`
+    let before = Edge { a: (e.a.0 + bx, e.a.1 + by), b: e.a };
+    let after = Edge { a: e.b, b: (e.b.0 + bx, e.b.1 + by) };
+    [before, after]
+        .iter()
+        .map(|s| {
+            let parts = idx
+                .within(&bbox_edge(s), (p.hi + 2 * p.ext) as i32, None)
+                .into_iter()
+                .filter_map(|j| facing(s, &all[j as usize], p.ext))
+                .filter(|(g, _)| (p.lo..p.hi).contains(g))
+                .map(|(_, part)| part)
+                .collect();
+            merge_spans(parts).len()
+        })
+        .sum()
 }
 
 fn small_holes(m: &Merged, a: i64) -> Vec<Marker> {
@@ -2452,6 +2596,42 @@ mod tests {
         // side to side only: no shared run, no case
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 120), bx(1, 1, 580, 120, 1000, 240)]), 0);
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 120), bx(1, 1, 580, 119, 1000, 239)]), 1);
+    }
+
+    /// Rule (endside): a line end closer than 90 to the side of a wire narrower than 56, its own two
+    /// sides (first 40) both facing metal 70 to 79 away. Every condition is dropped in turn.
+    #[test]
+    fn a_line_end_to_a_side_counts_only_with_both_flanks_in_the_band() {
+        let r = "endside E 1/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80";
+        // a wire ending at x = 0 (`h` tall), a vertical wire `w` wide at `gap`, neighbours below and above
+        let t = |h: i32, gap: i32, w: i32, below: i32, above: i32| {
+            count(r, vec![
+                bx(1, 1, -500, 0, 0, h),
+                bx(1, 1, gap, -600, gap + w, 600),
+                bx(1, 1, -500, -below - 36, 0, -below),
+                bx(1, 1, -500, h + above, 0, h + above + 36),
+            ])
+        };
+        assert_eq!(t(36, 85, 50, 75, 75), 1);
+        assert_eq!((t(36, 89, 50, 75, 75), t(36, 90, 50, 75, 75)), (1, 0), "the spacing");
+        assert_eq!((t(44, 85, 50, 75, 75), t(45, 85, 50, 75, 75)), (1, 0), "the line end's length");
+        assert_eq!((t(36, 85, 55, 75, 75), t(36, 85, 56, 75, 75)), (1, 0), "the side of a narrow wire");
+        assert_eq!((t(36, 85, 50, 70, 79), t(36, 85, 50, 69, 75), t(36, 85, 50, 75, 80)), (1, 0, 0), "the band");
+        assert_eq!((t(36, 85, 50, 200, 75), t(36, 85, 50, 75, 200)), (0, 0), "one flank is not enough");
+        // a flank neighbour counts where it faces the first 40 of the side, each widened by 12
+        let u = |end: i32| {
+            count(r, vec![
+                bx(1, 1, -500, 0, 0, 36),
+                bx(1, 1, 85, -600, 135, 600),
+                bx(1, 1, -500, -111, 0, -75),
+                bx(1, 1, -500, 111, end, 147),
+            ])
+        };
+        assert_eq!((u(-63), u(-64)), (1, 0), "reach 40 + 24, open");
+        // what faces the end is itself a line end, not a side
+        let e = vec![bx(1, 1, -500, 0, 0, 36), bx(1, 1, 85, 0, 500, 36), bx(1, 1, -500, -111, 0, -75), bx(1, 1, -500, 111, 0, 147)];
+        assert_eq!(count(r, e), 0, "a line end is not a side");
+        assert!(parse(&r.replace("lo=70", "lo=80")).is_err() && parse(&r.replace(" depth=40", "")).is_err());
     }
 
     /// Rule (stitch): each place the two masks overlap or abut is one result; apart, none.
