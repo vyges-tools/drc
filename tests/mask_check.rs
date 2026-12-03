@@ -58,3 +58,32 @@ fn mask_check_names_each_rule() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("line 1"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The log: one event per result on stderr, the mask-to-mask spacing first although the rule file
+/// names it last, and the closing event; the report on stdout is the same with the log off.
+#[test]
+fn mask_check_logs_each_result_in_debug_order() {
+    let dir = std::env::temp_dir().join(format!("vyges_drc_mask_log_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("r.mprules");
+    std::fs::write(&rules, "space R.SPACE 20/1 60\nspace2 R.MASKS 20/1 20/2 45\n").unwrap();
+    // two mask-1 wires 50 apart, and a mask-2 wire 40 above the upper one
+    let gds = write(&dir, vec![bx(1, 0, 0, 1000, 30), bx(1, 0, 80, 1000, 110), bx(2, 0, 150, 1000, 180)]);
+    let go = |level: &str| {
+        Command::new(env!("CARGO_BIN_EXE_vyges-drc"))
+            .args(["mask-check", &gds, "--rules", rules.to_str().unwrap(), "--json"])
+            .env("VYGES_LOG", level)
+            .env("VYGES_LOG_FORMAT", "json")
+            .output()
+            .unwrap()
+    };
+    let (on, off) = (go("info"), go("error"));
+    let log = String::from_utf8_lossy(&on.stderr).into_owned();
+    let at = |code: &str| log.lines().position(|l| l.contains(&format!("\"code\":\"{code}\""))).unwrap_or_else(|| panic!("{code}: {log}"));
+    assert_eq!((at("DRC-MASK-SPACE2"), at("DRC-MASK-SPACE"), at("DRC-MASK-DONE")), (0, 1, 2), "{log}");
+    assert_eq!(log.lines().count(), 3, "{log}");
+    assert!(log.contains("\"objects\":[\"rule:R.MASKS\"]"), "{log}");
+    assert!(off.stderr.is_empty());
+    assert_eq!(on.stdout, off.stdout);
+    let _ = std::fs::remove_dir_all(dir);
+}

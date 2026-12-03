@@ -499,6 +499,10 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
             exit(1);
         });
     }
+    // the log on stderr, causes before effects; the report goes to stdout / -o in rule order
+    for e in vyges_drc::mask_log::events(&res) {
+        vyges_events::emit(&e);
+    }
     let found: usize = res.iter().map(|r| r.markers.len()).sum();
     let checked = res.iter().filter(|r| r.checked).count();
     // 🔑 a pass word never comes from a run that did nothing: no checked rule is its own status

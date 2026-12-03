@@ -80,6 +80,9 @@ layer/datatype. A `.mprules` file names each rule as the foundry's deck names it
 or another line end), `oddcycle` (shapes no two-colouring can separate), `stitch` (every place the two masks meet) and `notchecked` (stated, so
 the report never reads silence as clean); `exclude=` / `only=` select a marker region. The results go
 to JSON and to an ASCII results database, one check per rule name.
+Each result is also logged on stderr as an event (`vyges-events/1.0`, code `DRC-MASK-<KIND>`, the rule
+in `objects`), in debug order: masks too close, notches, stitches, odd cycles, then the same-mask errors
+that can follow from those. `DRC-MASK-DONE` closes the log.
 
 The `fill` rule drives the **`fill` generator** (`vyges-drc fill … -o out.gds`), not
 the checker — the checker ignores it.
