@@ -8,21 +8,21 @@
 //!
 //! ```text
 //! # kind      name          layers + values (DB units)              options
-//! space       R.S.1_A       20/1 66                                  [exclude=L | only=L]
-//! space2      R.S.2         20/1 20/2 32                             [touch]
-//! eol         R.S.4_A       20/1 70 eolmax=80 adjmin=20 ext=16       [lenlt=N | lenge=N] [to=L | toeol | toeol=L] [exclude=L | only=L]
-//! oddcycle    R.colour      20/1 20/2 66
-//! stitch      R.stitch      20/1 20/2
-//! ratio       R.DEN.7       20/1 / 20/1 20/2 20/0   window=25000 step=12500 min=0.2   [exempt=L,L..] [inside=L] [minextent=D]
-//! width       R.W.1_A       20/1 32
-//! area        R.A.1         20/1 20/2 8800                           [shape=rect | shape=notrect]
-//! hole        R.A.4         20/1 20/2 48000
-//! shortvertex R.SE.1_A      20/1 57
-//! orthogonal  R.C.1_A       20/1
-//! rectangle   R.CF.C.1      20/53+20/54
-//! size        R.CF.LW.1     20/53 20/54 280 280
-//! widespace   R.WS.1        20/0 20/1 20/2 120 50                    [to=W] [run=R]
-//! notchecked  R.C.10_A      why it is not checked, free text
+//! space       R.SPACE       20/1 100                                 [exclude=L | only=L]
+//! space2      R.MASKS       20/1 20/2 50                             [touch]
+//! eol         R.END         20/1 120 eolmax=100 adjmin=30 ext=10     [lenlt=N | lenge=N] [to=L | toeol | toeol=L] [exclude=L | only=L]
+//! oddcycle    R.COLOUR      20/1 20/2 100
+//! stitch      R.STITCH      20/1 20/2
+//! ratio       R.BALANCE     20/1 / 20/1 20/2 20/0   window=10000 step=5000 min=0.3   [exempt=L,L..] [inside=L] [minextent=D]
+//! width       R.WIDTH       20/1 40
+//! area        R.AREA        20/1 20/2 10000                          [shape=rect | shape=notrect]
+//! hole        R.HOLE        20/1 20/2 20000
+//! shortvertex R.VERTEX      20/1 90
+//! orthogonal  R.ORTHO       20/1
+//! rectangle   R.RECT        20/3+20/4
+//! size        R.SIZE        20/3 20/4 300 200
+//! widespace   R.WIDE        20/0 20/1 20/2 120 50                    [to=W] [run=R]
+//! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
 //! What each kind measures, on the merged (unioned) shapes of each layer:
@@ -1986,12 +1986,12 @@ mod tests {
     /// side by side make one wide polygon; at d it is clean; the union of two layers counts.
     #[test]
     fn width_is_interior_width_of_the_merged_shape() {
-        let r = "width W 1/1 32";
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 31)]), 1, "31 wide");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 32)]), 0, "32 wide");
+        let r = "width W 1/1 36";
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 35)]), 1, "35 wide");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 36)]), 0, "36 wide");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 20), bx(1, 1, 0, 20, 100, 40)]), 0, "two halves merge");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 20), bx(1, 2, 0, 20, 100, 40)]), 1, "the other mask's half does not widen it");
-        assert_eq!(count("width W 1/1 1/2 32", vec![bx(1, 1, 0, 0, 100, 20), bx(1, 2, 0, 20, 100, 40)]), 0, "union");
+        assert_eq!(count("width W 1/1 1/2 36", vec![bx(1, 1, 0, 0, 100, 20), bx(1, 2, 0, 20, 100, 40)]), 0, "union");
         // the gap between two shapes is not interior
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 40), bx(1, 1, 0, 50, 100, 90)]), 0);
         // two stacked shapes, 30 and 40 wide, 10 apart: each is narrow, and the far edges (80
@@ -2029,13 +2029,13 @@ mod tests {
     /// short edge between two long ones) is clean.
     #[test]
     fn short_vertex_needs_two_short_edges() {
-        let r = "shortvertex V 1/1 57";
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 1000, 32)]), 0, "wire end");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 56, 56)]), 4, "small square: every corner");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 57, 56)]), 0, "57 is not short");
+        let r = "shortvertex V 1/1 90";
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 1000, 30)]), 0, "wire end");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 89, 89)]), 4, "small square: every corner");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 90, 89)]), 0, "90 is not short");
         // a jog: a 30-long step between two long wires makes two short-short vertices? no: each
         // step vertex has one long edge
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 32), bx(1, 1, 470, 0, 1000, 62)]), 0);
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 30), bx(1, 1, 470, 0, 1000, 60)]), 0);
     }
 
     /// Rule (orthogonal): a drawn edge that is neither horizontal nor vertical.
@@ -2067,11 +2067,11 @@ mod tests {
     /// the two masks that touch or overlap (a stitch) are not a spacing case.
     #[test]
     fn space2_is_spacing_between_the_masks() {
-        let r = "space2 X 1/1 1/2 32";
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 61, 100, 91)]), 1, "31 apart");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 62, 100, 92)]), 0, "32 apart");
+        let r = "space2 X 1/1 1/2 45";
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 74, 100, 104)]), 1, "44 apart");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 75, 100, 105)]), 0, "45 apart");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 80, 0, 200, 30)]), 0, "overlap: a stitch");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 1, 0, 61, 100, 91)]), 0, "same mask: not this rule");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 1, 0, 74, 100, 104)]), 0, "same mask: not this rule");
         // across metal: A faces the second B shape 31 away, but the first B shape lies between
         // them, so only the 10 to the first is a result
         let between = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 40, 100, 60), bx(1, 2, 0, 61, 100, 90)];
@@ -2084,45 +2084,45 @@ mod tests {
     #[test]
     fn a_line_end_sees_its_window() {
         let wire = bx(1, 1, 0, 0, 30, 300); // ends at y=0 and y=300, 30 wide
-        let r = "eol E 1/1 70 eolmax=40 adjmin=20 ext=16";
-        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -200, 369, 200, 400)]), 1, "69 above the top end");
-        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -200, 370, 200, 400)]), 0, "70 above");
-        // beside the window: 17 left of the end's widened span (x < -16) is out, 15 is in
-        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -17, 340)]), 0);
-        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -15, 340)]), 1);
-        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -16, 340)]), 0, "touching the window's side");
+        let r = "eol E 1/1 90 eolmax=40 adjmin=25 ext=12";
+        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -200, 389, 200, 420)]), 1, "89 above the top end");
+        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -200, 390, 200, 420)]), 0, "90 above");
+        // beside the window: 13 left of the end's widened span (x < -12) is out, 11 is in
+        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -13, 340)]), 0);
+        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -11, 340)]), 1);
+        assert_eq!(count(r, vec![wire.clone(), bx(1, 1, -100, 320, -12, 340)]), 0, "touching the window's side");
         // a stub whose neighbours are shorter than adjmin has no line end
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 10), bx(1, 1, -200, 69, 200, 100)]), 0);
         // the bottom of a notch is short but its corners are concave: not a line end
         let u = vec![bx(1, 1, 0, 0, 110, 30), bx(1, 1, 0, 0, 30, 300), bx(1, 1, 80, 0, 110, 300)];
-        assert_eq!(count("eol E 1/1 70 eolmax=60 adjmin=20 ext=16", u), 0);
+        assert_eq!(count("eol E 1/1 90 eolmax=60 adjmin=25 ext=12", u), 0);
         // the long sides are not line ends: a shape 50 to the side is not seen
         assert_eq!(count(r, vec![wire.clone(), bx(1, 1, 80, 100, 110, 200)]), 0);
         // only ends shorter than 30: this one is 30
-        assert_eq!(count("eol E 1/1 70 eolmax=40 adjmin=20 ext=16 lenlt=30", vec![wire.clone(), bx(1, 1, -200, 369, 200, 400)]), 0);
+        assert_eq!(count("eol E 1/1 90 eolmax=40 adjmin=25 ext=12 lenlt=30", vec![wire.clone(), bx(1, 1, -200, 389, 200, 420)]), 0);
         // to another layer
-        assert_eq!(count("eol E 1/1 70 eolmax=40 ext=16 to=1/2", vec![wire.clone(), bx(1, 2, -200, 369, 200, 400)]), 1);
-        assert_eq!(count("eol E 1/1 70 eolmax=40 ext=16 to=1/2", vec![wire.clone(), bx(1, 1, -200, 369, 200, 400)]), 0);
+        assert_eq!(count("eol E 1/1 90 eolmax=40 ext=12 to=1/2", vec![wire.clone(), bx(1, 2, -200, 389, 200, 420)]), 1);
+        assert_eq!(count("eol E 1/1 90 eolmax=40 ext=12 to=1/2", vec![wire.clone(), bx(1, 1, -200, 389, 200, 420)]), 0);
         // the other mask covering the end is the masks meeting, not a spacing
-        assert_eq!(count("eol E 1/1 70 eolmax=40 ext=16 to=1/2", vec![wire, bx(1, 2, 0, 200, 30, 301)]), 0);
+        assert_eq!(count("eol E 1/1 90 eolmax=40 ext=12 to=1/2", vec![wire, bx(1, 2, 0, 200, 30, 301)]), 0);
     }
 
     /// Rule (eol, toeol): two line ends facing each other closer than d; a line end facing a
     /// side is not this rule.
     #[test]
     fn line_end_to_line_end() {
-        let r = "eol T 1/1 80 eolmax=40 adjmin=20 ext=32 toeol";
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 379, 30, 600)]), 1, "79 tip to tip");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 380, 30, 600)]), 0, "80");
+        let r = "eol T 1/1 95 eolmax=40 adjmin=25 ext=24 toeol";
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 394, 30, 600)]), 1, "94 tip to tip");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 395, 30, 600)]), 0, "95");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, -300, 340, 300, 400)]), 0, "a side, not an end");
         // a short wire above: its bottom end faces the tip (30), its top end faces away (60)
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 330, 30, 360)]), 1);
         // toeol=L2: an end of L facing an end of L2; ends of L alone, or of L2 alone, are not it
-        let x = "eol T 1/1 80 eolmax=40 adjmin=20 ext=32 toeol=1/2";
-        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 2, 0, 379, 30, 600)]), 1, "79 tip to tip across masks");
-        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 2, 0, 380, 30, 600)]), 0, "80");
-        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 379, 30, 600)]), 0, "same mask");
-        assert_eq!(count(x, vec![bx(1, 2, 0, 0, 30, 300), bx(1, 2, 0, 379, 30, 600)]), 0, "other mask only");
+        let x = "eol T 1/1 95 eolmax=40 adjmin=25 ext=24 toeol=1/2";
+        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 2, 0, 394, 30, 600)]), 1, "94 tip to tip across masks");
+        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 2, 0, 395, 30, 600)]), 0, "95");
+        assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 1, 0, 394, 30, 600)]), 0, "same mask");
+        assert_eq!(count(x, vec![bx(1, 2, 0, 0, 30, 300), bx(1, 2, 0, 394, 30, 600)]), 0, "other mask only");
         assert_eq!(count(x, vec![bx(1, 1, 0, 0, 30, 300), bx(1, 2, -300, 340, 300, 400)]), 0, "a side of L2");
     }
 
@@ -2130,19 +2130,19 @@ mod tests {
     /// layers; with `touch`, A meeting B is a result, without it a stitch is not spacing.
     #[test]
     fn union_space_and_touching_prohibited() {
-        let r = "space U 1/1+1/2 140";
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 280, 280), bx(1, 2, 419, 0, 699, 280)]), 1, "139 across the layers");
-        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 280, 280), bx(1, 2, 420, 0, 700, 280)]), 0, "140");
-        assert_eq!(count("space U 1/1 140", vec![bx(1, 1, 0, 0, 280, 280), bx(1, 2, 419, 0, 699, 280)]), 0, "one layer alone");
-        let t = "space2 T 1/1+1/2 2/0+2/1 200 touch";
-        assert_eq!(count(t, vec![bx(1, 2, 0, 0, 280, 280), bx(2, 1, 479, 0, 600, 280)]), 1, "199");
-        assert_eq!(count(t, vec![bx(1, 2, 0, 0, 280, 280), bx(2, 1, 480, 0, 600, 280)]), 0, "200");
-        assert_eq!(count(t, vec![bx(1, 1, 0, 0, 280, 280), bx(2, 0, 280, 0, 600, 280)]), 1, "touching");
-        assert_eq!(count(t, vec![bx(1, 1, 0, 0, 280, 280), bx(2, 0, 100, 100, 200, 200)]), 1, "inside");
-        let n = "space2 T 1/1+1/2 2/0+2/1 200";
-        assert_eq!(count(n, vec![bx(1, 1, 0, 0, 280, 280), bx(2, 0, 280, 0, 600, 280)]), 0, "touching, no touch");
-        assert!(parse("space2 T 1/1 2/0 200 touch").is_ok());
-        assert!(parse("space T 1/1 200 touch").is_err());
+        let r = "space U 1/1+1/2 150";
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 260, 260), bx(1, 2, 409, 0, 669, 260)]), 1, "149 across the layers");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 260, 260), bx(1, 2, 410, 0, 670, 260)]), 0, "150");
+        assert_eq!(count("space U 1/1 150", vec![bx(1, 1, 0, 0, 260, 260), bx(1, 2, 409, 0, 669, 260)]), 0, "one layer alone");
+        let t = "space2 T 1/1+1/2 2/0+2/1 170 touch";
+        assert_eq!(count(t, vec![bx(1, 2, 0, 0, 260, 260), bx(2, 1, 429, 0, 600, 260)]), 1, "169");
+        assert_eq!(count(t, vec![bx(1, 2, 0, 0, 260, 260), bx(2, 1, 430, 0, 600, 260)]), 0, "170");
+        assert_eq!(count(t, vec![bx(1, 1, 0, 0, 260, 260), bx(2, 0, 260, 0, 600, 260)]), 1, "touching");
+        assert_eq!(count(t, vec![bx(1, 1, 0, 0, 260, 260), bx(2, 0, 100, 100, 200, 200)]), 1, "inside");
+        let n = "space2 T 1/1+1/2 2/0+2/1 170";
+        assert_eq!(count(n, vec![bx(1, 1, 0, 0, 260, 260), bx(2, 0, 260, 0, 600, 260)]), 0, "touching, no touch");
+        assert!(parse("space2 T 1/1 2/0 170 touch").is_ok());
+        assert!(parse("space T 1/1 170 touch").is_err());
     }
 
     /// Rule (widespace): the part of the union wider than w facing the union side to side closer
@@ -2172,9 +2172,9 @@ mod tests {
         assert_eq!(count(to, vec![bx(1, 1, 0, 0, 1000, 200), bx(1, 1, 0, 250, 1000, 290)]), 0, "a 40 wire is not wider than 60");
         assert_eq!(count(to, vec![bx(1, 1, 0, 0, 1000, 200), bx(1, 1, 0, 250, 1000, 330)]), 1, "an 80 wire is");
         // an odd width: wider than 61 is 62 and up
-        let odd = "widespace W 1/1 1/2 61 50";
-        assert_eq!(count(odd, vec![bx(1, 1, 0, 0, 1000, 61), bx(1, 2, 0, 101, 1000, 141)]), 0, "61 is not wider than 61");
-        assert_eq!(count(odd, vec![bx(1, 1, 0, 0, 1000, 62), bx(1, 2, 0, 102, 1000, 142)]), 1, "62 is");
+        let odd = "widespace W 1/1 1/2 71 50";
+        assert_eq!(count(odd, vec![bx(1, 1, 0, 0, 1000, 71), bx(1, 2, 0, 111, 1000, 151)]), 0, "71 is not wider than 71");
+        assert_eq!(count(odd, vec![bx(1, 1, 0, 0, 1000, 72), bx(1, 2, 0, 112, 1000, 152)]), 1, "72 is");
         assert!(parse("widespace W 1/1 0 50").is_err(), "a width must be positive");
     }
 
@@ -2408,15 +2408,15 @@ mod tests {
     /// (either way round).
     #[test]
     fn rectangle_and_exact_size() {
-        let l = vec![bx(1, 1, 0, 0, 280, 100), bx(1, 1, 0, 100, 100, 280)];
+        let l = vec![bx(1, 1, 0, 0, 260, 100), bx(1, 1, 0, 100, 100, 260)];
         assert_eq!(count("rectangle C 1/1", l.clone()), 1, "an L");
-        assert_eq!(count("rectangle C 1/1", vec![bx(1, 1, 0, 0, 280, 100), bx(1, 1, 0, 100, 280, 280)]), 0, "two tiles, one rectangle");
-        assert_eq!(count("rectangle C 1/1 1/2", vec![bx(1, 1, 0, 0, 280, 100), bx(1, 2, 0, 100, 100, 280)]), 1, "an L across the union");
-        let z = "size S 1/1 1/2 280 140";
-        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 280, 140)]), 0);
-        assert_eq!(count(z, vec![bx(1, 2, 0, 0, 140, 280)]), 0, "turned");
-        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 281, 140)]), 1, "one too long");
-        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 280, 139)]), 1, "one too narrow");
+        assert_eq!(count("rectangle C 1/1", vec![bx(1, 1, 0, 0, 260, 100), bx(1, 1, 0, 100, 260, 260)]), 0, "two tiles, one rectangle");
+        assert_eq!(count("rectangle C 1/1 1/2", vec![bx(1, 1, 0, 0, 260, 100), bx(1, 2, 0, 100, 100, 260)]), 1, "an L across the union");
+        let z = "size S 1/1 1/2 260 130";
+        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 260, 130)]), 0);
+        assert_eq!(count(z, vec![bx(1, 2, 0, 0, 130, 260)]), 0, "turned");
+        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 261, 130)]), 1, "one too long");
+        assert_eq!(count(z, vec![bx(1, 1, 0, 0, 260, 129)]), 1, "one too narrow");
         assert_eq!(count(z, l), 1, "not a rectangle");
     }
 
@@ -2522,17 +2522,17 @@ mod tests {
     /// DEN area is not measured.
     #[test]
     fn ratio_is_colour_balance_per_window() {
-        let min = "ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2";
-        let max = "ratio B 1/1 / 1/1 1/2 window=100 step=50 max=0.8";
-        // E1 area 1000, E2 4000: exactly 0.2
-        let at = vec![bx(1, 1, 0, 0, 100, 10), bx(1, 2, 0, 20, 100, 60)];
+        let min = "ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25";
+        let max = "ratio B 1/1 / 1/1 1/2 window=100 step=50 max=0.75";
+        // E1 area 1000, E2 3000: exactly 0.25
+        let at = vec![bx(1, 1, 0, 0, 100, 10), bx(1, 2, 0, 20, 100, 50)];
         assert_eq!(count(min, at.clone()), 0, "at the bound");
-        let below = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 60)];
-        assert_eq!(count(min, below.clone()), 1, "990/4990 < 0.2");
+        let below = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 50)];
+        assert_eq!(count(min, below.clone()), 1, "990/3990 < 0.25");
         assert_eq!(count(max, below), 0);
-        // E1 4000, E2 1000: exactly 0.8, then above it
-        assert_eq!(count(max, vec![bx(1, 1, 0, 20, 100, 60), bx(1, 2, 0, 0, 100, 10)]), 0);
-        assert_eq!(count(max, vec![bx(1, 1, 0, 20, 100, 61), bx(1, 2, 0, 0, 100, 10)]), 1);
+        // E1 3000, E2 1000: exactly 0.75, then above it
+        assert_eq!(count(max, vec![bx(1, 1, 0, 20, 100, 50), bx(1, 2, 0, 0, 100, 10)]), 0);
+        assert_eq!(count(max, vec![bx(1, 1, 0, 20, 100, 51), bx(1, 2, 0, 0, 100, 10)]), 1);
         // an overlap counts once in each union: E1 over E2 entirely is ratio 1
         assert_eq!(count(max, vec![bx(1, 1, 0, 0, 100, 10), bx(1, 2, 0, 0, 100, 10)]), 1);
         // three windows across x (0, 50, 100): the left is balanced, the middle and right hold
@@ -2553,52 +2553,52 @@ mod tests {
     /// extent the windows tile.
     #[test]
     fn ratio_exempt_and_inside() {
-        let below = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 60)];
+        let below = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 50)];
         let mut ex = below.clone();
         ex.push(bx(9, 0, 90, 90, 95, 95));
-        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 exempt=9/0", ex), 0);
+        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 exempt=9/0", ex), 0);
         let mut far = below.clone();
         far.push(bx(9, 0, 300, 300, 310, 310));
         // inside= limits the extent to 0..100: one window, the far exempt shape does not touch it
-        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 exempt=9/0 inside=8/0", {
+        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 exempt=9/0 inside=8/0", {
             let mut v = far.clone();
             v.push(bx(8, 0, 0, 0, 100, 100));
             v
         }), 1);
         // exempt is a union: the second layer of the list exempts the window too
-        let mut ex2 = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 60)];
+        let mut ex2 = vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 50)];
         ex2.push(bx(9, 1, 90, 90, 95, 95));
-        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 exempt=9/0,9/1", ex2.clone()), 0);
-        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 exempt=9/0", ex2), 1);
-        // minextent: the 100 x 60 layout is narrower than 61 in y, so nothing is measured
-        let r = check(&lib(vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 60)]), None, &parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 minextent=61").unwrap()).unwrap();
+        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 exempt=9/0,9/1", ex2.clone()), 0);
+        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 exempt=9/0", ex2), 1);
+        // minextent: the 100 x 50 layout is narrower than 51 in y, so nothing is measured
+        let r = check(&lib(vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 50)]), None, &parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 minextent=51").unwrap()).unwrap();
         assert_eq!((r[0].measured, r[0].markers.len()), (0, 0));
-        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 minextent=60", vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 60)]), 1);
+        assert_eq!(count("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 minextent=50", vec![bx(1, 1, 0, 0, 99, 10), bx(1, 2, 0, 20, 100, 50)]), 1);
         // a guard layer far from the metal: windows inside it hold no DEN area
         let mut g = below;
         g.push(bx(8, 0, 1000, 1000, 1100, 1100));
-        let r = check(&lib(g), None, &parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.2 inside=8/0").unwrap()).unwrap();
+        let r = check(&lib(g), None, &parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 min=0.25 inside=8/0").unwrap()).unwrap();
         assert_eq!((r[0].measured, r[0].markers.len()), (0, 0));
     }
 
     #[test]
     fn ratio_parse_errors() {
         for bad in [
-            "ratio B 1/1 1/2 window=100 step=50 min=0.2",
-            "ratio B / 1/2 window=100 step=50 min=0.2",
-            "ratio B 1/1 / window=100 step=50 min=0.2",
+            "ratio B 1/1 1/2 window=100 step=50 min=0.25",
+            "ratio B / 1/2 window=100 step=50 min=0.25",
+            "ratio B 1/1 / window=100 step=50 min=0.25",
             "ratio B 1/1 / 1/2 window=100 step=50",
-            "ratio B 1/1 / 1/2 window=100 step=50 min=0.2 max=0.8",
+            "ratio B 1/1 / 1/2 window=100 step=50 min=0.25 max=0.75",
             "ratio B 1/1 / 1/2 window=100 step=50 min=1.5",
-            "ratio B 1/1 / 1/2 step=50 min=0.2",
-            "ratio B 1/1 / 1/2 window=100 min=0.2",
-            "ratio B 1/1 / 1/2 window=100 step=50 min=0.2 eolmax=3",
-            "space S 1/1 60 min=0.2",
+            "ratio B 1/1 / 1/2 step=50 min=0.25",
+            "ratio B 1/1 / 1/2 window=100 min=0.25",
+            "ratio B 1/1 / 1/2 window=100 step=50 min=0.25 eolmax=3",
+            "space S 1/1 60 min=0.25",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert!(parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 max=0.8 exempt=9/0,9/1 inside=8/0 minextent=100").is_ok());
-        assert!(parse("ratio B 1/1 / 1/2 window=100 step=50 min=0.2 exempt=9/0,x").is_err());
+        assert!(parse("ratio B 1/1 / 1/1 1/2 window=100 step=50 max=0.75 exempt=9/0,9/1 inside=8/0 minextent=100").is_ok());
+        assert!(parse("ratio B 1/1 / 1/2 window=100 step=50 min=0.25 exempt=9/0,x").is_err());
     }
 
 }
