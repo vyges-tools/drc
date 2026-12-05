@@ -751,7 +751,7 @@ impl Merged {
     }
 }
 
-fn grown(t: &Rect, r: i32) -> Rect {
+pub(crate) fn grown(t: &Rect, r: i32) -> Rect {
     Rect { x0: t.x0 - r, y0: t.y0 - r, x1: t.x1 + r, y1: t.y1 + r }
 }
 

@@ -26,7 +26,7 @@ use std::rc::Rc;
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, every_polygon, ext_pairs, narrow, within, Marker, Merged};
+use crate::mask_rules::{bbox_of, components, every_polygon, ext_pairs, grown, narrow, within, Marker, Merged};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -284,6 +284,11 @@ impl Ctx<'_> {
                 };
                 Ok(Value::Results(Rc::new(r)))
             }
+            "SIZE L BY n" | "SIZE L BY - n" => {
+                let a = self.poly(ops[0])?;
+                let d = self.um(nums[0]) as i32;
+                poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
+            }
             "AREA L < n" => {
                 let a = self.poly(ops[0])?;
                 let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
@@ -299,6 +304,22 @@ impl Ctx<'_> {
             _ => Err(format!("form not run: {form}")),
         }
     }
+}
+
+/// SIZE BY d on rectilinear shapes: every edge moved out by `d`, corners square. The union of the pieces each
+/// grown by `d` is exactly that (the Minkowski sum with a square of side 2d), and merges shapes closer than 2d.
+fn grow(a: &Merged, d: i32) -> Merged {
+    let t: Vec<Rect> = a.tiles.iter().map(|t| grown(t, d)).collect();
+    Merged::from_tiles(&t)
+}
+
+/// SIZE BY -d: every edge moved in by `d`; parts narrower than 2d vanish. The complement of the complement grown.
+fn shrink(a: &Merged, d: i32) -> Merged {
+    let Some(ext) = bbox_of(&a.tiles) else { return Merged::from_tiles(&[]) };
+    let frame = grown(&ext, d.saturating_add(1));
+    let outside = boolean::boolean(&[frame], &a.tiles, Op::Not);
+    let out_grown: Vec<Rect> = outside.iter().map(|t| grown(t, d)).collect();
+    Merged::from_tiles(&boolean::boolean(&a.tiles, &out_grown, Op::Not))
 }
 
 /// A check's head (operation, operands in order, its first comparison) and its options as an order-free set:
@@ -504,6 +525,30 @@ mod tests {
         assert_eq!(n(4), (None, 1), "a4 is partly outside C: not inside");
     }
 
+    /// Rule: SIZE BY d moves every edge out by d with square corners (a 100 square becomes 120 at d = 10) and
+    /// merges shapes closer than 2d; SIZE BY -d moves edges in (a 100 square becomes 80) and drops parts
+    /// narrower than 2d. Areas are pinned exactly by a pair of AREA limits either side of the expected value.
+    #[test]
+    fn size_grows_and_shrinks_edges() {
+        let deck = "LAYER A 1\nLAYER B 2\n\
+                    G1 { AREA (SIZE A BY 0.01) < 0.0144 }\nG2 { AREA (SIZE A BY 0.01) < 0.01441 }\n\
+                    S1 { AREA (SIZE A BY - 0.01) < 0.0064 }\nS2 { AREA (SIZE A BY - 0.01) < 0.00641 }\n\
+                    M { SIZE B BY 0.01 }\nV { SIZE B BY -0.01 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(115, 0, 215, 100)),
+            ((2, 0), rect(0, 300, 400, 315)),
+        ];
+        let got: Vec<(String, usize)> = go(deck, &shapes).into_iter().map(|(n, nr, c)| {
+            assert!(nr.is_none(), "{n} did not run: {nr:?}");
+            (n, c)
+        }).collect();
+        let want = [("G1", 0), ("G2", 1), ("S1", 0), ("S2", 1), ("M", 2), ("V", 2)];
+        assert_eq!(got, want.map(|(n, c)| (n.to_string(), c)), "M: the two squares 15 apart merge, the strip stays; \
+            V: the 15-wide strip vanishes, the two squares remain");
+    }
+
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
     #[test]
     fn option_values_written_plainly() {
@@ -520,7 +565,7 @@ mod tests {
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
                     E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
-                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { SIZE A BY 0.1 }\n";
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
             ((1, 0), rect(150, 0, 200, 500)),   // 100 from the first: not < 0.1
@@ -534,6 +579,6 @@ mod tests {
         assert_eq!((r[2].1.clone(), r[2].2), (None, 0), "50 is not < 50");
         assert!(r[3].1.is_none() && r[3].2 >= 1, "the 10 enclosure: {:?}", r[3]);
         assert!(r[4].1.as_deref().is_some_and(|w| w.contains("ABUT")), "{:?}", r[4].1);
-        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("SIZE L BY n")), "{:?}", r[5].1);
+        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("HOLES L")), "{:?}", r[5].1);
     }
 }
