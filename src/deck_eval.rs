@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
+use crate::layout::edges::{Axis, Edge};
 use crate::layout::geom::Rect;
 use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, within, Marker, Merged};
 
@@ -56,6 +57,8 @@ pub const FORMS: &[&str] = &[
 pub(crate) enum Value {
     Poly(Rc<Merged>),
     Results(Rc<Vec<Marker>>),
+    /// An edge layer: directed boundary edges (or parts of them), the solid on the left of each.
+    Edges(Rc<Vec<Edge>>),
 }
 
 /// One rule's outcome.
@@ -211,6 +214,76 @@ impl Ctx<'_> {
         match v {
             Value::Poly(m) => Ok(m),
             Value::Results(_) => Err("a check result used as a layer".into()),
+            Value::Edges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
+        }
+    }
+
+    /// An operand's edges: a polygon layer's boundary, or an edge layer as it is.
+    fn edges(&mut self, it: &Item) -> Result<Rc<Vec<Edge>>, String> {
+        let v = match it {
+            Item::Layer(n) => self.layer(n)?,
+            Item::Group(g) | Item::Bracket(g) => self.expr(g)?,
+            _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
+        };
+        match v {
+            Value::Poly(m) => Ok(Rc::new(m.edges())),
+            Value::Edges(e) => Ok(e),
+            Value::Results(_) => Err("a check result used as a layer".into()),
+        }
+    }
+
+    /// `EXT|INT a [b] cmp n [cmp n] OPPOSITE [PROJ >= p]`, where an operand in brackets makes the output the
+    /// measured parts of its edges (an edge layer) and no bracket makes it the measured pairs. OPPOSITE: only
+    /// edges that project onto each other, measured square across.
+    fn opposite(&mut self, its: &[Item]) -> Result<Value, String> {
+        let (head, opts) = check_head(its).ok_or("form not run: no comparison")?;
+        let internal = head.starts_with("INT");
+        let mut proj = 0;
+        let mut opposite = false;
+        for o in &opts {
+            if o == "OPPOSITE" {
+                opposite = true;
+            } else if let Some(v) = o.strip_prefix("PROJ >= ") {
+                let v: f64 = v.parse().map_err(|_| format!("form not run: PROJ value {v}"))?;
+                proj = self.um(v);
+            } else {
+                return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
+            }
+        }
+        if !opposite {
+            return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
+        }
+        let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_))).collect();
+        let k = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found a comparison");
+        let mut range = Range::default();
+        let mut i = k;
+        while let (Some(Item::Cmp(c)), Some(n)) = (its.get(i), its.get(i + 1).and_then(|x| self.num(x))) {
+            let v = self.um(n);
+            match c.as_str() {
+                "<" => range.hi = Some((v, false)),
+                "<=" => range.hi = Some((v, true)),
+                ">" => range.lo = Some((v, false)),
+                ">=" => range.lo = Some((v, true)),
+                _ => return Err(format!("form not run: {head} comparison {c}")),
+            }
+            i += 2;
+        }
+        range.proj = proj;
+        let bracketed = matches!(ops.first(), Some(Item::Bracket(_)));
+        if ops.len() > 1 && matches!(ops[1], Item::Bracket(_)) {
+            return Err(format!("form not run: {head} with the second operand in brackets"));
+        }
+        let ea = self.edges(ops[0])?;
+        let eb = if ops.len() > 1 { Some(self.edges(ops[1])?) } else { None };
+        let pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
+        if bracketed {
+            Ok(Value::Edges(Rc::new(measured_parts(&ea, &pairs, eb.is_none()))))
+        } else {
+            let r = pairs
+                .iter()
+                .map(|p| Marker::Edges { a: seg_of(&ea[p.a], p.lo, p.hi), b: seg_of(&eb.as_deref().unwrap_or(&ea)[p.b], p.lo, p.hi), value: p.dist })
+                .collect();
+            Ok(Value::Results(Rc::new(r)))
         }
     }
 
@@ -267,6 +340,13 @@ impl Ctx<'_> {
                     let r = if inside { sh == ar } else { sh == 0 };
                     r != neg
                 }))
+            }
+            _ if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "OPPOSITE")))
+                && check_head(its).is_some_and(|(h, o)| {
+                    (h.starts_with("EXT ") || h.starts_with("INT ")) && o.iter().all(|x| x == "OPPOSITE" || x.starts_with("PROJ >= "))
+                }) =>
+            {
+                self.opposite(its)
             }
             _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
                 let (head, opts) = check_head(its).expect("matched above");
@@ -434,6 +514,107 @@ pub fn level_form(its: &[Item]) -> String {
     v.join(" ")
 }
 
+/// A distance range (each end inclusive or not) and the least shared projection.
+#[derive(Default)]
+struct Range {
+    lo: Option<(i64, bool)>,
+    hi: Option<(i64, bool)>,
+    proj: i64,
+}
+
+impl Range {
+    fn holds(&self, d: i64) -> bool {
+        let lo = self.lo.is_none_or(|(v, inc)| if inc { d >= v } else { d > v });
+        let hi = self.hi.is_none_or(|(v, inc)| if inc { d <= v } else { d < v });
+        lo && hi
+    }
+}
+
+/// One measured pair: edge `a` of the first set, edge `b` of the second (or the same) set, their shared run
+/// `lo..hi` along the axis, and the distance square across.
+struct Pair {
+    a: usize,
+    b: usize,
+    lo: i32,
+    hi: i32,
+    dist: i64,
+}
+
+/// Parallel, opposite edges that project onto each other by at least `proj`, `d` apart with `d` in range
+/// (never 0). External: each edge's outside faces the other. Internal: each edge's inside faces the other
+/// (`eb` None: pairs within `ea`). Measured whatever lies between (the reference measures through a
+/// shielding shape unless told to exclude it).
+fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -> Vec<Pair> {
+    let same = eb.is_none();
+    let eb = eb.unwrap_or(ea);
+    let mut out = Vec::new();
+    for (i, a) in ea.iter().enumerate() {
+        for (j, b) in eb.iter().enumerate() {
+            if (same && j <= i) || a.axis() != b.axis() || a.dir() == b.dir() {
+                continue;
+            }
+            let h = a.axis() == Axis::Horizontal;
+            let span = |e: &Edge| if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
+            let ((a0, a1), (b0, b1)) = (span(a), span(b));
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            if i64::from(hi) - i64::from(lo) < r.proj.max(1) {
+                continue;
+            }
+            // signed offset from a's line to b's line, and a's outward normal along it
+            let off = if h { i64::from(b.a.1) - i64::from(a.a.1) } else { i64::from(b.a.0) - i64::from(a.a.0) };
+            let oa = { let o = crate::drc::outward_edge(a); if h { o.1 } else { o.0 } };
+            let ob = { let o = crate::drc::outward_edge(b); if h { o.1 } else { o.0 } };
+            let facing = if internal { oa * off < 0 && ob * -off < 0 } else { oa * off > 0 && ob * -off > 0 };
+            let d = off.abs();
+            if d == 0 || !facing || !r.holds(d) {
+                continue;
+            }
+            out.push(Pair { a: i, b: j, lo, hi, dist: d });
+        }
+    }
+    out
+}
+
+/// The part `lo..hi` (along its axis) of edge `e`, as `(x1, y1, x2, y2)` in the edge's direction.
+fn seg_of(e: &Edge, lo: i32, hi: i32) -> [i32; 4] {
+    let p = part(e, lo, hi);
+    [p.a.0, p.a.1, p.b.0, p.b.1]
+}
+
+fn part(e: &Edge, lo: i32, hi: i32) -> Edge {
+    let h = e.axis() == Axis::Horizontal;
+    let fwd = if h { e.b.0 > e.a.0 } else { e.b.1 > e.a.1 };
+    let (s, t) = if fwd { (lo, hi) } else { (hi, lo) };
+    if h { Edge { a: (s, e.a.1), b: (t, e.a.1) } } else { Edge { a: (e.a.0, s), b: (e.a.0, t) } }
+}
+
+/// The measured parts of the edges of `ea`: per edge, the union of its measured runs (each pair's `a` side,
+/// and its `b` side too when both come from `ea`).
+fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
+    let mut runs: BTreeMap<usize, Vec<(i32, i32)>> = BTreeMap::new();
+    for p in pairs {
+        runs.entry(p.a).or_default().push((p.lo, p.hi));
+        if both {
+            runs.entry(p.b).or_default().push((p.lo, p.hi));
+        }
+    }
+    let mut out = Vec::new();
+    for (i, mut v) in runs {
+        v.sort_unstable();
+        let mut cur = v[0];
+        for &(lo, hi) in &v[1..] {
+            if lo <= cur.1 {
+                cur.1 = cur.1.max(hi);
+            } else {
+                out.push(part(&ea[i], cur.0, cur.1));
+                cur = (lo, hi);
+            }
+        }
+        out.push(part(&ea[i], cur.0, cur.1));
+    }
+    out
+}
+
 /// `v cmp lim` for a deck comparison word.
 fn compare(v: i64, cmp: &str, lim: i64) -> bool {
     match cmp {
@@ -504,6 +685,10 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
         match cx.expr(&its) {
             Ok(Value::Poly(m)) => markers.extend(every_polygon(&m)),
             Ok(Value::Results(r)) => markers.extend(r.iter().cloned()),
+            Ok(Value::Edges(e)) => markers.extend(e.iter().map(|e| {
+                let s = [e.a.0, e.a.1, e.b.0, e.b.1];
+                Marker::Edges { a: s, b: s, value: e.len() }
+            })),
             Err(why) => return RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] },
         }
     }
@@ -708,6 +893,51 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("EA", Some(1)), ("IA", Some(1)), ("EAB", Some(1)), ("ED", Some(0)), ("EL", Some(0))], "{got:?}");
+    }
+
+    /// Rule (sandwich, the deck's three steps): the edges of A facing B within 37 across (OPPOSITE, run >= 100)
+    /// are kept as an edge layer; of those, the pairs 32..33 apart across A (INT) are kept; each of those faces
+    /// A again 100..140 away, measured through the B between (the reference measures through a shielding shape).
+    /// The wire 32 wide with B 30 away on both sides and A 120 beyond: 2 results, one per side. Each condition
+    /// broken in turn gives 0: wire 40 wide, B on one side only, A 150 beyond.
+    #[test]
+    fn sandwich_edges_and_opposite_ranges() {
+        let deck = "LAYER A 1\nLAYER B 2\nR {\n\
+                    s = EXT [A] B <= 0.037 OPPOSITE PROJ >= 0.1\n\
+                    w = INT [s] >= 0.032 <= 0.033 OPPOSITE PROJ >= 0.1\n\
+                    EXT w A >= 0.1 <= 0.14 OPPOSITE PROJ >= 0.1\n}\n";
+        let case_b = |width: i32, b_above: bool, beyond: i32, b_len: i32| {
+            let mut sh = vec![
+                ((1, 0), rect(0, 0, 1000, width)),
+                ((2, 0), rect(0, -60, b_len, -30)),
+                ((1, 0), rect(0, -beyond - 32, 1000, -beyond)),
+                ((1, 0), rect(0, width + beyond, 1000, width + beyond + 32)),
+            ];
+            if b_above {
+                sh.push(((2, 0), rect(0, width + 30, 1000, width + 60)));
+            }
+            let r = go(deck, &sh);
+            assert!(r[0].1.is_none(), "did not run: {:?}", r[0].1);
+            r[0].2
+        };
+        let case = |width: i32, b_above: bool, beyond: i32| case_b(width, b_above, beyond, 1000);
+        assert_eq!(case(32, true, 120), 2, "the sandwich, both sides");
+        assert_eq!(case(33, true, 120), 2, "33 wide: the range is inclusive");
+        assert_eq!(case(32, true, 140), 2, "140 beyond: inclusive");
+        assert_eq!(case(32, true, 141), 0, "141 beyond");
+        assert_eq!(case_b(32, true, 120, 90), 0, "B below runs only 90 along the wire: under PROJ >= 0.1");
+        assert_eq!(case(31, true, 120), 0, "31 wide: under the range");
+        assert_eq!(case(32, true, 99), 0, "99 beyond: under the range");
+        // B below the wire in two steps, 30 then 20 away, meeting at x = 500: the measured runs 0..500 and
+        // 500..1000 of the wire's bottom edge are one part, not two
+        let parts = go(
+            "LAYER A 1\nLAYER B 2\nP { EXT [A] B <= 0.037 OPPOSITE PROJ >= 0.1 }\n",
+            &[((1, 0), rect(0, 0, 1000, 32)), ((2, 0), rect(0, -60, 500, -30)), ((2, 0), rect(500, -50, 1000, -20))],
+        );
+        assert_eq!((parts[0].1.clone(), parts[0].2), (None, 1), "one merged part of the bottom edge");
+        assert_eq!(case(40, true, 120), 0, "wire too wide");
+        assert_eq!(case(32, false, 120), 0, "B on one side only");
+        assert_eq!(case(32, true, 150), 0, "A too far beyond");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
