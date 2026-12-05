@@ -26,6 +26,7 @@
 //! endside     R.ENDSIDE     20/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80
 //! within      R.INSIDE      20/5+20/6 20/9 200
 //! stitchenc   R.STENC       20/1 20/2 30
+//! beyond      R.NEAR        20/7 20/1+20/2 400
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -109,6 +110,9 @@
 //! - `stitchenc A B d`: the overlap of A and B that lies wholly inside A (reaching A's boundary
 //!   nowhere, `(A AND B) INSIDE (SIZE A BY -1 unit)`), enclosed by A by at least `d`, measured as
 //!   `within`. An overlap that reaches A's edge is not measured.
+//! - `beyond A B d`: the parts of A (a layer or a `+` union) farther than `d` from B (also a
+//!   union): A minus B grown by `d` with square corners (`A NOT (SIZE B BY d)`), each polygon one
+//!   result; with no B, all of A.
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
 //!   says so instead of letting silence read as clean.
 //!
@@ -193,6 +197,8 @@ pub enum Kind {
     /// `a` (a union) enclosed by `b` by at least `d` (see the module text).
     Within { a: Vec<Layer>, b: Layer, d: i64 },
     StitchEnc { a: Layer, b: Layer, d: i64 },
+    /// The parts of `a` farther than `d` from `b`.
+    Beyond { a: Vec<Layer>, b: Vec<Layer>, d: i64 },
     NotChecked { why: String },
 }
 
@@ -253,6 +259,7 @@ impl MaskRule {
             Kind::Sandwich { .. } => "sandwich",
             Kind::EndSide { .. } => "endside",
             Kind::Within { .. } => "within",
+            Kind::Beyond { .. } => "beyond",
             Kind::StitchEnc { .. } => "stitchenc",
             Kind::NotChecked { .. } => "notchecked",
         }
@@ -385,6 +392,10 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "stitchenc" => {
                 want(3)?;
                 Kind::StitchEnc { a: layer(0)?, b: layer(1)?, d: num(2)? }
+            }
+            "beyond" => {
+                want(3)?;
+                Kind::Beyond { a: lset(0)?, b: lset(1)?, d: num(2)? }
             }
             "within" => {
                 want(3)?;
@@ -1258,6 +1269,10 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.insert(*a);
                 want.insert(*b);
             }
+            Kind::Beyond { a, b, .. } => {
+                want.extend(a.iter().copied());
+                want.extend(b.iter().copied());
+            }
             Kind::NotChecked { .. } => {}
         }
         if let Region::Exclude(l) | Region::Only(l) = r.region {
@@ -1295,6 +1310,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Space { layers, .. } => vec![layers],
             Kind::Space2 { a, b, .. } => vec![a, b],
             Kind::Within { a, .. } => vec![a],
+            Kind::Beyond { a, b, .. } => vec![a, b],
             _ => vec![],
         };
         for ls in sets.into_iter().filter(|ls| ls.len() > 1) {
@@ -1368,6 +1384,11 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 (*d, within(ma, &merged[b], *d))
             }
             Kind::StitchEnc { a, b, d } => (*d, stitch_enclosure(&merged[a], &merged[b], *d)),
+            Kind::Beyond { a, b, d } => {
+                let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
+                let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
+                (*d, beyond(ma, mb, *d))
+            }
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
                 let m = &merged[layer];
@@ -1613,6 +1634,18 @@ fn small_polygons(m: &Merged, a: i64, shape: AreaShape) -> Vec<Marker> {
 /// The maximum width: each polygon of the part of `m` wider than `w` ([`wide_part`]; a strip
 /// exactly `w` wide is not wider) is one result, its bounding box and its area. The part, not the
 /// whole polygon that has one: the result is what a `WITH WIDTH > w` selection outputs.
+/// The parts of `ma` farther than `d` from `mb`: `ma` minus `mb` grown by `d` (square corners, as
+/// `SIZE`), one result per polygon.
+fn beyond(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    if ma.tiles.is_empty() {
+        return Vec::new();
+    }
+    let r = i32::try_from(d).unwrap_or(i32::MAX / 2);
+    let near: Vec<Rect> = mb.tiles.iter().map(|t| grown(t, r)).collect();
+    let near = boolean::boolean(&near, &[], Op::Or);
+    every_polygon(&Merged::from_tiles(&boolean::boolean(&ma.tiles, &near, Op::Not)))
+}
+
 /// Each polygon of `m`, as its bounding box with its area: for a layer that must not be drawn.
 fn every_polygon(m: &Merged) -> Vec<Marker> {
     let mut out = Vec::new();
@@ -2400,6 +2433,22 @@ mod tests {
         // a jog: a 30-long step between two long wires makes two short-short vertices? no: each
         // step vertex has one long edge
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 30), bx(1, 1, 470, 0, 1000, 60)]), 0);
+    }
+
+    /// Rule (beyond, `A NOT (SIZE B BY d)`): the part of A farther than d from B is one result per
+    /// polygon; A reaching exactly d from B is clean, one unit more is a result; corners grow square
+    /// (a point diagonal to B within d on both axes is near); no B: all of A.
+    #[test]
+    fn beyond_flags_what_lies_farther_than_d() {
+        let r = "beyond N 1/2 1/1+1/3 400";
+        let b = bx(1, 1, 0, 0, 100, 100);
+        assert_eq!(count(r, vec![b.clone(), bx(1, 2, 100, 0, 500, 100)]), 0, "reaches exactly d");
+        assert_eq!(count(r, vec![b.clone(), bx(1, 2, 100, 0, 501, 100)]), 1, "one unit beyond");
+        assert_eq!(count(r, vec![b.clone(), bx(1, 2, 450, 450, 500, 500)]), 0, "diagonal, within d on both axes");
+        assert_eq!(count(r, vec![b.clone(), bx(1, 2, 2000, 0, 2100, 100), bx(1, 2, 0, 2000, 100, 2100)]), 2, "two far polygons");
+        assert_eq!(count(r, vec![bx(1, 3, 0, 0, 100, 100), bx(1, 2, 100, 0, 501, 100)]), 1, "B is the union");
+        assert_eq!(count(r, vec![bx(1, 2, 0, 0, 10, 10)]), 1, "no B: all of A");
+        assert!(parse("beyond N 1/2 400").is_err(), "needs A, B and d");
     }
 
     /// Rule (forbid): every polygon of the layer is one result, touching shapes merged into one;
