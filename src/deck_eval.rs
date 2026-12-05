@@ -260,10 +260,14 @@ impl Ctx<'_> {
                     r != neg
                 }))
             }
-            "EXT L < n ABUT < n SINGULAR" | "EXT L L < n ABUT < n SINGULAR" | "INT L < n ABUT < n SINGULAR" | "L ENC L < n ABUT < n SINGULAR" | "ENC L L < n ABUT < n SINGULAR" => {
-                if nums.get(1) != Some(&90.0) {
-                    return Err(format!("form not run: {form} with ABUT < {:?}", nums.get(1)));
+            _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
+                let (head, opts) = check_head(its).expect("matched above");
+                let want = ["ABUT < 90", "SINGULAR"];
+                let have: Vec<String> = opts.iter().map(|o| o.replace(".0", "")).collect();
+                if have.len() != want.len() || !want.iter().all(|w| have.iter().any(|h| h == w)) {
+                    return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
+                let form = head;
                 let d = self.um(nums[0]);
                 let a = self.poly(ops[0])?;
                 let r = if form.starts_with("INT") {
@@ -295,6 +299,42 @@ impl Ctx<'_> {
             _ => Err(format!("form not run: {form}")),
         }
     }
+}
+
+/// A check's head (operation, operands in order, its first comparison) and its options as an order-free set:
+/// the deck language lets options come in any order, operands not. Each option word is one element, a
+/// comparison joins the word before it (`ABUT < 90`); a multi-word option (`INSIDE ALSO`) is its words.
+pub fn check_head(its: &[Item]) -> Option<(String, Vec<String>)> {
+    let k = its.iter().position(|i| matches!(i, Item::Cmp(_)))?;
+    let mut end = k + 2; // the comparison and its value
+    if its.get(k + 2).is_some_and(|i| matches!(i, Item::Cmp(_))) {
+        end = k + 4; // a range: >= a <= b
+    }
+    let head = level_form(&its[..end.min(its.len())]);
+    // each word is its own option; a comparison belongs to the word before it
+    let mut opts: Vec<String> = Vec::new();
+    let mut i = end;
+    while i < its.len() {
+        match &its[i] {
+            Item::Words(w) => opts.extend(w.iter().cloned()),
+            Item::Num(v) => opts.push(format!("{v}")),
+            Item::Cmp(c) => {
+                let v = match its.get(i + 1) {
+                    Some(Item::Num(v)) => format!("{v}"),
+                    Some(x) => level_form(std::slice::from_ref(x)),
+                    None => String::new(),
+                };
+                match opts.last_mut() {
+                    Some(o) => *o = format!("{o} {c} {v}"),
+                    None => opts.push(format!("{c} {v}")),
+                }
+                i += 1;
+            }
+            x => opts.push(level_form(std::slice::from_ref(x))),
+        }
+        i += 1;
+    }
+    Some((head, opts))
 }
 
 /// The form of one level: layers and groups as `L`, values as `n`; a prefix `OR` of three or more keeps
@@ -454,7 +494,7 @@ mod tests {
     #[test]
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
-                    E { EXT A < S ABUT < 90 SINGULAR }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
+                    E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
                     N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { SIZE A BY 0.1 }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
