@@ -42,7 +42,7 @@ pub const DISCLAIMER: &str = "Representative diagnostic evidence from the Vyges 
 /// clean, it was not examined, and a reader who is not told that will assume otherwise. The
 /// warning is deliberately blunt, and deliberately placed in the same string as the verdict
 /// so it cannot be separated from it in a quote or a screenshot.
-pub fn provenance(rules: &crate::rules::Rules, unchecked: &[crate::rules::Layer]) -> String {
+pub fn provenance(rules: &crate::rules::Rules, unchecked: &[crate::rules::Layer], inexact: &[crate::drc::Inexact]) -> String {
     let (families, total) = rules.summary();
     // Deliberately does NOT include DISCLAIMER. That sentence describes the rendered views,
     // and this string is emitted whether or not any were rendered -- leading a view-less run
@@ -71,6 +71,30 @@ pub fn provenance(rules: &crate::rules::Rules, unchecked: &[crate::rules::Layer]
             } else {
                 String::new()
             }
+        ));
+    }
+    if !inexact.is_empty() {
+        let names: Vec<String> = inexact
+            .iter()
+            .take(12)
+            .map(|i| {
+                let mut what = Vec::new();
+                if i.boxed > 0 {
+                    what.push(format!("{} angled or curved polygon(s) measured as their bounding box", i.boxed));
+                }
+                if i.paths > 0 {
+                    what.push(format!("{} path(s) not measured", i.paths));
+                }
+                format!("{}/{}: {}", i.layer.num, i.layer.dt, what.join(", "))
+            })
+            .collect();
+        let more = inexact.len().saturating_sub(names.len());
+        s.push_str(&format!(
+            " NOT MEASURED AS DRAWN: {} checked layer(s) [{}{}] — a violation in those shapes can be \
+             missed, and one reported there can be the bounding box's own.",
+            inexact.len(),
+            names.join("; "),
+            if more > 0 { format!("; +{more} more") } else { String::new() }
         ));
     }
     s
@@ -371,7 +395,7 @@ mod provenance_tests {
     #[test]
     fn provenance_names_the_deck_that_produced_the_findings() {
         let r = deck("width 66 100\nspace 68 100\n");
-        let p = provenance(&r, &[]);
+        let p = provenance(&r, &[], &[]);
         assert!(
             p.contains(crate::VERSION),
             "must name the engine version: {p}"
@@ -388,7 +412,7 @@ mod provenance_tests {
     #[test]
     fn partial_coverage_is_stated_loudly_when_layers_went_unexamined() {
         let r = deck("width 66 100\n");
-        let p = provenance(&r, &[Layer::new(68, 0), Layer::new(70, 0)]);
+        let p = provenance(&r, &[Layer::new(68, 0), Layer::new(70, 0)], &[]);
         assert!(p.contains("PARTIAL COVERAGE"), "{p}");
         // it describes the CHECK, so it must not claim things about views that may not exist
         assert!(
@@ -409,7 +433,7 @@ mod provenance_tests {
     /// force. A disclaimer printed unconditionally is one nobody reads.
     #[test]
     fn full_coverage_carries_no_partial_warning() {
-        let p = provenance(&deck("width 66 100\n"), &[]);
+        let p = provenance(&deck("width 66 100\n"), &[], &[]);
         assert!(!p.contains("PARTIAL"), "{p}");
     }
 
@@ -417,7 +441,7 @@ mod provenance_tests {
     fn a_long_unchecked_list_is_capped_and_says_how_many_more() {
         let r = deck("width 66 100\n");
         let many: Vec<Layer> = (0..30).map(|i| Layer::new(100 + i, 0)).collect();
-        let p = provenance(&r, &many);
+        let p = provenance(&r, &many, &[]);
         assert!(p.contains("30 layer(s)"), "the total must be exact: {p}");
         assert!(p.contains("more"), "the elision must be visible: {p}");
     }
@@ -500,5 +524,14 @@ mod provenance_tests {
             with_fill, without,
             "fill must not inflate the checked-rule count"
         );
+    }
+
+    /// Beside the layers no rule examines: the layers examined on something other than the shape.
+    #[test]
+    fn shapes_not_measured_as_drawn_are_named_with_their_layer() {
+        let i = crate::drc::Inexact { layer: Layer::new(1, 0), boxed: 3, paths: 2 };
+        let p = provenance(&deck("width 1 69\n"), &[], &[i]);
+        assert!(p.contains("NOT MEASURED AS DRAWN") && p.contains("1/0: 3 angled") && p.contains("2 path(s)"), "{p}");
+        assert!(!provenance(&deck("width 1 69\n"), &[], &[]).contains("NOT MEASURED"));
     }
 }

@@ -165,7 +165,8 @@ file extension), text + `--json` reports, a `--fail-on-violation` CI exit code.
   doesn't carry; a rule that asks "does this edge lie on the merged wire boundary" (a via
   flush to the wire edge, tip-to-side spacing) needs it. Established DRC engineering (every
   production checker does it), on the build list — not open research;
-- non-Manhattan polygons fall back to their **bounding box**;
+- non-Manhattan polygons fall back to their **bounding box**, and paths are not measured; a run
+  that meets either on a checked layer reports **INCONCLUSIVE**, never CLEAN, and names the layer;
 - spacing, antenna-connectivity, and fill clearance scale via a `vyges-layout`
   **`RegionIndex`** (spatial index) — nearby-shape queries rechecked with the exact
   predicate, results identical to all-pairs; density windowing is still a direct scan;

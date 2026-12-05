@@ -148,16 +148,30 @@ fn render_clusters(viols: &[Violation]) -> String {
     s
 }
 
-fn render_text(viols: &[Violation], db_unit: f64, unchecked: usize) -> String {
+/// What a run did not establish: the layers no rule examines and the checked layers whose shapes
+/// were not all measured as drawn. Empty when the run covers the layout.
+fn gaps(unchecked: usize, inexact: usize) -> String {
+    let mut g = Vec::new();
+    if unchecked > 0 {
+        g.push(format!("{unchecked} layer(s) unexamined"));
+    }
+    if inexact > 0 {
+        g.push(format!("{inexact} layer(s) with shapes not measured as drawn"));
+    }
+    g.join("; ")
+}
+
+fn render_text(viols: &[Violation], db_unit: f64, unchecked: usize, inexact: usize) -> String {
     let um = |dbu: i64| dbu as f64 * db_unit * 1e6; // DB units -> µm
     let mut s = String::new();
     if viols.is_empty() {
         // "CLEAN" over unexamined layers is the wrong word. Nothing was found, but not
         // everything was looked at, and the headline is what gets quoted.
-        if unchecked > 0 {
+        if unchecked > 0 || inexact > 0 {
             s.push_str(&format!(
                 "vyges-drc — INCONCLUSIVE ?  (no violations on the checked layers; \
-                 {unchecked} layer(s) unexamined)\n"
+                 {})\n",
+                gaps(unchecked, inexact)
             ));
         } else {
             s.push_str("vyges-drc — CLEAN ✓  (no violations)\n");
@@ -240,6 +254,18 @@ fn render_text(viols: &[Violation], db_unit: f64, unchecked: usize) -> String {
     s
 }
 
+/// The `coverage` note of the machine payload; as [`gaps`], in full sentences.
+fn note(unchecked: usize, inexact: usize) -> String {
+    let mut n = Vec::new();
+    if unchecked > 0 {
+        n.push(format!("{unchecked} layer(s) carry geometry that no rule in this deck examines"));
+    }
+    if inexact > 0 {
+        n.push(format!("{inexact} checked layer(s) have angled, curved or path shapes that were not measured as drawn"));
+    }
+    n.join("; ")
+}
+
 /// The machine payload.
 ///
 /// `clean` is the assertion field, and it is emitted **only when this run can conclude**.
@@ -255,8 +281,8 @@ fn render_text(viols: &[Violation], db_unit: f64, unchecked: usize) -> String {
 /// "evidence indeterminate", which is exactly what a clean result over unexamined layers is.
 /// Reporting `clean: true` there would be the tool asserting something it did not establish.
 /// `verdict_summary` always says which case this is, so the status is never bare.
-fn render_json(viols: &[Violation], unchecked: usize) -> String {
-    let partial = unchecked > 0;
+fn render_json(viols: &[Violation], unchecked: usize, inexact: usize) -> String {
+    let partial = unchecked > 0 || inexact > 0;
     let mut s = String::from("{\n");
     // A defect found on a layer that WAS checked stands on its own; incomplete coverage can
     // only ever downgrade a pass, never upgrade or excuse a failure.
@@ -264,8 +290,8 @@ fn render_json(viols: &[Violation], unchecked: usize) -> String {
         format!("{} violation(s) found", viols.len())
     } else if partial {
         format!(
-            "no violations on the checked layers, but {unchecked} layer(s) carry geometry \
-             no rule examines — this run did not establish that the layout is clean"
+            "no violations on the checked layers, but {} — this run did not establish that the layout is clean",
+            note(unchecked, inexact)
         )
     } else {
         "no violations; every layer with geometry was examined".to_string()
@@ -284,13 +310,14 @@ fn render_json(viols: &[Violation], unchecked: usize) -> String {
         "  \"coverage\": {{\"complete\": {}, \"note\": \"{}\"}},\n",
         !partial,
         if partial {
-            format!("{unchecked} layer(s) carry geometry that no rule in this deck examines")
+            note(unchecked, inexact)
         } else {
             "every layer with geometry was examined by at least one rule".to_string()
         }
     ));
     s.push_str(&format!("  \"verdict_summary\": \"{verdict}\",\n"));
     s.push_str(&format!("  \"unchecked_layers\": {unchecked},\n"));
+    s.push_str(&format!("  \"inexact_layers\": {inexact},\n"));
     s.push_str(&format!("  \"violations\": {},\n", viols.len()));
     let clusters = cluster::cluster(viols);
     s.push_str("  \"clusters\": [\n");
@@ -691,11 +718,19 @@ pub fn main() {
     // correctness, and a reader not told so will assume otherwise — so this rides with the
     // verdict everywhere the verdict goes, not in a footnote.
     let unchecked = drc::unchecked_layers(&cell, &rules);
-    let provenance = views::provenance(&rules, &unchecked);
+    let inexact = drc::inexact_layers(&cell, &rules);
+    let provenance = views::provenance(&rules, &unchecked, &inexact);
     if !unchecked.is_empty() {
         diag!(
             "warning: {} layer(s) carry geometry no rule examines — this run is PARTIAL",
             unchecked.len()
+        );
+    }
+
+    if !inexact.is_empty() {
+        diag!(
+            "warning: {} checked layer(s) have shapes not measured as drawn (angled, curved or path) — this run is PARTIAL",
+            inexact.len()
         );
     }
 
@@ -734,10 +769,10 @@ pub fn main() {
     };
 
     let text = if json {
-        let j = with_view_paths(&render_json(&viols, unchecked.len()), &views, &provenance);
+        let j = with_view_paths(&render_json(&viols, unchecked.len(), inexact.len()), &views, &provenance);
         with_report_path(&j, opt(&args, "-o").as_deref())
     } else {
-        let mut t = render_text(&viols, lib.db_unit, unchecked.len());
+        let mut t = render_text(&viols, lib.db_unit, unchecked.len(), inexact.len());
         t.push_str(&format!("\n  {provenance}\n"));
         t
     };
@@ -782,7 +817,7 @@ mod verdict_tests {
     #[test]
     fn violations_are_a_conclusive_failure_even_on_a_partial_run() {
         for unchecked in [0, 5] {
-            let j = render_json(&[viol()], unchecked);
+            let j = render_json(&[viol()], unchecked, 0);
             assert!(
                 j.contains("\"clean\": false"),
                 "unchecked={unchecked} must still report a definite failure: {j}"
@@ -792,7 +827,7 @@ mod verdict_tests {
 
     #[test]
     fn a_fully_covered_clean_run_asserts_pass() {
-        let j = render_json(&[], 0);
+        let j = render_json(&[], 0, 0);
         assert!(j.contains("\"clean\": true"), "{j}");
         assert!(j.contains("every layer with geometry was examined"), "{j}");
     }
@@ -803,7 +838,7 @@ mod verdict_tests {
     /// discarded the "nothing was found" half, which is real information.
     #[test]
     fn a_clean_but_partial_run_reports_both_facts() {
-        let j = render_json(&[], 2);
+        let j = render_json(&[], 2, 0);
         assert!(
             j.contains("\"clean\": true"),
             "what the checks found must still be stated: {j}"
@@ -823,16 +858,26 @@ mod verdict_tests {
     /// to infer completeness from a missing key.
     #[test]
     fn a_fully_covered_run_states_its_coverage_is_complete() {
-        let j = render_json(&[], 0);
+        let j = render_json(&[], 0, 0);
         assert!(j.contains("\"complete\": true"), "{j}");
+    }
+
+    /// Every layer has a rule, but a curved shape was measured as its bounding box: not a pass.
+    #[test]
+    fn shapes_not_measured_as_drawn_are_not_a_pass() {
+        let t = render_text(&[], 1e-9, 0, 1);
+        assert!(t.contains("INCONCLUSIVE") && !t.contains("CLEAN"), "{t}");
+        let j = render_json(&[], 0, 1);
+        assert!(j.contains("\"complete\": false") && j.contains("\"inexact_layers\": 1"), "{j}");
+        assert!(j.contains("not measured as drawn"), "{j}");
     }
 
     /// The headline is what gets quoted, so it must not say CLEAN over unexamined layers.
     #[test]
     fn the_text_headline_does_not_claim_clean_on_a_partial_run() {
-        let full = render_text(&[], 1e-9, 0);
+        let full = render_text(&[], 1e-9, 0, 0);
         assert!(full.contains("CLEAN"), "{full}");
-        let partial = render_text(&[], 1e-9, 3);
+        let partial = render_text(&[], 1e-9, 3, 0);
         assert!(
             !partial.contains("CLEAN"),
             "must not read as a pass: {partial}"

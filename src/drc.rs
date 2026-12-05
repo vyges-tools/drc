@@ -621,6 +621,41 @@ pub fn unchecked_layers(cell: &crate::layout::gds::Cell, rules: &Rules) -> Vec<L
     seen.into_iter().collect()
 }
 
+/// A layer the deck checks on which some shapes were not measured as drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inexact {
+    pub layer: Layer,
+    /// Polygons with an edge that is neither horizontal nor vertical, measured as their bounding
+    /// box: a narrow neck or a close approach inside the box is not seen.
+    pub boxed: usize,
+    /// Paths, which no rule measures.
+    pub paths: usize,
+}
+
+/// The checked layers whose result does not stand for the drawn shapes. Finding nothing there is
+/// not evidence that the layer passes, and a violation there may be the bounding box's own.
+pub fn inexact_layers(cell: &crate::layout::gds::Cell, rules: &Rules) -> Vec<Inexact> {
+    let mut seen: BTreeMap<Layer, (usize, usize)> = BTreeMap::new();
+    for e in &cell.elements {
+        let (layer, boxed) = match e {
+            Element::Boundary { layer, datatype, pts } => (Layer::new(*layer, *datatype), !is_manhattan(pts)),
+            Element::Box { layer, boxtype, pts } => (Layer::new(*layer, *boxtype), !is_manhattan(pts)),
+            Element::Path { layer, datatype, .. } => {
+                let layer = Layer::new(*layer, *datatype);
+                if rules.covers(layer) {
+                    seen.entry(layer).or_default().1 += 1;
+                }
+                continue;
+            }
+            Element::Text { .. } | Element::Sref { .. } | Element::Aref { .. } => continue,
+        };
+        if boxed && rules.covers(layer) {
+            seen.entry(layer).or_default().0 += 1;
+        }
+    }
+    seen.into_iter().map(|(layer, (boxed, paths))| Inexact { layer, boxed, paths }).collect()
+}
+
 /// Run the rule deck over the flattened top cell of `lib`.
 pub fn check_library(
     lib: &Library,
@@ -1583,6 +1618,40 @@ mod tests {
             }],
             ..Library::default()
         }
+    }
+
+    /// A curved or angled shape is measured as its bounding box, so a neck far below the minimum
+    /// width finds nothing. The layer must be reported, or that reads as a pass.
+    #[test]
+    fn an_angled_polygon_is_reported_as_not_measured_as_drawn() {
+        let neck = Element::Boundary {
+            layer: 66,
+            datatype: 0,
+            pts: vec![(0, 250), (5000, 15), (10000, 250), (10000, -250), (5000, -15), (0, -250), (0, 250)],
+        };
+        let lib = lib_with(vec![neck]);
+        let rules = Rules::parse("width 66 69\n").unwrap();
+        let (viols, cell) = check_library_parts(&lib, None, &rules).unwrap();
+        assert!(viols.is_empty(), "the bounding box is wide enough: {viols:?}");
+        assert_eq!(inexact_layers(&cell, &rules), vec![Inexact { layer: Layer::new(66, 0), boxed: 1, paths: 0 }]);
+    }
+
+    #[test]
+    fn a_path_on_a_checked_layer_is_reported_and_rectilinear_shapes_are_not() {
+        let path = Element::Path { layer: 66, datatype: 0, width: 30, pts: vec![(0, 0), (1000, 0)] };
+        let ell = Element::Boundary {
+            layer: 66,
+            datatype: 0,
+            pts: vec![(0, 100), (300, 100), (300, 200), (100, 200), (100, 400), (0, 400), (0, 100)],
+        };
+        let rules = Rules::parse("width 66 69\n").unwrap();
+        let (_, cell) = check_library_parts(&lib_with(vec![path, ell.clone()]), None, &rules).unwrap();
+        assert_eq!(inexact_layers(&cell, &rules), vec![Inexact { layer: Layer::new(66, 0), boxed: 0, paths: 1 }]);
+        let (_, cell) = check_library_parts(&lib_with(vec![ell, rect_elem(66, 500, 0, 600, 100)]), None, &rules).unwrap();
+        assert!(inexact_layers(&cell, &rules).is_empty());
+        // a layer no rule checks is `unchecked_layers`' to report, not this one's
+        let (_, cell) = check_library_parts(&lib_with(vec![Element::Path { layer: 7, datatype: 0, width: 30, pts: vec![(0, 0), (9, 0)] }]), None, &rules).unwrap();
+        assert!(inexact_layers(&cell, &rules).is_empty());
     }
 
     #[test]
