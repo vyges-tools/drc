@@ -221,31 +221,6 @@ fn side_margin(inner: &Rect, side: u8, region: &[Rect], idx: &RegionIndex, cap: 
     lo
 }
 
-/// Union-find for grouping touching tiles into connected components.
-struct Uf {
-    p: Vec<usize>,
-}
-impl Uf {
-    fn new(n: usize) -> Uf {
-        Uf {
-            p: (0..n).collect(),
-        }
-    }
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.p[x] != x {
-            self.p[x] = self.p[self.p[x]];
-            x = self.p[x];
-        }
-        x
-    }
-    fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra != rb {
-            self.p[ra] = rb;
-        }
-    }
-}
-
 /// Perpendicular gap and projection-overlap span of two parallel axis-aligned edges;
 /// `None` when they do not overlap in projection.
 fn perp_gap(ea: &Edge, eb: &Edge) -> Option<(i64, i32, i32, bool)> {
@@ -724,7 +699,7 @@ pub fn check_library_parts(
         if Rect::from_boundary(pts).is_some() || !is_manhattan(pts) {
             by_layer.entry(layer).or_default().push(r);
         } else {
-            let tiles = boolean::boolean_poly(&[pts.clone()], &[], Op::Or);
+            let tiles = boolean::boolean_poly(std::slice::from_ref(pts), &[], Op::Or);
             // a shape with no area has no tiles; it keeps its box, as before
             if tiles.is_empty() {
                 by_layer.entry(layer).or_default().push(r);
