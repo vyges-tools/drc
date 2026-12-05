@@ -26,7 +26,7 @@ use std::rc::Rc;
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, every_polygon, ext_pairs, grown, narrow, within, Marker, Merged};
+use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, within, Marker, Merged};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -432,30 +432,6 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
-}
-
-/// Points where A and B (the same layer for a one-layer check) meet at a corner only: around the point, A fills
-/// one quadrant, B the diagonally opposite one, and neither fills the other two (else they share an edge).
-/// One result per point, value 0.
-fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
-    let fills = |m: &Merged, (x, y): (i32, i32), (sx, sy): (i32, i32)| {
-        let q = Rect { x0: x.min(x + sx), y0: y.min(y + sy), x1: x.max(x + sx), y1: y.max(y + sy) };
-        shared(&q, m) > 0
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for t in &a.tiles {
-        for p in [(t.x0, t.y0), (t.x1, t.y0), (t.x0, t.y1), (t.x1, t.y1)] {
-            for (qa, qb, o1, o2) in [((1, 1), (-1, -1), (-1, 1), (1, -1)), ((-1, 1), (1, -1), (1, 1), (-1, -1))] {
-                let diag = (fills(a, p, qa) && fills(b, p, qb)) || (fills(a, p, qb) && fills(b, p, qa));
-                let off = fills(a, p, o1) || fills(a, p, o2) || fills(b, p, o1) || fills(b, p, o2);
-                if diag && !off && seen.insert(p) {
-                    out.push(Marker::Edges { a: [p.0, p.1, p.0, p.1], b: [p.0, p.1, p.0, p.1], value: 0 });
-                }
-            }
-        }
-    }
-    out
 }
 
 /// `v cmp lim` for a deck comparison word.

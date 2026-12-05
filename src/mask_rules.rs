@@ -35,10 +35,12 @@
 //! What each kind measures, on the merged (unioned) shapes of each layer:
 //! - `space L d`: two boundary edges of L facing each other across empty space closer than `d`,
 //!   side to side (projections overlap) or corner to corner (Euclidean); a notch of one polygon
-//!   counts. Edge-to-edge external spacing, the plain same-mask spacing rule.
+//!   counts. Edge-to-edge external spacing, the plain same-mask spacing rule. Two shapes meeting at
+//!   a corner point only are a result too (value 0), as the deck's `SINGULAR` option reads.
 //! - `space2 A B d`: the same between an edge of A and an edge of B, facing each other across
 //!   space that is in neither layer. Shapes of A and B that touch or overlap (a stitch) are not a
-//!   spacing case, unless `touch` is given: then each meeting is a result too (value 0).
+//!   spacing case, unless `touch` is given: then each meeting is a result too (value 0). A meeting
+//!   at a corner point only (no shared edge) is always a result (value 0), as `SINGULAR` reads.
 //! - In `space` and `space2` a layer may be a union, written `L+L...`: the rule reads the merged
 //!   union, so a union spacing counts pairs within each layer and across them.
 //! - `eol L d`: a **line end** is a boundary edge no longer than `eolmax` whose two corners are
@@ -1077,6 +1079,33 @@ pub(crate) fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     found
 }
 
+/// Points where A and B (the same layer for a one-layer check) meet at a corner only: around the point, A fills
+/// one quadrant, B the diagonally opposite one, and neither fills the other two (else they share an edge).
+/// One result per point, value 0.
+pub(crate) fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
+    let fills = |m: &Merged, (x, y): (i32, i32), (sx, sy): (i32, i32)| {
+        let q = Rect { x0: x.min(x + sx), y0: y.min(y + sy), x1: x.max(x + sx), y1: y.max(y + sy) };
+        m.idx.overlaps(&q).into_iter().any(|j| {
+            let u = m.tiles[j as usize];
+            u.x0.max(q.x0) < u.x1.min(q.x1) && u.y0.max(q.y0) < u.y1.min(q.y1)
+        })
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for t in &a.tiles {
+        for p in [(t.x0, t.y0), (t.x1, t.y0), (t.x0, t.y1), (t.x1, t.y1)] {
+            for (qa, qb, o1, o2) in [((1, 1), (-1, -1), (-1, 1), (1, -1)), ((-1, 1), (1, -1), (1, 1), (-1, -1))] {
+                let diag = (fills(a, p, qa) && fills(b, p, qb)) || (fills(a, p, qb) && fills(b, p, qa));
+                let off = fills(a, p, o1) || fills(a, p, o2) || fills(b, p, o1) || fills(b, p, o2);
+                if diag && !off && seen.insert(p) {
+                    out.push(Marker::Edges { a: [p.0, p.1, p.0, p.1], b: [p.0, p.1, p.0, p.1], value: 0 });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// External spacing between edges of `ea` (layer A) and `eb` (layer B): parallel, facing each
 /// other (outward normals toward each other), closer than `d`, across space in neither region.
 /// `run`: side to side only (projecting), with the shared run longer than this.
@@ -1470,12 +1499,15 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Space { layers, d } => {
                 let m = if layers.len() > 1 { &unions[layers] } else { &merged[&layers[0]] };
                 let e = m.edges();
-                (*d, ext_pairs(&e, &e, *d, m, m, None))
+                let mut found = ext_pairs(&e, &e, *d, m, m, None);
+                found.extend(corner_touches(m, m));
+                (*d, found)
             }
             Kind::Space2 { a, b, d, touch } => {
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
                 let mut found = ext_pairs(&ma.edges(), &mb.edges(), *d, ma, mb, None);
+                found.extend(corner_touches(ma, mb));
                 if *touch {
                     found.extend(stitches(ma, mb, false));
                 }
@@ -2755,6 +2787,21 @@ mod tests {
         // them, so only the 10 to the first is a result
         let between = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 40, 100, 60), bx(1, 2, 0, 61, 100, 90)];
         assert_eq!(count(r, between), 1);
+    }
+
+    /// Rule (the deck's SINGULAR, measured on the reference tool per public translator notes): two shapes
+    /// meeting at one corner point are a spacing result (value 0), on one mask and between the masks. A
+    /// shared edge is not (one polygon for `space`; an abutment, a stitch, for `space2`), nor an L's own
+    /// inner corner.
+    #[test]
+    fn a_corner_point_touch_is_a_spacing_result() {
+        let one = "space S 1/1 45";
+        assert_eq!(count(one, vec![bx(1, 1, 0, 0, 100, 100), bx(1, 1, 100, 100, 200, 200)]), 1, "corner touch, one mask");
+        assert_eq!(count(one, vec![bx(1, 1, 0, 0, 100, 100), bx(1, 1, 100, 0, 200, 100)]), 0, "shared edge: one polygon");
+        assert_eq!(count(one, vec![bx(1, 1, 0, 0, 100, 200), bx(1, 1, 100, 100, 200, 200)]), 0, "an L");
+        let two = "space2 X 1/1 1/2 45";
+        assert_eq!(count(two, vec![bx(1, 1, 0, 0, 1000, 200), bx(1, 2, 1000, 200, 1100, 300)]), 1, "corner touch, two masks");
+        assert_eq!(count(two, vec![bx(1, 1, 0, 0, 1000, 200), bx(1, 2, 1000, 100, 1100, 300)]), 0, "abutment: a stitch");
     }
 
     /// Rule (eol): a line end (short edge, two convex corners, long neighbours) looks `d`
