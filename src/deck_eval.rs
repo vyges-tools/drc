@@ -1,0 +1,474 @@
+//! Rule-deck evaluation: runs the rule checks of a deck read by [`crate::deck`] over a layout.
+//!
+//! The stages, each one function, called in order by [`run`]:
+//! 1. [`layer_map`] — `LAYER name n...` and `LAYER MAP g DATATYPE [==] d n`: which drawn (layer, datatype)
+//!    pairs each declared layer reads.
+//! 2. [`definitions`] — every `name = expression` of the deck and of each rule body.
+//! 3. [`eval_rule`] — per rule, each body statement that is not an assignment is an output; layers are
+//!    evaluated on demand and kept (a derived layer is computed once for the whole run).
+//!
+//! Operations run only in the exact forms listed in [`FORMS`], each with the option set it was proven with;
+//! any other form makes the rule NOT RUN with the form named, never a silent pass.
+//!
+//! Semantics (no specification is public; each is a stated interpretation pinned by a unit test):
+//! - Distances are given in microns and compared strictly (`< d`); converted to database units of the layout.
+//! - `A INTERACT B`: polygons of A that overlap B or share an edge with it; a contact at a corner point only
+//!   counts with `SINGULAR ALSO`. `NOT INTERACT` is the rest of A.
+//! - `A INSIDE B`: polygons of A wholly covered by B (a shared edge is inside). `OUTSIDE`: polygons of A that
+//!   share no area with B. `NOT INSIDE` / `NOT OUTSIDE` are the rest of A.
+//! - Polygons are the connected parts of the merged layer (an edge in common joins; a corner point does not).
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
+use crate::layout::boolean::{self, Op};
+use crate::layout::geom::Rect;
+use crate::mask_rules::{bbox_of, components, every_polygon, ext_pairs, narrow, within, Marker, Merged};
+
+/// The forms that run (per parenthesis level, groups as `L`, values as `n`).
+pub const FORMS: &[&str] = &[
+    "L AND L",
+    "L NOT L",
+    "L OR L",
+    "OR L L...",
+    "COPY L",
+    "L INTERACT L",
+    "L INTERACT L SINGULAR ALSO",
+    "L NOT INTERACT L",
+    "L INSIDE L",
+    "L NOT INSIDE L",
+    "L OUTSIDE L",
+    "L NOT OUTSIDE L",
+    "EXT L < n ABUT < 90 SINGULAR",
+    "EXT L L < n ABUT < 90 SINGULAR",
+    "INT L < n ABUT < 90 SINGULAR",
+    "L ENC L < n ABUT < 90 SINGULAR",
+    "ENC L L < n ABUT < 90 SINGULAR",
+    "AREA L < n",
+    "NOT RECTANGLE L ORTHOGONAL ONLY",
+];
+
+/// What an expression evaluates to.
+#[derive(Clone)]
+pub(crate) enum Value {
+    Poly(Rc<Merged>),
+    Results(Rc<Vec<Marker>>),
+}
+
+/// One rule's outcome.
+#[derive(Debug, Clone)]
+pub struct RuleRun {
+    pub name: String,
+    /// `None` when it ran; the reason when it did not.
+    pub not_run: Option<String>,
+    pub markers: Vec<Marker>,
+}
+
+/// Declared layer name -> the drawn (layer, datatype) pairs it reads; `None` datatype = any.
+/// Drawn polygons by (layer, datatype).
+pub type Drawn = BTreeMap<(i16, i16), Vec<Vec<(i32, i32)>>>;
+
+pub type LayerSources = HashMap<String, Vec<(i16, Option<i16>)>>;
+
+/// Stage 1: declared layer name -> the drawn (layer, datatype) pairs it reads; `None` datatype = any.
+pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
+    let mut nums: Vec<(String, Vec<i64>)> = Vec::new();
+    let mut maps: HashMap<i64, Vec<(i16, Option<i16>)>> = HashMap::new();
+    let mut problems = Vec::new();
+    for st in stmts {
+        let Stmt::Plain { toks, at } = st else { continue };
+        let w = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.as_str()) } else { None };
+        let n = |i: usize| if let Some(Tok::Num(v)) = toks.get(i) { Some(*v as i64) } else { None };
+        if !w(0).is_some_and(|h| h.eq_ignore_ascii_case("LAYER")) {
+            continue;
+        }
+        if w(1).is_some_and(|m| m.eq_ignore_ascii_case("MAP")) {
+            // LAYER MAP g DATATYPE [==] d n
+            let ok = (|| {
+                let g = n(2)?;
+                if !w(3)?.eq_ignore_ascii_case("DATATYPE") {
+                    return None;
+                }
+                let (d, k) = match toks.get(4)? {
+                    Tok::Sym(e) if e == "==" => (n(5)?, 6),
+                    Tok::Num(v) => (*v as i64, 5),
+                    _ => return None,
+                };
+                let t = n(k)?;
+                Some((g, d, t))
+            })();
+            match ok {
+                Some((g, d, t)) => maps.entry(t).or_default().push((g as i16, Some(d as i16))),
+                None => {
+                    // TEXTTYPE maps and ranges carry no polygons of this milestone
+                    if !toks.iter().any(|t| matches!(t, Tok::Word(x) if x.eq_ignore_ascii_case("TEXTTYPE"))) {
+                        problems.push(format!("{}:{} LAYER MAP form not read", at.0, at.1));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(name) = w(1) {
+            let v: Vec<i64> = toks[2..].iter().filter_map(|t| if let Tok::Num(x) = t { Some(*x as i64) } else { None }).collect();
+            nums.push((name.to_string(), v));
+        }
+    }
+    let mut out = HashMap::new();
+    for (name, v) in nums {
+        let mut src = Vec::new();
+        for n in v {
+            match maps.get(&n) {
+                Some(m) => src.extend(m.iter().copied()),
+                None => src.push((n as i16, None)),
+            }
+        }
+        out.insert(name, src);
+    }
+    (out, problems)
+}
+
+/// Stage 2: every `name = expression` (deck level and inside rule bodies), as tokens of the right side.
+pub fn definitions(stmts: &[Stmt]) -> HashMap<String, Vec<Tok>> {
+    let mut d = HashMap::new();
+    let mut take = |toks: &[Tok]| {
+        if let (Some(Tok::Word(n)), Some(Tok::Sym(e))) = (toks.first(), toks.get(1)) {
+            if e == "=" {
+                d.insert(n.clone(), toks[2..].to_vec());
+            }
+        }
+    };
+    for st in stmts {
+        match st {
+            Stmt::Plain { toks, .. } => take(toks),
+            Stmt::Rule { body, .. } => body.iter().for_each(|t| take(t)),
+        }
+    }
+    d
+}
+
+/// The evaluation state: drawn polygons, definitions, values computed so far, units.
+pub(crate) struct Ctx<'a> {
+    pub sy: &'a Symbols,
+    pub defs: &'a HashMap<String, Vec<Tok>>,
+    pub map: &'a LayerSources,
+    /// drawn polygons by (layer, datatype)
+    pub drawn: &'a Drawn,
+    pub vars: &'a HashMap<String, f64>,
+    /// database units per micron
+    pub per_um: f64,
+    pub memo: HashMap<String, Result<Value, String>>,
+}
+
+impl Ctx<'_> {
+    fn um(&self, v: f64) -> i64 {
+        (v * self.per_um).round() as i64
+    }
+
+    fn num(&self, it: &Item) -> Option<f64> {
+        match it {
+            Item::Num(v) => Some(*v),
+            Item::Var(n) => self.vars.get(n).copied(),
+            _ => None,
+        }
+    }
+
+    /// A named layer: drawn, or derived (evaluated once).
+    fn layer(&mut self, name: &str) -> Result<Value, String> {
+        if let Some(v) = self.memo.get(name) {
+            return v.clone();
+        }
+        // a guard against a definition that reads itself
+        self.memo.insert(name.to_string(), Err(format!("{name} reads itself")));
+        let v = if let Some(toks) = self.defs.get(name) {
+            let its = items(toks, self.sy);
+            self.expr(&its)
+        } else if let Some(src) = self.map.get(name) {
+            let mut polys: Vec<Vec<(i32, i32)>> = Vec::new();
+            for (l, d) in src {
+                for ((dl, dd), ps) in self.drawn {
+                    if dl == l && d.is_none_or(|d| d == *dd) {
+                        polys.extend(ps.iter().cloned());
+                    }
+                }
+            }
+            Ok(Value::Poly(Rc::new(Merged::new(&polys))))
+        } else {
+            Err(format!("layer {name} is neither drawn nor derived"))
+        };
+        self.memo.insert(name.to_string(), v.clone());
+        v
+    }
+
+    fn poly(&mut self, it: &Item) -> Result<Rc<Merged>, String> {
+        let v = match it {
+            Item::Layer(n) => self.layer(n)?,
+            Item::Group(g) => self.expr(g)?,
+            _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
+        };
+        match v {
+            Value::Poly(m) => Ok(m),
+            Value::Results(_) => Err("a check result used as a layer".into()),
+        }
+    }
+
+    /// One expression (one parenthesis level, its groups evaluated as operands).
+    pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        let form = level_form(its);
+        let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
+        let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
+        let poly = |m: Merged| Ok(Value::Poly(Rc::new(m)));
+        match form.as_str() {
+            "L" => match its.first() {
+                Some(Item::Layer(n)) => self.layer(n),
+                Some(Item::Group(g)) => self.expr(g),
+                _ => Err("empty expression".into()),
+            },
+            "L AND L" | "L NOT L" | "L OR L" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let op = match form.as_str() {
+                    "L AND L" => Op::And,
+                    "L NOT L" => Op::Not,
+                    _ => Op::Or,
+                };
+                poly(Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, op)))
+            }
+            "COPY L" => Ok(Value::Poly(self.poly(ops[0])?)),
+            f if f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L") => {
+                let mut tiles: Vec<Rect> = Vec::new();
+                for o in &ops {
+                    tiles.extend(self.poly(o)?.tiles.iter().copied());
+                }
+                poly(Merged::from_tiles(&tiles))
+            }
+            "L INTERACT L" | "L INTERACT L SINGULAR ALSO" | "L NOT INTERACT L" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let singular = form.ends_with("SINGULAR ALSO");
+                let keep = !form.starts_with("L NOT");
+                poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
+            }
+            "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let inside = form.contains("INSIDE");
+                let neg = form.starts_with("L NOT");
+                poly(select(&a, |ts| {
+                    let sh: i64 = ts.iter().map(|t| shared(t, &b)).sum();
+                    let ar: i64 = ts.iter().map(area).sum();
+                    let r = if inside { sh == ar } else { sh == 0 };
+                    r != neg
+                }))
+            }
+            "EXT L < n ABUT < n SINGULAR" | "EXT L L < n ABUT < n SINGULAR" | "INT L < n ABUT < n SINGULAR" | "L ENC L < n ABUT < n SINGULAR" | "ENC L L < n ABUT < n SINGULAR" => {
+                if nums.get(1) != Some(&90.0) {
+                    return Err(format!("form not run: {form} with ABUT < {:?}", nums.get(1)));
+                }
+                let d = self.um(nums[0]);
+                let a = self.poly(ops[0])?;
+                let r = if form.starts_with("INT") {
+                    narrow(&a, d)
+                } else if form.contains("ENC") {
+                    // ENC A B: how far B extends past A, i.e. A within B by d
+                    within(&a, &*self.poly(ops[1])?, d)
+                } else if ops.len() == 2 {
+                    let b = self.poly(ops[1])?;
+                    ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None)
+                } else {
+                    let e = a.edges();
+                    ext_pairs(&e, &e, d, &a, &a, None)
+                };
+                Ok(Value::Results(Rc::new(r)))
+            }
+            "AREA L < n" => {
+                let a = self.poly(ops[0])?;
+                let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
+                poly(select(&a, |ts| ts.iter().map(area).sum::<i64>() < lim))
+            }
+            "NOT RECTANGLE L ORTHOGONAL ONLY" => {
+                let a = self.poly(ops[0])?;
+                poly(select(&a, |ts| {
+                    let bb = bbox_of(ts).expect("a polygon has a tile");
+                    ts.iter().map(area).sum::<i64>() != area(&bb)
+                }))
+            }
+            _ => Err(format!("form not run: {form}")),
+        }
+    }
+}
+
+/// The form of one level: layers and groups as `L`, values as `n`; a prefix `OR` of three or more keeps
+/// its operands (`OR L L L`).
+pub fn level_form(its: &[Item]) -> String {
+    let v: Vec<String> = its
+        .iter()
+        .map(|i| match i {
+            Item::Layer(_) | Item::Group(_) => "L".to_string(),
+            Item::Num(_) | Item::Var(_) => "n".to_string(),
+            Item::Str(_) => "s".to_string(),
+            Item::Words(w) => w.join(" "),
+            Item::Cmp(c) | Item::Sym(c) => c.clone(),
+            Item::Bracket(_) => "[..]".to_string(),
+        })
+        .collect();
+    v.join(" ")
+}
+
+fn area(t: &Rect) -> i64 {
+    i64::from(t.x1 - t.x0) * i64::from(t.y1 - t.y0)
+}
+
+/// The area tile `t` shares with region `l` (its tiles are disjoint after the merge).
+fn shared(t: &Rect, l: &Merged) -> i64 {
+    l.idx
+        .overlaps(t)
+        .into_iter()
+        .map(|j| {
+            let u = l.tiles[j as usize];
+            let w = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+            let h = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+            if w > 0 && h > 0 { w * h } else { 0 }
+        })
+        .sum()
+}
+
+/// Does tile `t` touch region `l`: overlap or a shared edge of positive length; a corner point only when
+/// `singular`.
+fn contact(t: &Rect, l: &Merged, singular: bool) -> bool {
+    l.idx.within(t, 1, None).into_iter().any(|j| {
+        let u = l.tiles[j as usize];
+        let ox = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+        let oy = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+        ox >= 0 && oy >= 0 && (singular || ox > 0 || oy > 0)
+    })
+}
+
+/// The polygons of `m` for which `keep` holds (given the polygon's tiles).
+fn select(m: &Merged, keep: impl Fn(&[Rect]) -> bool) -> Merged {
+    let mut out: Vec<Rect> = Vec::new();
+    for c in components(m) {
+        let ts: Vec<Rect> = c.iter().map(|&i| m.tiles[i]).collect();
+        if keep(&ts) {
+            out.extend(ts);
+        }
+    }
+    Merged::from_tiles(&out)
+}
+
+/// Stage 3: one rule — every body statement that is not an assignment is an output.
+pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun {
+    let mut markers = Vec::new();
+    for toks in body {
+        if matches!(toks.get(1), Some(Tok::Sym(e)) if e == "=") {
+            continue;
+        }
+        let its = items(toks, cx.sy);
+        match cx.expr(&its) {
+            Ok(Value::Poly(m)) => markers.extend(every_polygon(&m)),
+            Ok(Value::Results(r)) => markers.extend(r.iter().cloned()),
+            Err(why) => return RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] },
+        }
+    }
+    RuleRun { name: name.to_string(), not_run: None, markers }
+}
+
+/// The driver: the three stages in order, for the rules named (all when `only` is empty).
+pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
+    let sy = crate::deck::symbols(stmts);
+    let (map, problems) = layer_map(stmts);
+    let defs = definitions(stmts);
+    let mut vars = HashMap::new();
+    for st in stmts {
+        if let Stmt::Plain { toks, .. } = st {
+            if let (Some(Tok::Word(h)), Some(Tok::Word(n)), Some(Tok::Num(v))) = (toks.first(), toks.get(1), toks.get(2)) {
+                if h.eq_ignore_ascii_case("VARIABLE") && toks.len() == 3 {
+                    vars.insert(n.clone(), *v);
+                }
+            }
+        }
+    }
+    let mut cx = Ctx { sy: &sy, defs: &defs, map: &map, drawn, vars: &vars, per_um, memo: HashMap::new() };
+    let mut out = Vec::new();
+    for st in stmts {
+        if let Stmt::Rule { name, body, .. } = st {
+            if only.is_empty() || only.iter().any(|o| o == name) {
+                out.push(eval_rule(&mut cx, name, body));
+            }
+        }
+    }
+    (out, problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+        vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    }
+
+    /// Run the rules of `deck` text over shapes given per (layer, datatype); per_um 1000 (nm units).
+    type Shape = ((i16, i16), Vec<(i32, i32)>);
+
+    fn go(deck: &str, shapes: &[Shape]) -> Vec<(String, Option<String>, usize)> {
+        let dir = std::env::temp_dir().join(format!("deck-eval-{}-{}", std::process::id(), deck.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn: Drawn = BTreeMap::new();
+        for (k, p) in shapes {
+            drawn.entry(*k).or_default().push(p.clone());
+        }
+        run(&st, &drawn, 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
+    }
+
+    /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
+    /// ALSO; NOT INTERACT is the rest; INSIDE counts a shared edge as inside; LAYER MAP picks one datatype.
+    #[test]
+    fn selections_and_layer_map() {
+        let deck = "LAYER MAP 1 DATATYPE 0 101\nLAYER MAP 1 DATATYPE 7 102\nLAYER A 101\nLAYER B 102\nLAYER C 2\n\
+                    R1 { A INTERACT B }\nR2 { A INTERACT B SINGULAR ALSO }\nR3 { A NOT INTERACT B }\nR4 { A INSIDE C }\nR5 { A NOT INSIDE C }\n";
+        // a1 overlaps b; a2 meets b at a corner only; a3 apart from b
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(300, 0, 400, 100)),
+            ((1, 0), rect(600, 0, 700, 100)),
+            ((1, 7), rect(50, 50, 150, 60)),
+            ((1, 7), rect(200, 100, 300, 200)),
+            ((2, 0), rect(600, 0, 800, 300)),
+            ((2, 3), rect(0, 0, 1000, 1000)), // another datatype of C's layer: LAYER C 2 reads every datatype
+            ((1, 0), rect(950, 0, 1100, 100)), // a4: partly outside C
+        ];
+        let r = go(deck, &shapes);
+        let n = |i: usize| (r[i].1.clone(), r[i].2);
+        assert_eq!(n(0), (None, 1), "a1 overlaps b; a2 meets b at a corner point only");
+        // b's second shape (200..300, 100..200) meets a2 (300..400, 0..100) at the point (300, 100) only
+        assert_eq!(n(1), (None, 2), "with SINGULAR ALSO the corner point counts");
+        assert_eq!(n(2), (None, 3), "a2, a3 and a4");
+        assert_eq!(n(3), (None, 3), "C reads datatypes 0 and 3 (no LAYER MAP for 2): a1-a3 inside the big one");
+        assert_eq!(n(4), (None, 1), "a4 is partly outside C: not inside");
+    }
+
+    /// Rule (interpretation): EXT/INT/ENC compare strictly in microns (0.1 = 100 units); a form or option set
+    /// not proven yet makes the rule NOT RUN with the form named.
+    #[test]
+    fn checks_strict_and_unknown_forms_not_run() {
+        let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
+                    E { EXT A < S ABUT < 90 SINGULAR }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { SIZE A BY 0.1 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 50, 500)),
+            ((1, 0), rect(150, 0, 200, 500)),   // 100 from the first: not < 0.1
+            ((1, 0), rect(299, 0, 349, 500)),   // 99 from the second: flagged
+            ((2, 0), rect(-20, -20, 70, 520)),  // encloses the first by 20: not < 0.02
+            ((2, 0), rect(140, -19, 210, 519)), // encloses the second by 10 on x: flagged
+        ];
+        let r = go(deck, &shapes);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "only the 99 gap");
+        assert_eq!((r[1].1.clone(), r[1].2), (None, 3), "all three are 50 wide, 50 < 60");
+        assert_eq!((r[2].1.clone(), r[2].2), (None, 0), "50 is not < 50");
+        assert!(r[3].1.is_none() && r[3].2 >= 1, "the 10 enclosure: {:?}", r[3]);
+        assert!(r[4].1.as_deref().is_some_and(|w| w.contains("ABUT")), "{:?}", r[4].1);
+        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("SIZE L BY n")), "{:?}", r[5].1);
+    }
+}

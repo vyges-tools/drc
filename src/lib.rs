@@ -27,6 +27,7 @@ pub use vyges_layout as layout;
 pub mod angled;
 pub mod cluster;
 pub mod deck;
+pub mod deck_eval;
 pub mod drc;
 pub mod mask_log;
 pub mod mask_rules;

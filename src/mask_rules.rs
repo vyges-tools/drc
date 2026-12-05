@@ -693,28 +693,28 @@ pub enum Bridge {
     Two,
 }
 
-struct Merged {
-    tiles: Vec<Rect>,
-    idx: RegionIndex,
+pub(crate) struct Merged {
+    pub(crate) tiles: Vec<Rect>,
+    pub(crate) idx: RegionIndex,
     rings: Vec<Vec<Edge>>,
 }
 
 impl Merged {
-    fn from_tiles(tiles: &[Rect]) -> Merged {
+    pub(crate) fn from_tiles(tiles: &[Rect]) -> Merged {
         let tiles = boolean::boolean(tiles, &[], Op::Or);
         let idx = RegionIndex::build(&tiles);
         let rings = trace_contours(&tiles).iter().map(|r| ring_edges(r)).collect();
         Merged { tiles, idx, rings }
     }
 
-    fn new(polys: &[Vec<(i32, i32)>]) -> Merged {
+    pub(crate) fn new(polys: &[Vec<(i32, i32)>]) -> Merged {
         let tiles = boolean::boolean_poly(polys, &[], Op::Or);
         let idx = RegionIndex::build(&tiles);
         let rings = trace_contours(&tiles).iter().map(|r| ring_edges(r)).collect();
         Merged { tiles, idx, rings }
     }
 
-    fn edges(&self) -> Vec<Edge> {
+    pub(crate) fn edges(&self) -> Vec<Edge> {
         self.rings.iter().flatten().copied().collect()
     }
 
@@ -1060,7 +1060,7 @@ fn stitch_enclosure(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     within(&Merged::from_tiles(&keep), ma, d)
 }
 
-fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+pub(crate) fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     let Some(ext) = bbox_of(&ma.tiles) else {
         return Vec::new();
     };
@@ -1080,7 +1080,7 @@ fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
 /// External spacing between edges of `ea` (layer A) and `eb` (layer B): parallel, facing each
 /// other (outward normals toward each other), closer than `d`, across space in neither region.
 /// `run`: side to side only (projecting), with the shared run longer than this.
-fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
+pub(crate) fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
     let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
     let d2 = d * d;
@@ -1620,7 +1620,7 @@ fn shape_rule(kind: &Kind, m: &Merged, layers: &[Layer], polys: &BTreeMap<Layer,
 /// Interior width below `d`: two boundary edges of one region facing each other across its
 /// inside (parallel, opposite outward normals, overlapping along their length), closer than `d`,
 /// with the rectangle between them wholly inside the region. The projecting (side to side) form.
-fn narrow(m: &Merged, d: i64) -> Vec<Marker> {
+pub(crate) fn narrow(m: &Merged, d: i64) -> Vec<Marker> {
     let edges = m.edges();
     let boxes: Vec<Rect> = edges.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
@@ -1690,7 +1690,7 @@ fn interacting_part(m: &Merged, l: &Merged) -> Merged {
     Merged::from_tiles(&keep)
 }
 
-fn components(m: &Merged) -> Vec<Vec<usize>> {
+pub(crate) fn components(m: &Merged) -> Vec<Vec<usize>> {
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
             p[x] = p[p[x]];
@@ -1841,7 +1841,7 @@ fn bool_step(m: &Merged, op: BoolOp, l: &Merged) -> Merged {
 }
 
 /// Each polygon of `m`, as its bounding box with its area: for a layer that must not be drawn.
-fn every_polygon(m: &Merged) -> Vec<Marker> {
+pub(crate) fn every_polygon(m: &Merged) -> Vec<Marker> {
     let mut out = Vec::new();
     for g in components(m) {
         let tiles: Vec<Rect> = g.iter().map(|&i| m.tiles[i]).collect();
@@ -2337,7 +2337,7 @@ fn off_axis(layers: &[Layer], polys: &BTreeMap<Layer, Vec<Vec<(i32, i32)>>>) -> 
     out
 }
 
-fn bbox_of(tiles: &[Rect]) -> Option<Rect> {
+pub(crate) fn bbox_of(tiles: &[Rect]) -> Option<Rect> {
     tiles.iter().copied().reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
 }
 
