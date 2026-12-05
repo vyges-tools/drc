@@ -294,12 +294,32 @@ impl Ctx<'_> {
                 let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
                 poly(select(&a, |ts| ts.iter().map(area).sum::<i64>() < lim))
             }
-            "NOT RECTANGLE L ORTHOGONAL ONLY" => {
+            // Shapes are rectilinear here, so ORTHOGONAL ONLY (rectangles with orthogonal edges only) changes nothing.
+            "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY" => {
                 let a = self.poly(ops[0])?;
+                let want = !form.starts_with("NOT");
+                poly(select(&a, |ts| is_rectangle(ts) == want))
+            }
+            "NOT RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
+                // Which side each constraint names is not settled by any public source; with both equal it does
+                // not matter, so only that case runs.
+                if nums[0] != nums[1] {
+                    return Err(format!("form not run: {form} with two different sides"));
+                }
+                let a = self.poly(ops[0])?;
+                let s = self.um(nums[0]);
                 poly(select(&a, |ts| {
                     let bb = bbox_of(ts).expect("a polygon has a tile");
-                    ts.iter().map(area).sum::<i64>() != area(&bb)
+                    !(is_rectangle(ts) && i64::from(bb.x1 - bb.x0) == s && i64::from(bb.y1 - bb.y0) == s)
                 }))
+            }
+            "EXTENTS L" => {
+                let a = self.poly(ops[0])?;
+                let boxes: Vec<Rect> = components(&a)
+                    .iter()
+                    .map(|g| bbox_of(&g.iter().map(|&i| a.tiles[i]).collect::<Vec<_>>()).expect("a polygon has a tile"))
+                    .collect();
+                poly(Merged::from_tiles(&boxes))
             }
             _ => Err(format!("form not run: {form}")),
         }
@@ -377,6 +397,12 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// A polygon (its tiles) is a rectangle when it fills its bounding box.
+fn is_rectangle(ts: &[Rect]) -> bool {
+    let bb = bbox_of(ts).expect("a polygon has a tile");
+    ts.iter().map(area).sum::<i64>() == area(&bb)
 }
 
 fn area(t: &Rect) -> i64 {
@@ -547,6 +573,30 @@ mod tests {
         let want = [("G1", 0), ("G2", 1), ("S1", 0), ("S2", 1), ("M", 2), ("V", 2)];
         assert_eq!(got, want.map(|(n, c)| (n.to_string(), c)), "M: the two squares 15 apart merge, the strip stays; \
             V: the 15-wide strip vanishes, the two squares remain");
+    }
+
+    /// Rule: RECTANGLE keeps the polygons that fill their bounding box, NOT RECTANGLE the rest; NOT RECTANGLE
+    /// == s BY == s keeps all but the s x s squares (two different sides: not run); EXTENTS is each polygon's
+    /// bounding box (an L of 100 x 100 becomes the 100 x 100 square: AREA pinned either side of 0.01).
+    #[test]
+    fn rectangles_and_extents() {
+        let deck = "LAYER A 1\n\
+                    RX { RECTANGLE A }\nNR { NOT RECTANGLE A }\nNS { NOT RECTANGLE A == 0.05 BY == 0.05 }\n\
+                    ND { NOT RECTANGLE A == 0.05 BY == 0.1 }\nE1 { AREA (EXTENTS A) < 0.01 }\nE2 { AREA (EXTENTS A) < 0.01001 }\n\
+                    EX { EXTENTS A }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 50, 50)),
+            ((1, 0), rect(200, 0, 250, 100)),
+            ((1, 0), vec![(400, 0), (500, 0), (500, 20), (420, 20), (420, 100), (400, 100)]),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(
+            simple,
+            [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", None), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3))],
+            "E1: the 50 square and 50 x 100 are under 0.01, the L's extent (0.01) is not; {got:?}"
+        );
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
