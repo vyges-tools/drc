@@ -226,11 +226,12 @@ impl Ctx<'_> {
                 Some(Item::Group(g)) => self.expr(g),
                 _ => Err("empty expression".into()),
             },
-            "L AND L" | "L NOT L" | "L OR L" => {
+            // `NOT a b` is the prefix spelling of `a NOT b` (as `OR a b` is of `a OR b`).
+            "L AND L" | "L NOT L" | "L OR L" | "NOT L L" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let op = match form.as_str() {
                     "L AND L" => Op::And,
-                    "L NOT L" => Op::Not,
+                    "L NOT L" | "NOT L L" => Op::Not,
                     _ => Op::Or,
                 };
                 poly(Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, op)))
@@ -243,11 +244,18 @@ impl Ctx<'_> {
                 }
                 poly(Merged::from_tiles(&tiles))
             }
-            "L INTERACT L" | "L INTERACT L SINGULAR ALSO" | "L NOT INTERACT L" => {
+            "L INTERACT L" | "L INTERACT L SINGULAR ALSO" | "L NOT INTERACT L" | "L NOT INTERACT L SINGULAR ALSO" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let singular = form.ends_with("SINGULAR ALSO");
                 let keep = !form.starts_with("L NOT");
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
+            }
+            // Only a corner-point contact: some tile meets the other layer at a point, none by overlap or edge.
+            "L INTERACT L SINGULAR ONLY" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                poly(select(&a, |ts| {
+                    ts.iter().any(|t| contact(t, &b, true)) && !ts.iter().any(|t| contact(t, &b, false))
+                }))
             }
             "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
@@ -300,7 +308,8 @@ impl Ctx<'_> {
                 let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| is_rectangle(ts) == want))
             }
-            "NOT RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
+            "NOT RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" | "RECTANGLE L == n BY == n"
+            | "RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
                 // Which side each constraint names is not settled by any public source; with both equal it does
                 // not matter, so only that case runs.
                 if nums[0] != nums[1] {
@@ -308,9 +317,10 @@ impl Ctx<'_> {
                 }
                 let a = self.poly(ops[0])?;
                 let s = self.um(nums[0]);
+                let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| {
                     let bb = bbox_of(ts).expect("a polygon has a tile");
-                    !(is_rectangle(ts) && i64::from(bb.x1 - bb.x0) == s && i64::from(bb.y1 - bb.y0) == s)
+                    (is_rectangle(ts) && i64::from(bb.x1 - bb.x0) == s && i64::from(bb.y1 - bb.y0) == s) == want
                 }))
             }
             "EXTENTS L" => {
@@ -597,6 +607,28 @@ mod tests {
             [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", None), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3))],
             "E1: the 50 square and 50 x 100 are under 0.01, the L's extent (0.01) is not; {got:?}"
         );
+    }
+
+    /// Rule: against B, a1 overlaps, a2 meets it at one corner point, a3 is apart, a4 shares an edge.
+    /// NOT INTERACT SINGULAR ALSO keeps only a3 (a corner point is contact); NOT INTERACT keeps a2 and a3;
+    /// INTERACT SINGULAR ONLY keeps only a2; `NOT A B` is A NOT B (a1's remainder, a2, a3, a4); RECTANGLE
+    /// == 0.05 BY == 0.05 keeps the three 50 squares, not the 50 x 100 a4.
+    #[test]
+    fn singular_selections_prefix_not_and_sized_rectangles() {
+        let deck = "LAYER A 1\nLAYER B 2\n\
+                    NS { A NOT INTERACT B SINGULAR ALSO }\nNI { A NOT INTERACT B }\nSO { A INTERACT B SINGULAR ONLY }\n\
+                    PN { NOT A B }\nRS { RECTANGLE A == 0.05 BY == 0.05 }\n";
+        let shapes = vec![
+            ((2, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(-30, -30, 20, 20)),
+            ((1, 0), rect(100, 100, 150, 150)),
+            ((1, 0), rect(500, 500, 550, 550)),
+            ((1, 0), rect(-50, 40, 0, 140)),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("NS", Some(1)), ("NI", Some(2)), ("SO", Some(1)), ("PN", Some(4)), ("RS", Some(3))], "{got:?}");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
