@@ -24,6 +24,7 @@ extern crate self as vyges_drc;
 
 pub use vyges_layout as layout;
 
+pub mod angled;
 pub mod cluster;
 pub mod drc;
 pub mod mask_log;

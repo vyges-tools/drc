@@ -261,7 +261,7 @@ fn note(unchecked: usize, inexact: usize) -> String {
         n.push(format!("{unchecked} layer(s) carry geometry that no rule in this deck examines"));
     }
     if inexact > 0 {
-        n.push(format!("{inexact} checked layer(s) have angled, curved or path shapes that were not measured as drawn"));
+        n.push(format!("{inexact} checked layer(s) have path shapes, or angled or curved shapes under a rule that takes their bounding box, so were not measured as drawn"));
     }
     n.join("; ")
 }
@@ -862,7 +862,7 @@ mod verdict_tests {
         assert!(j.contains("\"complete\": true"), "{j}");
     }
 
-    /// Every layer has a rule, but a curved shape was measured as its bounding box: not a pass.
+    /// Every layer has a rule, but a shape was not measured as drawn: not a pass.
     #[test]
     fn shapes_not_measured_as_drawn_are_not_a_pass() {
         let t = render_text(&[], 1e-9, 0, 1);

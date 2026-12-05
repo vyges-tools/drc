@@ -58,6 +58,7 @@ so `space 66 …` (datatype-blind) would union them and flag the contact-to-poly
 width      66/20   150             # min width on drawn poly (66/20)
 space      66/20   210             # min spacing on drawn poly
 width      68      170             # bare layer == datatype 0
+width      1/0     60 angle_limit 80  # angled layer: edges meeting at 80 degrees or more are not paired
 area       68     20000           # min polygon area (dbu²) on layer 68
 density    68     20 70 100000    # coverage on 68 must be 20–70% per 100000-dbu window
 connect    5      68              # layers 5 & 68 connect where they overlap (via/contact)
@@ -165,8 +166,11 @@ file extension), text + `--json` reports, a `--fail-on-violation` CI exit code.
   doesn't carry; a rule that asks "does this edge lie on the merged wire boundary" (a via
   flush to the wire edge, tip-to-side spacing) needs it. Established DRC engineering (every
   production checker does it), on the build list — not open research;
-- non-Manhattan polygons fall back to their **bounding box**, and paths are not measured; a run
-  that meets either on a checked layer reports **INCONCLUSIVE**, never CLEAN, and names the layer;
+- on a layer that holds **angled or curved** polygons, `width` and `space` are measured on the
+  merged true outline, with KLayout's edge-pair semantics (Euclidean distance, an optional
+  `angle_limit`, shielding), and `area` on each drawn shape; the other rules still take such a
+  polygon as its **bounding box**, and paths are not measured. A run where a boxing rule or a
+  path meets a checked layer reports **INCONCLUSIVE**, never CLEAN, and names the layer;
 - spacing, antenna-connectivity, and fill clearance scale via a `vyges-layout`
   **`RegionIndex`** (spatial index) — nearby-shape queries rechecked with the exact
   predicate, results identical to all-pairs; density windowing is still a direct scan;
@@ -202,10 +206,10 @@ violation report and measured against the existing baseline. Each names a **code
    suite — this engine's brute-force-equivalence spacing test (`indexed_spacing_matches_brute_force_at_scale`
    in `drc.rs`) and `vyges-layout`'s boolean-vs-rasterizer and GDS↔OASIS round-trip tests —
    and generalize them into a corpus-driven harness.
-2. **General-angle / non-Manhattan geometry.** Non-rectangular polygons currently fall back
-   to their bounding box. *Open question:* exact width, spacing, and area on rectilinear —
-   and eventually all-angle — polygons. *Start from:* the bbox fallback in `drc.rs::elem_rect`
-   / `polys_on`, and general clipping in `vyges-layout`.
+2. **General-angle / non-Manhattan geometry.** Width, space and area are measured on the true
+   outline (`angled.rs`). *Open question:* the remaining rules (enclosure, density, grid and the
+   others) on angled polygons, which still take their bounding box. *Start from:* the merge in
+   `angled.rs` and `drc.rs::boxes_angled`, which lists the rules still boxing.
 3. **Cumulative antenna charge model.** The antenna check is a single-conductor-layer area
    ratio. *Open question:* the cumulative **per-metal-layer charge** model with a
    diode-discharge credit, still deck-driven and open-PDK-validated. *Start from:*

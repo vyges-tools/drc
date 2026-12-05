@@ -25,8 +25,11 @@
 //! boolean OR) — so a via enclosed across abutting rectangles, or flush against a landing
 //! pad, is judged on the real merged shape rather than a bounding box. The per-shape rules
 //! (width/space/area/density) still take each input `Boundary` as drawn and are **not
-//! pre-merged** (depth reserved). Non-Manhattan polygons fall back to their bounding box;
-//! touching/overlapping shapes are treated as connected (not a spacing violation).
+//! pre-merged** (depth reserved). A layer that holds a non-Manhattan polygon has its width and
+//! space measured on the merged true outline instead (see `angled`), and its area per drawn shape;
+//! the other rules take such a polygon as its bounding box, and a run where one of those applies
+//! is reported as not measured as drawn. Touching/overlapping shapes are treated as connected (not
+//! a spacing violation).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -625,8 +628,9 @@ pub fn unchecked_layers(cell: &crate::layout::gds::Cell, rules: &Rules) -> Vec<L
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inexact {
     pub layer: Layer,
-    /// Polygons with an edge that is neither horizontal nor vertical, measured as their bounding
-    /// box: a narrow neck or a close approach inside the box is not seen.
+    /// Polygons with an edge that is neither horizontal nor vertical, on a layer where a rule other
+    /// than width, space and area takes them as their bounding box (those three measure the true
+    /// outline).
     pub boxed: usize,
     /// Paths, which no rule measures.
     pub paths: usize,
@@ -649,11 +653,28 @@ pub fn inexact_layers(cell: &crate::layout::gds::Cell, rules: &Rules) -> Vec<Ine
             }
             Element::Text { .. } | Element::Sref { .. } | Element::Aref { .. } => continue,
         };
-        if boxed && rules.covers(layer) {
+        if boxed && boxes_angled(rules, layer) {
             seen.entry(layer).or_default().0 += 1;
         }
     }
     seen.into_iter().map(|(layer, (boxed, paths))| Inexact { layer, boxed, paths }).collect()
+}
+
+/// Does a rule on `layer` take an angled polygon as its bounding box? Width, space and area measure
+/// the true outline; every other per-shape or merged-region rule does not.
+fn boxes_angled(rules: &Rules, layer: Layer) -> bool {
+    rules.density.contains_key(&layer)
+        || rules.connect.iter().any(|(a, b)| *a == layer || *b == layer)
+        || rules.antenna.iter().any(|a| a.conductor == layer || a.gate == layer)
+        || rules.enclosure.iter().any(|e| e.inner == layer || e.outer == layer)
+        || rules.span.iter().any(|s| s.cut == layer || s.metal == layer)
+        || rules.venc.iter().any(|v| v.inner == layer || v.outer == layer)
+        || rules.grid.iter().any(|g| g.layer == layer)
+        || rules.track.iter().any(|t| t.layer == layer)
+        || rules.corner.iter().any(|c| c.inner == layer || c.outer == layer)
+        || rules.sep.iter().any(|s| s.layer == layer)
+        || rules.c2c.iter().any(|c| c.layer == layer)
+        || rules.runlen.iter().any(|r| r.layer == layer)
 }
 
 /// Run the rule deck over the flattened top cell of `lib`.
@@ -678,12 +699,45 @@ pub fn check_library_parts(
     let top = pick_top(lib, top)?;
     let cell = flatten::flatten(lib, &top)?;
 
-    // shapes per layer (rectangles where possible; bbox for non-Manhattan)
+    // shapes per layer: a rectilinear polygon as the rectangles that tile it, so coverage, grid and
+    // the other per-shape rules see its true outline; an angled polygon as its bounding box (those
+    // rules are reported as not measured as drawn, see `inexact_layers`)
     let mut by_layer: BTreeMap<Layer, Vec<Rect>> = BTreeMap::new();
+    // each drawn shape's true area, and its bounding box (the area rule is per drawn shape)
+    let mut areas: BTreeMap<Layer, Vec<(i64, Rect)>> = BTreeMap::new();
+    // every drawn polygon of a layer that holds an angled one, for the true-outline width/space
+    let mut angled: BTreeMap<Layer, Vec<Vec<(i32, i32)>>> = BTreeMap::new();
     for e in &cell.elements {
         let (layer, rect) = elem_rect(e);
-        if let Some(r) = rect {
+        let Some(r) = rect else { continue };
+        let pts = match e {
+            Element::Boundary { pts, .. } | Element::Box { pts, .. } => pts,
+            _ => continue,
+        };
+        areas.entry(layer).or_default().push((poly_area(pts), r));
+        if Rect::from_boundary(pts).is_some() || !is_manhattan(pts) {
             by_layer.entry(layer).or_default().push(r);
+        } else {
+            let tiles = boolean::boolean_poly(&[pts.clone()], &[], Op::Or);
+            // a shape with no area has no tiles; it keeps its box, as before
+            if tiles.is_empty() {
+                by_layer.entry(layer).or_default().push(r);
+            } else {
+                by_layer.entry(layer).or_default().extend(tiles);
+            }
+        }
+        if !is_manhattan(pts) {
+            angled.entry(layer).or_default();
+        }
+    }
+    for e in &cell.elements {
+        let (layer, pts) = match e {
+            Element::Boundary { layer, datatype, pts } => (Layer::new(*layer, *datatype), pts),
+            Element::Box { layer, boxtype, pts } => (Layer::new(*layer, *boxtype), pts),
+            _ => continue,
+        };
+        if let Some(v) = angled.get_mut(&layer) {
+            v.push(pts.clone());
         }
     }
 
@@ -707,26 +761,31 @@ pub fn check_library_parts(
     let mut viols = Vec::new();
     let no_tiles = Vec::new();
     for (&layer, shapes) in &by_layer {
+        // a layer with an angled shape: width and space on its true outline, the KLayout way
+        let is_angled = angled.contains_key(&layer);
+        if let Some(polys) = angled.get(&layer) {
+            angled_width_space(layer, polys, rules, &mut viols);
+        }
         // width and spacing are both measured on the merged boundary (true outline): a wire
         // drawn as many rectangles is one wide shape, and same-wire geometry is not a gap.
-        if let Some(&min_w) = rules.width.get(&layer) {
+        if let (false, Some(&min_w)) = (is_angled, rules.width.get(&layer)) {
             let tiles = merged_outer.get(&layer).unwrap_or(&no_tiles);
             edge_spacing_check(layer.num, min_w, tiles, true, "width", &mut viols);
         }
-        if let Some(&min_s) = rules.space.get(&layer) {
+        if let (false, Some(&min_s)) = (is_angled, rules.space.get(&layer)) {
             let tiles = merged_outer.get(&layer).unwrap_or(&no_tiles);
             edge_spacing_check(layer.num, min_s, tiles, false, "space", &mut viols);
         }
+        // area is per drawn shape, measured on the shape itself, not its bounding box
         if let Some(&min_a) = rules.area.get(&layer) {
-            for r in shapes {
-                let area = (r.x1 - r.x0) as i64 * (r.y1 - r.y0) as i64;
+            for &(area, r) in areas.get(&layer).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if area < min_a {
                     viols.push(Violation {
                         rule: "area",
                         layer: layer.num,
                         limit: min_a,
                         value: area,
-                        a: *r,
+                        a: r,
                         b: None,
                     });
                 }
@@ -817,6 +876,55 @@ pub fn check_library_parts(
         }
     }
     Ok((viols, cell))
+}
+
+/// The area of a drawn polygon (either orientation), in DB units².
+fn poly_area(pts: &[(i32, i32)]) -> i64 {
+    let n = if pts.len() >= 2 && pts.first() == pts.last() { pts.len() - 1 } else { pts.len() };
+    let s: i128 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a.0 as i128 * b.1 as i128 - b.0 as i128 * a.1 as i128
+        })
+        .sum();
+    (s.abs() / 2) as i64
+}
+
+/// Width and space on a layer that holds an angled shape, measured on its merged true outline (see
+/// `angled`), each as a violation in the usual form: `width` marks the box around the two near
+/// parts, `space` the near part of each edge.
+fn angled_width_space(layer: Layer, polys: &[Vec<(i32, i32)>], rules: &Rules, out: &mut Vec<Violation>) {
+    use crate::angled::{edge_pairs, merge, Relation, Seg};
+    if !rules.width.contains_key(&layer) && !rules.space.contains_key(&layer) {
+        return;
+    }
+    let merged = merge(polys);
+    let rect = |s: &Seg| Rect {
+        x0: s.p1.0.min(s.p2.0) as i32,
+        y0: s.p1.1.min(s.p2.1) as i32,
+        x1: s.p1.0.max(s.p2.0) as i32,
+        y1: s.p1.1.max(s.p2.1) as i32,
+    };
+    let union = |a: Rect, b: Rect| Rect {
+        x0: a.x0.min(b.x0),
+        y0: a.y0.min(b.y0),
+        x1: a.x1.max(b.x1),
+        y1: a.y1.max(b.y1),
+    };
+    if let Some(&d) = rules.width.get(&layer) {
+        let ang = rules.width_angle.get(&layer).copied().unwrap_or(90.0);
+        for p in edge_pairs(Relation::Width, d, ang, &merged) {
+            let a = union(rect(&p.first), rect(&p.second));
+            out.push(Violation { rule: "width", layer: layer.num, limit: d, value: p.distance, a, b: None });
+        }
+    }
+    if let Some(&d) = rules.space.get(&layer) {
+        let ang = rules.space_angle.get(&layer).copied().unwrap_or(90.0);
+        for p in edge_pairs(Relation::Space, d, ang, &merged) {
+            let (a, b) = (rect(&p.first), Some(rect(&p.second)));
+            out.push(Violation { rule: "space", layer: layer.num, limit: d, value: p.distance, a, b });
+        }
+    }
 }
 
 /// Windowed metal-density check: tile the layer's bounding box into `window`-square
@@ -1620,10 +1728,11 @@ mod tests {
         }
     }
 
-    /// A curved or angled shape is measured as its bounding box, so a neck far below the minimum
-    /// width finds nothing. The layer must be reported, or that reads as a pass.
+    /// An angled neck far below the minimum width. It used to be measured as its bounding box and
+    /// found nothing; width now measures the true outline (as KLayout's `width` does) and finds the
+    /// 30-wide neck. A rule that still takes the bounding box (density here) keeps the layer reported.
     #[test]
-    fn an_angled_polygon_is_reported_as_not_measured_as_drawn() {
+    fn an_angled_neck_is_measured_and_a_boxing_rule_is_still_reported() {
         let neck = Element::Boundary {
             layer: 66,
             datatype: 0,
@@ -1632,7 +1741,11 @@ mod tests {
         let lib = lib_with(vec![neck]);
         let rules = Rules::parse("width 66 69\n").unwrap();
         let (viols, cell) = check_library_parts(&lib, None, &rules).unwrap();
-        assert!(viols.is_empty(), "the bounding box is wide enough: {viols:?}");
+        assert!(viols.iter().any(|v| v.rule == "width" && v.value == 30), "the neck: {viols:?}");
+        assert!(viols.iter().all(|v| v.value < 69), "{viols:?}");
+        assert!(inexact_layers(&cell, &rules).is_empty(), "width measures the true outline");
+        let rules = Rules::parse("width 66 69\ndensity 66 0 100 100000\n").unwrap();
+        let (_, cell) = check_library_parts(&lib, None, &rules).unwrap();
         assert_eq!(inexact_layers(&cell, &rules), vec![Inexact { layer: Layer::new(66, 0), boxed: 1, paths: 0 }]);
     }
 
@@ -1652,6 +1765,31 @@ mod tests {
         // a layer no rule checks is `unchecked_layers`' to report, not this one's
         let (_, cell) = check_library_parts(&lib_with(vec![Element::Path { layer: 7, datatype: 0, width: 30, pts: vec![(0, 0), (9, 0)] }]), None, &rules).unwrap();
         assert!(inexact_layers(&cell, &rules).is_empty());
+    }
+
+    /// An L-shape's area and coverage are its own, not its bounding box's. Its bounding box is
+    /// 300 x 300 = 90000; the L is 300x100 + 100x200 = 50000.
+    #[test]
+    fn an_l_shape_is_measured_by_its_own_area_and_coverage() {
+        let ell = Element::Boundary {
+            layer: 66,
+            datatype: 0,
+            pts: vec![(0, 0), (300, 0), (300, 100), (100, 100), (100, 300), (0, 300), (0, 0)],
+        };
+        // area: under a 60000 minimum, as drawn (its box would pass)
+        let v = check_library(&lib_with(vec![ell.clone()]), None, &Rules::parse("area 66 60000\n").unwrap()).unwrap();
+        assert_eq!(v.iter().map(|v| (v.rule, v.value)).collect::<Vec<_>>(), vec![("area", 50000)]);
+        // density over one 300-wide window: 50000 / 90000 = 55%, inside 10..60 (the box would read 100%)
+        let v = check_library(&lib_with(vec![ell]), None, &Rules::parse("density 66 10 60 300\n").unwrap()).unwrap();
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    /// An angled shape's area is its own too: a right triangle of legs 400 has area 80000.
+    #[test]
+    fn an_angled_shape_is_measured_by_its_own_area() {
+        let tri = Element::Boundary { layer: 66, datatype: 0, pts: vec![(0, 0), (400, 0), (0, 400), (0, 0)] };
+        let v = check_library(&lib_with(vec![tri]), None, &Rules::parse("area 66 100000\n").unwrap()).unwrap();
+        assert_eq!(v.iter().map(|v| (v.rule, v.value)).collect::<Vec<_>>(), vec![("area", 80000)]);
     }
 
     #[test]

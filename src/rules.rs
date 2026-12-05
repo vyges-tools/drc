@@ -10,7 +10,11 @@
 //! space     68     140             # min spacing on layer 68 (e.g. met1)
 //! area      68     20000           # min polygon area (dbu²) on layer 68
 //! density   68     20 70 100000    # metal coverage on 68 must be 20–70% per 100000-dbu window
+//! width     1/0    69 angle_limit 80  # edges meeting at 80 degrees or more are not paired
 //! ```
+//!
+//! `angle_limit` applies to layers that carry angled shapes, which are measured on their true
+//! outline the way KLayout's `width`/`space` do (see `angled`); without it the limit is 90.
 //!
 //! A layer is a **GDS layer/datatype** pair, written `num/datatype` (e.g. `66/20`
 //! for sky130 drawn poly). A bare `num` means datatype `0`. This qualification is
@@ -197,6 +201,11 @@ pub struct Rules {
     pub width: BTreeMap<Layer, i64>,
     /// layer → minimum spacing (DB units).
     pub space: BTreeMap<Layer, i64>,
+    /// layer → the `angle_limit` of its width rule, in degrees: edge pairs meeting at this angle or
+    /// more are not tested. Only layers with angled shapes use it; absent means 90.
+    pub width_angle: BTreeMap<Layer, f64>,
+    /// layer → the `angle_limit` of its space rule, as `width_angle`.
+    pub space_angle: BTreeMap<Layer, f64>,
     /// layer → minimum polygon area (DB units²).
     pub area: BTreeMap<Layer, i64>,
     /// layer → windowed metal-density bounds.
@@ -336,18 +345,37 @@ impl Rules {
                     .and_then(|s| Layer::parse(s))
                     .ok_or_else(|| err(what))
             };
+            // an optional `angle_limit <degrees>` after a width or space value
+            let angle = || -> Result<Option<f64>, RulesError> {
+                match toks.get(3) {
+                    None => Ok(None),
+                    Some(&"angle_limit") => toks
+                        .get(4)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|a| *a > 0.0 && *a <= 90.0)
+                        .map(Some)
+                        .ok_or_else(|| err("expected `angle_limit <degrees>`, more than 0 and at most 90")),
+                    Some(_) => Err(err("unexpected text after the value; only `angle_limit <degrees>` may follow")),
+                }
+            };
             match toks[0].to_ascii_lowercase().as_str() {
                 "width" => {
                     r.width.insert(
                         layer,
                         arg(0, "expected an integer minimum width (DB units)")?,
                     );
+                    if let Some(a) = angle()? {
+                        r.width_angle.insert(layer, a);
+                    }
                 }
                 "space" | "spacing" => {
                     r.space.insert(
                         layer,
                         arg(0, "expected an integer minimum spacing (DB units)")?,
                     );
+                    if let Some(a) = angle()? {
+                        r.space_angle.insert(layer, a);
+                    }
                 }
                 "area" => {
                     r.area.insert(
