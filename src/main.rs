@@ -593,6 +593,43 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
     }
 }
 
+/// `deck-compare RESULTS --ours TSV`: compare another engine's results database with our `deck-check` output,
+/// rule by rule on zero vs nonzero. One line per rule: name, their count, our count, verdict (`agree`,
+/// `differ`, `not-run`, `only-theirs`, `only-ours`), then a summary. Exit 0 when no rule that ran differs,
+/// 5 when any does.
+fn deck_compare(args: &[String]) {
+    let Some(res) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        diag!("error: `deck-compare` needs the results database");
+        exit(2);
+    };
+    let Some(ours) = opt(args, "--ours") else {
+        diag!("error: `deck-compare` needs --ours (deck-check output)");
+        exit(2);
+    };
+    let read = |f: &str| {
+        std::fs::read_to_string(f).unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        })
+    };
+    let (theirs, problems) = vyges_loom::deck_results::parse(&read(res));
+    for p in &problems {
+        diag!("warning: {res}: {p}");
+    }
+    let rows = vyges_drc::deck_eval::compare_counts(&theirs, &read(&ours));
+    let show = |v: Option<usize>| v.map_or("-".to_string(), |c| c.to_string());
+    let mut tally: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for r in &rows {
+        println!("{}\t{}\t{}\t{}", r.name, show(r.theirs), show(r.ours), r.verdict);
+        *tally.entry(r.verdict).or_default() += 1;
+    }
+    let summary: Vec<String> = tally.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    println!("# {}", summary.join(", "));
+    if tally.contains_key("differ") {
+        exit(5);
+    }
+}
+
 /// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
 /// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
@@ -823,6 +860,10 @@ pub fn main() {
     }
     if args[0] == "deck-check" {
         deck_check(&args);
+        return;
+    }
+    if args[0] == "deck-compare" {
+        deck_compare(&args);
         return;
     }
     if args[0] == "deck-scan" {

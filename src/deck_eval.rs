@@ -695,6 +695,46 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
     RuleRun { name: name.to_string(), not_run: None, markers }
 }
 
+/// One rule's comparison between another engine's results and ours (`deck-check` output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountRow {
+    pub name: String,
+    /// The other engine's count of results found, None when its results do not list the check.
+    pub theirs: Option<usize>,
+    /// Our count, None when the rule did not run or is not in our output.
+    pub ours: Option<usize>,
+    pub verdict: &'static str,
+}
+
+/// Compare another engine's results with ours rule by rule, on zero vs nonzero: `agree`, `differ`,
+/// `not-run` (we did not run it), `only-theirs` / `only-ours` (absent on the other side). Rows in our order,
+/// then theirs not in ours.
+pub fn compare_counts(theirs: &vyges_loom::deck_results::Results, ours_tsv: &str) -> Vec<CountRow> {
+    let t: HashMap<&str, usize> = theirs.checks.iter().map(|c| (c.name.as_str(), c.count)).collect();
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for l in ours_tsv.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        let (Some(name), Some(st)) = (f.first(), f.get(1)) else { continue };
+        seen.insert(name.to_string());
+        let ours = if *st == "ran" { f.get(2).and_then(|c| c.parse().ok()) } else { None };
+        let th = t.get(name).copied();
+        let verdict = match (th, ours, *st == "ran") {
+            (_, _, false) => "not-run",
+            (None, _, true) => "only-ours",
+            (Some(a), Some(b), true) if (a == 0) == (b == 0) => "agree",
+            _ => "differ",
+        };
+        rows.push(CountRow { name: name.to_string(), theirs: th, ours, verdict });
+    }
+    for c in &theirs.checks {
+        if !seen.contains(&c.name) {
+            rows.push(CountRow { name: c.name.clone(), theirs: Some(c.count), ours: None, verdict: "only-theirs" });
+        }
+    }
+    rows
+}
+
 /// The drawn polygons of a flattened cell by (layer, datatype): boundaries, and paths as their outlines.
 pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
     let mut d: Drawn = BTreeMap::new();
@@ -938,6 +978,21 @@ mod tests {
         assert_eq!(case(40, true, 120), 0, "wire too wide");
         assert_eq!(case(32, false, 120), 0, "B on one side only");
         assert_eq!(case(32, true, 150), 0, "A too far beyond");
+    }
+
+    /// Rule: the comparison is on zero vs nonzero per rule; a rule we did not run is `not-run`, whatever the
+    /// other side found; names on one side only are reported as such.
+    #[test]
+    fn compare_counts_by_rule() {
+        let theirs = vyges_loom::deck_results::parse(
+            "TOP 1000\nA\n3 3 0 d\nB\n0 0 0 d\nC\n2 2 0 d\nD\n0 0 0 d\nT\n1 1 0 d\n",
+        )
+        .0;
+        let ours = "A\tran\t5\nB\tran\t1\nC\tNOT RUN\t0\tform not run: X\nD\tran\t0\nO\tran\t0\n";
+        let rows = compare_counts(&theirs, ours);
+        let v: Vec<(&str, &str)> = rows.iter().map(|r| (r.name.as_str(), r.verdict)).collect();
+        assert_eq!(v, [("A", "agree"), ("B", "differ"), ("C", "not-run"), ("D", "agree"), ("O", "only-ours"), ("T", "only-theirs")]);
+        assert_eq!((rows[2].theirs, rows[2].ours), (Some(2), None), "a rule we did not run keeps their count");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
