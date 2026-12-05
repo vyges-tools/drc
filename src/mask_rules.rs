@@ -56,6 +56,8 @@
 //!   of the `inside=` layer, else of the whole layout; an extent narrower than `minextent=` on
 //!   either axis is not measured at all. Each failing window is one result, its ratio in parts
 //!   per million.
+//! - `interacting=L[+L...]` (shape kinds: `width` ... `joint`): only the polygons of the union that
+//!   touch L (or the union of the layers given) are measured, a shared edge or a corner point counting (`INTERACT L SINGULAR ALSO`).
 //! - `exclude=L` drops a result whose shapes both lie in layer L (touch it); `only=L` keeps only
 //!   those. A region marker, read by interaction.
 //! - `maxwidth L... w`: the part of the union wider than `w` (an opening by a `w` square, as
@@ -211,6 +213,10 @@ pub struct MaskRule {
     pub name: String,
     pub kind: Kind,
     pub region: Region,
+    /// Shape rules only: measure just the polygons of the union that touch this layer, or this
+    /// union of layers (overlap, a shared edge or a corner point), `INTERACT L SINGULAR ALSO`.
+    /// Empty: every polygon.
+    pub interacting: Vec<Layer>,
 }
 
 impl MaskRule {
@@ -295,7 +301,7 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             if why.is_empty() {
                 return Err(err("notchecked needs a reason"));
             }
-            out.push(MaskRule { name, kind: Kind::NotChecked { why }, region: Region::All });
+            out.push(MaskRule { name, kind: Kind::NotChecked { why }, region: Region::All, interacting: Vec::new() });
             continue;
         }
         let (pos, opts): (Vec<&str>, Vec<&str>) = toks[2..].iter().partition(|t| !t.contains('=') && **t != "toeol" && **t != "touch" && **t != "bridge" && **t != "bridge2" && **t != "singular");
@@ -526,7 +532,8 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "widespace" => &["to", "run", "jog"],
             _ => &[],
         };
-        if let Some(k) = kv.keys().find(|k| !allowed.contains(k)) {
+        // `interacting=` is checked below, against the shape kinds
+        if let Some(k) = kv.keys().find(|k| **k != "interacting" && !allowed.contains(k)) {
             return Err(err(&format!("option {k}= does not apply")));
         }
         if toeol && kind != "eol" {
@@ -541,7 +548,17 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
         if singular && kind != "stitch" {
             return Err(err("singular applies to stitch only"));
         }
-        out.push(MaskRule { name, kind: rule, region });
+        let mut interacting: Vec<Layer> = match kv.get("interacting") {
+            Some(v) => v.split('+').map(|t| Layer::parse(t).ok_or_else(|| err("bad interacting= layer"))).collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
+        interacting.sort();
+        interacting.dedup();
+        let shape_kind = matches!(kind, "width" | "area" | "hole" | "shortvertex" | "orthogonal" | "rectangle" | "size" | "maxwidth" | "notch" | "widespace" | "joint");
+        if !interacting.is_empty() && !shape_kind {
+            return Err(err("interacting= applies to the shape kinds only"));
+        }
+        out.push(MaskRule { name, kind: rule, region, interacting });
     }
     Ok(out)
 }
@@ -1204,6 +1221,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
         if let Region::Exclude(l) | Region::Only(l) = r.region {
             want.insert(l);
         }
+        want.extend(r.interacting.iter().copied());
     }
     let mut polys: BTreeMap<Layer, Vec<Vec<(i32, i32)>>> = BTreeMap::new();
     for e in &cell.elements {
@@ -1279,7 +1297,12 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 } else {
                     &merged[&layers[0]]
                 };
-                shape_rule(&r.kind, m, layers, &drawn)
+                if r.interacting.is_empty() {
+                    shape_rule(&r.kind, m, layers, &drawn)
+                } else {
+                    let l = union_of(&r.interacting);
+                    shape_rule(&r.kind, &interacting_part(m, &l), layers, &drawn)
+                }
             }
             Kind::Space { layers, d } => {
                 let m = if layers.len() > 1 { &unions[layers] } else { &merged[&layers[0]] };
@@ -1466,6 +1489,25 @@ fn narrow(m: &Merged, d: i64) -> Vec<Marker> {
 }
 
 /// The polygons of a merged region: groups of its tiles that share an edge of positive length.
+/// The polygons of `m` (its components) that touch `l`: overlap, a shared edge, or a corner point.
+fn interacting_part(m: &Merged, l: &Merged) -> Merged {
+    let mut keep: Vec<Rect> = Vec::new();
+    for c in components(m) {
+        // the index answers overlap; widened by one unit it also returns tiles that only abut or
+        // meet at a corner, which the closed comparison then keeps (as `stitches` does)
+        let meets = |t: &Rect| {
+            l.idx.within(t, 1, None).into_iter().any(|j| {
+                let u = l.tiles[j as usize];
+                u.x0 <= t.x1 && t.x0 <= u.x1 && u.y0 <= t.y1 && t.y0 <= u.y1
+            })
+        };
+        if c.iter().any(|&i| meets(&m.tiles[i])) {
+            keep.extend(c.iter().map(|&i| m.tiles[i]));
+        }
+    }
+    Merged::from_tiles(&keep)
+}
+
 fn components(m: &Merged) -> Vec<Vec<usize>> {
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -2140,6 +2182,32 @@ mod tests {
 
     fn count(rules: &str, els: Vec<Element>) -> usize {
         run(rules, els)[0].1
+    }
+
+    /// Rule (`NOT RECTANGLE (A INTERACT L SINGULAR ALSO) == w BY == h`, and `INT (A INTERACT L
+    /// SINGULAR ALSO) < d`: a fill size and width that apply only to fill touching another layer):
+    /// with `interacting=L` a shape rule measures only the polygons that overlap L, share an edge
+    /// with it, or meet it at a corner point; the others are not measured at all.
+    #[test]
+    fn interacting_measures_only_polygons_touching_the_layer() {
+        let size = "size S 5/1 140 140 interacting=7/0";
+        let wrong = bx(5, 1, 0, 0, 200, 140); // not 140 x 140
+        assert_eq!(count(size, vec![wrong.clone()]), 0, "touching nothing: not measured");
+        assert_eq!(count(size, vec![wrong.clone(), bx(7, 0, 200, 0, 400, 140)]), 1, "sharing an edge");
+        assert_eq!(count(size, vec![wrong.clone(), bx(7, 0, 100, 50, 300, 90)]), 1, "overlapping");
+        assert_eq!(count(size, vec![wrong.clone(), bx(7, 0, 200, 140, 300, 240)]), 1, "a corner point (SINGULAR ALSO)");
+        assert_eq!(count(size, vec![wrong.clone(), bx(7, 0, 201, 0, 400, 140)]), 0, "one unit apart");
+        assert_eq!(count(size, vec![bx(5, 1, 0, 0, 140, 140), bx(7, 0, 140, 0, 400, 140)]), 0, "touching, and the right size");
+        // width: only the touching polygon's narrow part counts
+        let width = "width W 5/1 140 interacting=7/0";
+        let narrow_a = bx(5, 1, 0, 0, 1000, 100);
+        let narrow_b = bx(5, 1, 0, 500, 1000, 600);
+        assert_eq!(count(width, vec![narrow_a.clone(), narrow_b.clone(), bx(7, 0, 1000, 0, 1200, 100)]), 1, "one of two narrow wires touches L");
+        assert!(parse("space S 5/1 100 interacting=7/0").is_err(), "interacting is for the shape kinds");
+        // a union: touching either layer of it counts
+        let either = "size S 5/1 140 140 interacting=7/0+8/0";
+        assert_eq!(count(either, vec![wrong.clone(), bx(8, 0, 200, 0, 400, 140)]), 1, "the second layer of the union");
+        assert_eq!(count(either, vec![wrong.clone(), bx(9, 0, 200, 0, 400, 140)]), 0, "a layer not in it");
     }
 
     /// Rule (`A ENC B < d ABUT <90 SINGULAR`, a fill layer's minimum distance within an outline):
