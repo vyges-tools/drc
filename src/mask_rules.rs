@@ -23,6 +23,7 @@
 //! size        R.SIZE        20/3 20/4 300 200
 //! widespace   R.WIDE        20/0 20/1 20/2 120 50                    [to=W] [run=R]
 //! endside     R.ENDSIDE     20/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80
+//! within      R.INSIDE      20/5+20/6 20/9 200
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -95,6 +96,10 @@
 //!   widened by `ext` at both ends. One result per line end.
 //! - `rectangle L...`: a merged polygon (of the union) that is not a rectangle.
 //! - `size L... w h`: a merged polygon that is not a `w` by `h` rectangle, either way round.
+//! - `within A B d`: A (a layer or a `+` union) enclosed by B by at least `d`: an edge of A facing
+//!   the boundary of B from inside, across space in neither, closer than `d`, and every place A
+//!   touches or crosses B's boundary or lies outside B, a corner point included (value 0).
+//!   Enclosure as `A ENC B < d ABUT <90 SINGULAR`.
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
 //!   says so instead of letting silence read as clean.
 //!
@@ -174,6 +179,8 @@ pub enum Kind {
     Sandwich { a: Layer, b: Layer, wlo: i64, whi: i64, s: i64, run: i64, dlo: i64, dhi: i64 },
     /// A line end facing the side of a narrow part, its own two sides facing metal in a band.
     EndSide { layer: Layer, d: i64, p: EndSideParams },
+    /// `a` (a union) enclosed by `b` by at least `d` (see the module text).
+    Within { a: Vec<Layer>, b: Layer, d: i64 },
     NotChecked { why: String },
 }
 
@@ -228,6 +235,7 @@ impl MaskRule {
             Kind::Joint { .. } => "joint",
             Kind::Sandwich { .. } => "sandwich",
             Kind::EndSide { .. } => "endside",
+            Kind::Within { .. } => "within",
             Kind::NotChecked { .. } => "notchecked",
         }
     }
@@ -355,6 +363,10 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "space2" => {
                 want(3)?;
                 Kind::Space2 { a: lset(0)?, b: lset(1)?, d: num(2)?, touch }
+            }
+            "within" => {
+                want(3)?;
+                Kind::Within { a: lset(0)?, b: layer(1)?, d: num(2)? }
             }
             "oddcycle" => {
                 want(3)?;
@@ -887,6 +899,27 @@ fn eol_gap(e: &Edge, r: &Rect) -> i64 {
     v.max(0) as i64
 }
 
+/// `within`: A enclosed by B by less than `d`. B's outside (its complement over the extent of
+/// both, grown past `d`) is a layer like any other: an edge of A facing it across space in neither
+/// layer, closer than `d`, is the enclosure measured inside B ([`ext_pairs`]), and A meeting it
+/// (touching, a corner point included, or overlapping) is A at or across B's boundary, value 0.
+fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    let Some(ext) = bbox_of(&ma.tiles) else {
+        return Vec::new();
+    };
+    let ext = bbox_of(&mb.tiles).map_or(ext, |b| Rect { x0: ext.x0.min(b.x0), y0: ext.y0.min(b.y0), x1: ext.x1.max(b.x1), y1: ext.y1.max(b.y1) });
+    let r = i32::try_from(d).unwrap_or(i32::MAX - 1).saturating_add(1);
+    let outside = Merged::from_tiles(&boolean::boolean(&[grown(&ext, r)], &mb.tiles, Op::Not));
+    let mut found = ext_pairs(&ma.edges(), &outside.edges(), d, ma, &outside, None);
+    for m in stitches(ma, &outside, true) {
+        if let Marker::Cycle { boxes } = m {
+            let b = boxes[0];
+            found.push(Marker::Edges { a: [b.x0, b.y0, b.x1, b.y1], b: [b.x0, b.y0, b.x1, b.y1], value: 0 });
+        }
+    }
+    found
+}
+
 /// External spacing between edges of `ea` (layer A) and `eb` (layer B): parallel, facing each
 /// other (outward normals toward each other), closer than `d`, across space in neither region.
 /// `run`: side to side only (projecting), with the shared run longer than this.
@@ -1162,6 +1195,10 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::EndSide { layer, .. } => {
                 want.insert(*layer);
             }
+            Kind::Within { a, b, .. } => {
+                want.extend(a.iter().copied());
+                want.insert(*b);
+            }
             Kind::NotChecked { .. } => {}
         }
         if let Region::Exclude(l) | Region::Only(l) = r.region {
@@ -1197,6 +1234,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
         let sets: Vec<&Vec<Layer>> = match &r.kind {
             Kind::Space { layers, .. } => vec![layers],
             Kind::Space2 { a, b, .. } => vec![a, b],
+            Kind::Within { a, .. } => vec![a],
             _ => vec![],
         };
         for ls in sets.into_iter().filter(|ls| ls.len() > 1) {
@@ -1260,6 +1298,10 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::OddCycle { a, b, d } => (*d, odd_cycles(&merged[a], &merged[b], *d)),
             Kind::Stitch { a, b, singular } => (0, stitches(&merged[a], &merged[b], *singular)),
             Kind::EndSide { layer, d, p } => (*d, end_sides(&merged[layer], *d, p)),
+            Kind::Within { a, b, d } => {
+                let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
+                (*d, within(ma, &merged[b], *d))
+            }
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
                 let m = &merged[layer];
@@ -2098,6 +2140,40 @@ mod tests {
 
     fn count(rules: &str, els: Vec<Element>) -> usize {
         run(rules, els)[0].1
+    }
+
+    /// Rule (`A ENC B < d ABUT <90 SINGULAR`, a fill layer's minimum distance within an outline):
+    /// A at least d inside B. Exactly d is clean, one unit less is not; A on B's edge, across it or
+    /// outside B is a result (value 0); the union of the two masks is what is enclosed; a corner of
+    /// A near an inside corner of B is measured corner to corner (Euclidean).
+    #[test]
+    fn within_is_enclosure_by_the_boundary_layer() {
+        let r = "within R.IN 5/1+5/2 9/0 200";
+        let values = |b: Vec<Element>, a: Vec<Element>| -> Vec<i64> {
+            let v: Vec<Element> = b.into_iter().chain(a).collect();
+            let res = check(&lib(v), None, &parse(r).unwrap()).unwrap();
+            res[0].markers.iter().map(|m| match m { Marker::Edges { value, .. } => *value, _ => -1 }).collect()
+        };
+        let square = || vec![bx(9, 0, 0, 0, 2000, 2000)];
+        assert_eq!(values(square(), vec![bx(5, 1, 200, 200, 1800, 1800)]), Vec::<i64>::new(), "exactly 200 inside");
+        assert_eq!(values(square(), vec![bx(5, 1, 199, 200, 1800, 1800)]), vec![199], "199 from the left edge");
+        assert_eq!(values(square(), vec![bx(5, 2, 200, 200, 1800, 1801)]), vec![199], "the other mask counts");
+        assert_eq!(values(square(), vec![bx(5, 1, 0, 500, 300, 800)]), vec![0], "on the edge (abutting)");
+        assert_eq!(values(square(), vec![bx(5, 1, -100, 500, 300, 800)]), vec![0], "across the edge");
+        assert_eq!(values(square(), vec![bx(5, 1, 3000, 500, 3300, 800)]), vec![0], "outside B");
+        assert_eq!(values(square(), vec![bx(5, 1, 500, 500, 900, 900), bx(5, 2, 900, 500, 1300, 900)]), Vec::<i64>::new(), "two masks abutting: one shape");
+        // B an L: its outside has a convex corner at (1000, 1000), the notch
+        let ell = || vec![bx(9, 0, 0, 0, 2000, 1000), bx(9, 0, 0, 1000, 1000, 2000)];
+        let at = |x: i32, y: i32| values(ell(), vec![bx(5, 1, x, y, x + 100, y + 100)]);
+        assert_eq!(at(1200, 1200), vec![0], "in the notch: outside B");
+        assert_eq!(at(1150, 750), vec![150], "below the notch, side to side");
+        assert_eq!(at(800, 800), vec![141], "corner to corner, (100, 100) from the notch corner");
+        assert_eq!(at(700, 700), Vec::<i64>::new(), "corner to corner, 283");
+        // SINGULAR: inside B, A's corner on the notch corner, a point and nothing more
+        assert_eq!(at(900, 900), vec![0], "a corner point on B's boundary");
+        assert_eq!(values(vec![], vec![bx(5, 1, 0, 0, 100, 100)]), vec![0], "no B at all: A is outside it");
+        assert_eq!(values(square(), vec![]), Vec::<i64>::new(), "no A: nothing to enclose");
+        assert!(parse("within R 5/1 9/0").is_err(), "within needs a distance");
     }
 
     /// Rule (maxwidth, `WITH WIDTH > w`): the part wider than w, one result per polygon of it, as
