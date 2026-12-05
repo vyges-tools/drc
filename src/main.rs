@@ -593,6 +593,87 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
     }
 }
 
+/// `deck-scan TOP [--set NAME=VALUE]... [--env-file FILE] [--rules-out FILE]`: read a rule deck (stages 1-2
+/// of the deck reader) and report what it holds: active lines, statements, rule checks, statement heads, and
+/// what the preprocessor could not settle. `--env-file` holds NAME=VALUE lines; `--set` overrides them.
+fn deck_scan(args: &[String]) {
+    let Some(top) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        diag!("error: `deck-scan` needs the deck's top file");
+        exit(2);
+    };
+    let mut env = std::collections::HashMap::new();
+    if let Some(f) = opt(args, "--env-file") {
+        let t = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        });
+        for l in t.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                env.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    for w in args.windows(2) {
+        if w[0] == "--set" {
+            if let Some((k, v)) = w[1].split_once('=') {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    let (lines, un) = vyges_drc::deck::preprocess(std::path::Path::new(top), &env).unwrap_or_else(|e| {
+        diag!("error: {top}: {e}");
+        exit(1);
+    });
+    let (stmts, problems) = vyges_drc::deck::statements(&lines);
+    let mut heads: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut rules = Vec::new();
+    let mut files: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for st in &stmts {
+        match st {
+            vyges_drc::deck::Stmt::Rule { name, at, .. } => {
+                rules.push(format!("{}\t{name}", at.0));
+                *files.entry(at.0.clone()).or_default() += 1;
+            }
+            vyges_drc::deck::Stmt::Plain { toks, .. } => {
+                use vyges_drc::deck::Tok;
+                let h = match (toks.first(), toks.get(1)) {
+                    (Some(Tok::Word(_)), Some(Tok::Sym(e))) if e == "=" => "<assign>".to_string(),
+                    (Some(Tok::Word(w)), Some(Tok::Word(w2))) if w.eq_ignore_ascii_case("LAYER") => format!("LAYER {}", if w2.eq_ignore_ascii_case("MAP") { "MAP" } else { "<name>" }),
+                    (Some(Tok::Word(w)), _) => w.to_ascii_uppercase(),
+                    (Some(t), _) => format!("<{t:?}>"),
+                    (None, _) => "<empty>".to_string(),
+                };
+                *heads.entry(h).or_default() += 1;
+            }
+        }
+    }
+    println!("active lines {} | statements {} | rule checks {} | problems {}", lines.len(), stmts.len(), rules.len(), problems.len());
+    let mut hv: Vec<_> = heads.into_iter().collect();
+    hv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (h, n) in hv.iter().take(40) {
+        println!("  {n:7}  {h}");
+    }
+    println!("statement heads: {}", hv.len());
+    for p in problems.iter().take(20) {
+        println!("problem: {p}");
+    }
+    if !un.unset_options.is_empty() {
+        println!("unset options tested: {:?}", un.unset_options);
+    }
+    for m in &un.missing_includes {
+        println!("missing include: {m}");
+    }
+    for u in &un.unclosed {
+        println!("unclosed: {u}");
+    }
+    if let Some(f) = opt(args, "--rules-out") {
+        std::fs::write(&f, rules.join("\n") + "\n").unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        });
+    }
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") || args.is_empty() {
@@ -612,6 +693,10 @@ pub fn main() {
 
     if args[0] == "mask-check" {
         mask_check(&args, json, fail_on);
+        return;
+    }
+    if args[0] == "deck-scan" {
+        deck_scan(&args);
         return;
     }
     // `fill` is a generator (GDS in -> filled GDS out), not a report — handle early.
