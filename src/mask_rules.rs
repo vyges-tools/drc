@@ -28,6 +28,7 @@
 //! stitchenc   R.STENC       20/1 20/2 30
 //! beyond      R.NEAR        20/7 20/1+20/2 400
 //! expr        R.BOOL        20/7 not 20/1 interact 20/2
+//! neighbors   R.VIACC       20/3 ge 1 100
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -120,6 +121,11 @@
 //!   lie wholly in the right one (a shared edge allowed), `outside` those with no area in common with
 //!   it (a shared edge or corner allowed), `interact` those that meet it (overlap, a shared edge or a
 //!   corner point), `notinteract` those that do not.
+//! - `neighbors A [B] op n d`: the polygons of A (a layer or a `+` union) whose number of neighbours,
+//!   polygons of B (of A itself, the polygon excluded, when B is left out) with a centre closer than `d`
+//!   to its centre, compares `op` (`ge`, `gt`, `eq`, `le`, `lt`) to `n`; each one result, valued by its
+//!   count. A centre is the middle of the polygon's bounding box; the distance is Euclidean (the deck's
+//!   `WITH NEIGHBOR ... SPACE < d CENTERS`).
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
 //!   says so instead of letting silence read as clean.
 //!
@@ -153,6 +159,28 @@ pub enum EolTarget {
     Layer(Layer),
     /// a line end of the rule's layer, or (`toeol=L`) of layer L
     LineEnd(Option<Layer>),
+}
+
+/// How a `neighbors` rule compares a polygon's neighbour count with its `n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountOp {
+    Ge,
+    Gt,
+    Eq,
+    Le,
+    Lt,
+}
+
+impl CountOp {
+    fn holds(self, c: i64, n: i64) -> bool {
+        match self {
+            CountOp::Ge => c >= n,
+            CountOp::Gt => c > n,
+            CountOp::Eq => c == n,
+            CountOp::Le => c <= n,
+            CountOp::Lt => c < n,
+        }
+    }
 }
 
 /// One step of an `expr` rule: how the next operand combines with what is on the left.
@@ -220,6 +248,9 @@ pub enum Kind {
     Beyond { a: Vec<Layer>, b: Vec<Layer>, d: i64 },
     /// A layer expression read left to right; every polygon of the result is flagged.
     Expr { first: Vec<Layer>, steps: Vec<(BoolOp, Vec<Layer>)> },
+    /// Polygons of `a` whose count of neighbours in `b` (in `a` when `None`) closer than `d`, centre
+    /// to centre, compares `op` to `n`.
+    Neighbors { a: Vec<Layer>, b: Option<Vec<Layer>>, op: CountOp, n: i64, d: i64 },
     NotChecked { why: String },
 }
 
@@ -282,6 +313,7 @@ impl MaskRule {
             Kind::Within { .. } => "within",
             Kind::Beyond { .. } => "beyond",
             Kind::Expr { .. } => "expr",
+            Kind::Neighbors { .. } => "neighbors",
             Kind::StitchEnc { .. } => "stitchenc",
             Kind::NotChecked { .. } => "notchecked",
         }
@@ -414,6 +446,23 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "stitchenc" => {
                 want(3)?;
                 Kind::StitchEnc { a: layer(0)?, b: layer(1)?, d: num(2)? }
+            }
+            "neighbors" => {
+                let (b, k) = match pos.len() {
+                    4 => (None, 1),
+                    5 => (Some(lset(1)?), 2),
+                    _ => return Err(err("neighbors needs `A [B] op n d`")),
+                };
+                let op = match pos[k] {
+                    "ge" => CountOp::Ge,
+                    "gt" => CountOp::Gt,
+                    "eq" => CountOp::Eq,
+                    "le" => CountOp::Le,
+                    "lt" => CountOp::Lt,
+                    _ => return Err(err("neighbors op must be ge, gt, eq, le or lt")),
+                };
+                let n = pos[k + 1].parse::<i64>().ok().filter(|v| *v >= 0).ok_or_else(|| err("expected a count"))?;
+                Kind::Neighbors { a: lset(0)?, b, op, n, d: num(k + 2)? }
             }
             "expr" => {
                 if pos.len() < 3 || pos.len() % 2 == 0 {
@@ -1315,6 +1364,12 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.extend(a.iter().copied());
                 want.extend(b.iter().copied());
             }
+            Kind::Neighbors { a, b, .. } => {
+                want.extend(a.iter().copied());
+                if let Some(b) = b {
+                    want.extend(b.iter().copied());
+                }
+            }
             Kind::Expr { first, steps } => {
                 want.extend(first.iter().copied());
                 for (_, l) in steps {
@@ -1360,6 +1415,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Within { a, .. } => vec![a],
             Kind::Beyond { a, b, .. } => vec![a, b],
             Kind::Expr { first, steps } => std::iter::once(first).chain(steps.iter().map(|(_, l)| l)).collect(),
+            Kind::Neighbors { a, b, .. } => std::iter::once(a).chain(b.as_ref()).collect(),
             _ => vec![],
         };
         for ls in sets.into_iter().filter(|ls| ls.len() > 1) {
@@ -1437,6 +1493,10 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
                 (*d, beyond(ma, mb, *d))
+            }
+            Kind::Neighbors { a, b, op, n, d } => {
+                let get = |ls: &Vec<Layer>| if ls.len() > 1 { &unions[ls] } else { &merged[&ls[0]] };
+                (*d, neighbors(get(a), b.as_ref().map(get), *op, *n, *d))
             }
             Kind::Expr { first, steps } => {
                 let get = |ls: &Vec<Layer>| if ls.len() > 1 { &unions[ls] } else { &merged[&ls[0]] };
@@ -1701,6 +1761,43 @@ fn beyond(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     let near: Vec<Rect> = mb.tiles.iter().map(|t| grown(t, r)).collect();
     let near = boolean::boolean(&near, &[], Op::Or);
     every_polygon(&Merged::from_tiles(&boolean::boolean(&ma.tiles, &near, Op::Not)))
+}
+
+/// Polygons of `ma` whose count of neighbours (polygons of `mb`, or of `ma` other than itself) with a
+/// centre closer than `d` compares `op` to `n`. Centres are bounding-box middles, kept doubled so a
+/// half-unit centre stays exact; the distance is Euclidean. A sweep over x finds the candidates.
+fn neighbors(ma: &Merged, mb: Option<&Merged>, op: CountOp, n: i64, d: i64) -> Vec<Marker> {
+    let polys = |m: &Merged| -> Vec<(Rect, (i64, i64))> {
+        components(m).into_iter().map(|g| {
+            let bb = bbox_of(&g.iter().map(|&i| m.tiles[i]).collect::<Vec<_>>()).expect("a component has a tile");
+            (bb, (i64::from(bb.x0) + i64::from(bb.x1), i64::from(bb.y0) + i64::from(bb.y1)))
+        }).collect()
+    };
+    let a = polys(ma);
+    let mut b: Vec<(i64, i64)> = match mb {
+        Some(m) => polys(m).into_iter().map(|(_, c)| c).collect(),
+        None => a.iter().map(|(_, c)| *c).collect(),
+    };
+    b.sort_unstable();
+    let r = 2 * d; // doubled coordinates
+    let mut out = Vec::new();
+    for (bb, (cx, cy)) in &a {
+        let lo = b.partition_point(|p| p.0 <= cx - r);
+        let mut c: i64 = 0;
+        for &(x, y) in b[lo..].iter().take_while(|p| p.0 < cx + r) {
+            let (dx, dy) = (x - cx, y - cy);
+            if dx * dx + dy * dy < r * r {
+                c += 1;
+            }
+        }
+        if mb.is_none() {
+            c -= 1; // itself, at distance 0
+        }
+        if op.holds(c, n) {
+            out.push(Marker::Shape { rect: *bb, value: c });
+        }
+    }
+    out
 }
 
 /// One step of an `expr` rule: `m op l`.
@@ -2530,6 +2627,29 @@ mod tests {
         // a jog: a 30-long step between two long wires makes two short-short vertices? no: each
         // step vertex has one long edge
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 30), bx(1, 1, 470, 0, 1000, 60)]), 0);
+    }
+
+    /// Rule (neighbors, `WITH NEIGHBOR A [B] op n SPACE < d CENTERS`): centre to centre, Euclidean,
+    /// strictly closer than d; without B the polygon itself is not its own neighbour; centres are
+    /// bounding-box middles (half units kept exact).
+    #[test]
+    fn neighbors_count_centres_closer_than_d() {
+        let v = |x: i32, y: i32| bx(1, 1, x, y, x + 20, y + 20);
+        let w = |x: i32, y: i32| bx(1, 2, x, y, x + 20, y + 20);
+        let n = |r: &str, s: Vec<_>| count(&format!("neighbors N {r}"), s);
+        assert_eq!(n("1/1 ge 1 100", vec![v(0, 0), v(100, 0)]), 0, "exactly d apart is not closer");
+        assert_eq!(n("1/1 ge 1 100", vec![v(0, 0), v(99, 0)]), 2, "one unit closer: both have one");
+        assert_eq!(n("1/1 ge 1 100", vec![v(0, 0), v(70, 70)]), 2, "diagonal 98.99 < 100");
+        assert_eq!(n("1/1 ge 1 100", vec![v(0, 0), v(60, 80)]), 0, "diagonal exactly 100 (60, 80) is not closer");
+        assert_eq!(n("1/1 ge 1 100", vec![v(0, 0), v(71, 71)]), 0, "diagonal 100.4");
+        assert_eq!(n("1/1 gt 1 100", vec![v(0, 0), v(50, 0), v(100, 0)]), 1, "only the middle one has two");
+        assert_eq!(n("1/1 eq 0 100", vec![v(0, 0), v(500, 0)]), 2, "a lone polygon has none (not itself)");
+        assert_eq!(n("1/1 1/2 ge 1 100", vec![v(0, 0), v(50, 0), w(500, 0)]), 0, "B only: A's own neighbours do not count");
+        assert_eq!(n("1/1 1/2 ge 1 100", vec![v(0, 0), w(50, 0)]), 1, "one A near B");
+        // a half-unit centre: a 21-wide shape centred at 10.5; 99.5 from a centre at 110 is closer
+        assert_eq!(n("1/1 1/2 ge 1 100", vec![bx(1, 1, 0, 0, 21, 20), w(100, 0)]), 1, "half-unit centre kept");
+        assert!(parse("neighbors N 1/1 ge 1").is_err(), "needs d");
+        assert!(parse("neighbors N 1/1 at 1 100").is_err(), "unknown op");
     }
 
     /// Rule (expr): a layer expression read left to right, each polygon of the result one result.
