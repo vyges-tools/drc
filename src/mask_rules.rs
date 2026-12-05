@@ -19,6 +19,7 @@
 //! hole        R.HOLE        20/1 20/2 20000
 //! shortvertex R.VERTEX      20/1 90
 //! orthogonal  R.ORTHO       20/1
+//! forbid      R.NONE        20/7
 //! rectangle   R.RECT        20/3+20/4
 //! size        R.SIZE        20/3 20/4 300 200
 //! widespace   R.WIDE        20/0 20/1 20/2 120 50                    [to=W] [run=R]
@@ -61,6 +62,8 @@
 //!   touch L (or the union of the layers given) are measured, a shared edge or a corner point counting (`INTERACT L SINGULAR ALSO`).
 //! - `exclude=L` drops a result whose shapes both lie in layer L (touch it); `only=L` keeps only
 //!   those. A region marker, read by interaction.
+//! - `forbid L...`: every polygon of the union is one result: a layer that must not be drawn (a
+//!   stricter stand-in for a rule that acts only on that layer's shapes).
 //! - `maxwidth L... w`: the part of the union wider than `w` (an opening by a `w` square, as
 //!   `widespace` takes it): each of its polygons is one result (the maximum width).
 //! - `width L... d`: over the union of the layers, two boundary edges of one polygon facing each
@@ -164,6 +167,8 @@ pub enum Kind {
     Notch { layers: Vec<Layer>, len: i64, side: i64, w: i64 },
     /// An edge that is neither horizontal nor vertical (on the drawn polygons).
     Orthogonal { layers: Vec<Layer> },
+    /// Every polygon of the union: a layer that must not be drawn at all.
+    Forbid { layers: Vec<Layer> },
     Rectangle { layers: Vec<Layer> },
     Size { layers: Vec<Layer>, w: i64, h: i64 },
     /// The part of the union wider than `w` (an opening by a `w` square): the maximum width.
@@ -239,6 +244,7 @@ impl MaskRule {
             Kind::ShortVertex { .. } => "shortvertex",
             Kind::Notch { .. } => "notch",
             Kind::Orthogonal { .. } => "orthogonal",
+            Kind::Forbid { .. } => "forbid",
             Kind::Rectangle { .. } => "rectangle",
             Kind::Size { .. } => "size",
             Kind::MaxWidth { .. } => "maxwidth",
@@ -461,10 +467,10 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
                 let layers: Vec<Layer> = pos[..n - 5].iter().map(|s| Layer::parse(s).ok_or_else(|| err("expected a layer"))).collect::<Result<_, _>>()?;
                 Kind::Joint { layers, w: num(n - 5)?, len: num(n - 4)?, eol: num(n - 3)?, adj: num(n - 2)?, d: num(n - 1)? }
             }
-            "width" | "area" | "hole" | "shortvertex" | "orthogonal" | "rectangle" | "size" | "maxwidth" => {
+            "width" | "area" | "hole" | "shortvertex" | "orthogonal" | "rectangle" | "size" | "maxwidth" | "forbid" => {
                 // layers (their union), then the value; `orthogonal` and `rectangle` take none, `size` two
                 let nv = match kind {
-                    "orthogonal" | "rectangle" => 0,
+                    "orthogonal" | "rectangle" | "forbid" => 0,
                     "size" => 2,
                     _ => 1,
                 };
@@ -481,6 +487,7 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
                     "hole" => Kind::Hole { layers, a: v },
                     "shortvertex" => Kind::ShortVertex { layers, d: v },
                     "orthogonal" => Kind::Orthogonal { layers },
+                    "forbid" => Kind::Forbid { layers },
                     _ => {
                         let shape = match kv.get("shape").copied() {
                             None | Some("any") => AreaShape::Any,
@@ -1237,7 +1244,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.extend(num.iter().chain(den).chain(exempt).copied());
                 want.extend(inside.iter().copied());
             }
-            Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
+            Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Forbid { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
                 want.extend(layers.iter().copied());
             }
             Kind::EndSide { layer, .. } => {
@@ -1323,7 +1330,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), limit, checked: true, why_not: None, markers, measured, range_ppm });
                 continue;
             }
-            Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
+            Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Forbid { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
                 let m: &Merged = if layers.len() > 1 {
                     unions.entry(layers.clone()).or_insert_with(|| {
                         let v: Vec<Vec<(i32, i32)>> = layers.iter().flat_map(|l| polys.get(l).cloned().unwrap_or_default()).collect();
@@ -1447,6 +1454,7 @@ fn shape_rule(kind: &Kind, m: &Merged, layers: &[Layer], polys: &BTreeMap<Layer,
         Kind::ShortVertex { d, .. } => (*d, short_vertices(m, *d)),
         Kind::Notch { len, side, w, .. } => (*w, thin_notches(m, *len, *side, *w)),
         Kind::Orthogonal { .. } => (0, off_axis(layers, polys)),
+        Kind::Forbid { .. } => (0, every_polygon(m)),
         Kind::Rectangle { .. } => (0, not_sized(m, None)),
         Kind::Size { w, h, .. } => (*w, not_sized(m, Some((*w, *h)))),
         Kind::MaxWidth { w, .. } => (*w, wide_polygons(m, *w)),
@@ -1605,6 +1613,17 @@ fn small_polygons(m: &Merged, a: i64, shape: AreaShape) -> Vec<Marker> {
 /// The maximum width: each polygon of the part of `m` wider than `w` ([`wide_part`]; a strip
 /// exactly `w` wide is not wider) is one result, its bounding box and its area. The part, not the
 /// whole polygon that has one: the result is what a `WITH WIDTH > w` selection outputs.
+/// Each polygon of `m`, as its bounding box with its area: for a layer that must not be drawn.
+fn every_polygon(m: &Merged) -> Vec<Marker> {
+    let mut out = Vec::new();
+    for g in components(m) {
+        let tiles: Vec<Rect> = g.iter().map(|&i| m.tiles[i]).collect();
+        let area = tiles.iter().map(|t| i64::from(t.x1 - t.x0) * i64::from(t.y1 - t.y0)).sum();
+        out.push(Marker::Shape { rect: bbox_of(&tiles).expect("a component has a tile"), value: area });
+    }
+    out
+}
+
 fn wide_polygons(m: &Merged, w: i64) -> Vec<Marker> {
     let a = wide_part(m, w);
     components(&a)
@@ -2381,6 +2400,18 @@ mod tests {
         // a jog: a 30-long step between two long wires makes two short-short vertices? no: each
         // step vertex has one long edge
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 30), bx(1, 1, 470, 0, 1000, 60)]), 0);
+    }
+
+    /// Rule (forbid): every polygon of the layer is one result, touching shapes merged into one;
+    /// another layer is not looked at; the kind takes no value.
+    #[test]
+    fn forbid_flags_every_polygon() {
+        let r = "forbid F 1/1";
+        assert_eq!(count(r, vec![]), 0, "nothing drawn");
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 10, 10)]), 1);
+        assert_eq!(count(r, vec![bx(1, 1, 0, 0, 10, 10), bx(1, 1, 10, 0, 20, 10), bx(1, 1, 50, 50, 60, 60)]), 2, "abutting shapes are one polygon");
+        assert_eq!(count(r, vec![bx(1, 2, 0, 0, 10, 10)]), 0, "another layer");
+        assert!(parse("forbid F").is_err(), "needs a layer");
     }
 
     /// Rule (orthogonal): a drawn edge that is neither horizontal nor vertical.
