@@ -500,6 +500,22 @@ pub enum Item {
     Sym(String),
 }
 
+/// A keyword in its short spelling: the long and short spellings name the same operation (observed in public
+/// decks and in a public translator's table).
+fn canonical_word(w: &str) -> String {
+    match w {
+        "EXTERNAL" => "EXT",
+        "INTERNAL" => "INT",
+        "ENCLOSURE" => "ENC",
+        "COINCIDENT" => "COIN",
+        "PROJECTING" => "PROJ",
+        "PARALLEL" => "PARA",
+        "PERPENDICULAR" => "PERP",
+        other => other,
+    }
+    .to_string()
+}
+
 /// Stage 3b: the items of one expression (tokens after `name =`, or a rule-body statement).
 pub fn items(toks: &[Tok], sy: &Symbols) -> Vec<Item> {
     fn level(toks: &[Tok], i: &mut usize, sy: &Symbols, close: Option<&str>) -> Vec<Item> {
@@ -516,10 +532,13 @@ pub fn items(toks: &[Tok], sy: &Symbols) -> Vec<Item> {
                 Tok::Str(s) => out.push(Item::Str(s.clone())),
                 Tok::Word(w) if sy.layers.contains(w) => out.push(Item::Layer(w.clone())),
                 Tok::Word(w) if sy.variables.contains(w) => out.push(Item::Var(w.clone())),
-                Tok::Word(w) => match out.last_mut() {
-                    Some(Item::Words(run)) => run.push(w.to_ascii_uppercase()),
-                    _ => out.push(Item::Words(vec![w.to_ascii_uppercase()])),
-                },
+                Tok::Word(w) => {
+                    let k = canonical_word(&w.to_ascii_uppercase());
+                    match out.last_mut() {
+                        Some(Item::Words(run)) => run.push(k),
+                        _ => out.push(Item::Words(vec![k])),
+                    }
+                }
                 Tok::Sym(c) if ["<", "<=", ">", ">=", "==", "!="].contains(&c.as_str()) => out.push(Item::Cmp(c.clone())),
                 Tok::Sym(c) => out.push(Item::Sym(c.clone())),
                 Tok::Close => out.push(Item::Sym(")".into())), // unbalanced: kept visible
@@ -659,6 +678,7 @@ mod tests {
         let Stmt::Rule { body, .. } = &st[3] else { panic!() };
         assert_eq!(sig(&body[1]), "EXT L L < n ABUT < n SINGULAR REGION", "X is a rule-local layer");
         assert!(sy.layers.contains("X") && sy.variables.contains("S"));
+        assert_eq!(sig(&crate::deck::tokens("external X M1 < S projecting > 0")), "EXT L L < n PROJ > n", "long spellings read as short");
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
