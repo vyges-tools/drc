@@ -263,7 +263,7 @@ impl Ctx<'_> {
             _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
                 let (head, opts) = check_head(its).expect("matched above");
                 let want = ["ABUT < 90", "SINGULAR"];
-                let have: Vec<String> = opts.iter().map(|o| o.replace(".0", "")).collect();
+                let have = opts;
                 if have.len() != want.len() || !want.iter().all(|w| have.iter().any(|h| h == w)) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
@@ -304,6 +304,10 @@ impl Ctx<'_> {
 /// A check's head (operation, operands in order, its first comparison) and its options as an order-free set:
 /// the deck language lets options come in any order, operands not. Each option word is one element, a
 /// comparison joins the word before it (`ABUT < 90`); a multi-word option (`INSIDE ALSO`) is its words.
+fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
 pub fn check_head(its: &[Item]) -> Option<(String, Vec<String>)> {
     let k = its.iter().position(|i| matches!(i, Item::Cmp(_)))?;
     let mut end = k + 2; // the comparison and its value
@@ -317,10 +321,10 @@ pub fn check_head(its: &[Item]) -> Option<(String, Vec<String>)> {
     while i < its.len() {
         match &its[i] {
             Item::Words(w) => opts.extend(w.iter().cloned()),
-            Item::Num(v) => opts.push(format!("{v}")),
+            Item::Num(v) => opts.push(fmt_num(*v)),
             Item::Cmp(c) => {
                 let v = match its.get(i + 1) {
-                    Some(Item::Num(v)) => format!("{v}"),
+                    Some(Item::Num(v)) => fmt_num(*v),
                     Some(x) => level_form(std::slice::from_ref(x)),
                     None => String::new(),
                 };
@@ -498,6 +502,16 @@ mod tests {
         assert_eq!(n(2), (None, 3), "a2, a3 and a4");
         assert_eq!(n(3), (None, 3), "C reads datatypes 0 and 3 (no LAYER MAP for 2): a1-a3 inside the big one");
         assert_eq!(n(4), (None, 1), "a4 is partly outside C: not inside");
+    }
+
+    /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
+    #[test]
+    fn option_values_written_plainly() {
+        let sy = Symbols { layers: ["A".to_string()].into_iter().collect(), variables: Default::default() };
+        let toks = crate::deck::tokens("EXT A < 0.1 OPPOSITE EXTENDED 0.016 ABUT < 90");
+        let (h, o) = check_head(&items(&toks, &sy)).unwrap();
+        assert_eq!(h, "EXT L < n");
+        assert_eq!(o, ["OPPOSITE", "EXTENDED", "0.016", "ABUT < 90"]);
     }
 
     /// Rule (interpretation): EXT/INT/ENC compare strictly in microns (0.1 = 100 units); a form or option set
