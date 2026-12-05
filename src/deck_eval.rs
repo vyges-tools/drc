@@ -197,7 +197,13 @@ impl Ctx<'_> {
                     }
                 }
             }
-            Ok(Value::Poly(Rc::new(Merged::new(&polys))))
+            // The geometry here is rectilinear; an angled edge would be misread, so the rule does not run.
+            let angled = polys.iter().filter(|p| !is_manhattan(p)).count();
+            if angled > 0 {
+                Err(format!("form not run: layer {name} has {angled} polygon(s) with an angled edge"))
+            } else {
+                Ok(Value::Poly(Rc::new(Merged::new(&polys))))
+            }
         } else {
             Err(format!("layer {name} is neither drawn nor derived"))
         };
@@ -615,6 +621,15 @@ fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
     out
 }
 
+/// Every edge horizontal or vertical (the closing edge included).
+fn is_manhattan(pts: &[(i32, i32)]) -> bool {
+    let n = pts.len();
+    (0..n).all(|i| {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        a.0 == b.0 || a.1 == b.1
+    })
+}
+
 /// `v cmp lim` for a deck comparison word.
 fn compare(v: i64, cmp: &str, lim: i64) -> bool {
     match cmp {
@@ -993,6 +1008,17 @@ mod tests {
         let v: Vec<(&str, &str)> = rows.iter().map(|r| (r.name.as_str(), r.verdict)).collect();
         assert_eq!(v, [("A", "agree"), ("B", "differ"), ("C", "not-run"), ("D", "agree"), ("O", "only-ours"), ("T", "only-theirs")]);
         assert_eq!((rows[2].theirs, rows[2].ours), (Some(2), None), "a rule we did not run keeps their count");
+    }
+
+    /// Rule (robustness): a layer with an angled polygon is not read as rectilinear; a rule reading it is NOT
+    /// RUN, naming the layer and the count, while a rule on another layer still runs.
+    #[test]
+    fn angled_polygons_make_the_rule_not_run() {
+        let deck = "LAYER A 1\nLAYER B 2\nRA { AREA A < 1 }\nRB { AREA B < 1 }\n";
+        let shapes = vec![((1, 0), vec![(0, 0), (100, 0), (0, 100)]), ((2, 0), rect(0, 0, 10, 10))];
+        let got = go(deck, &shapes);
+        assert!(got[0].1.as_deref().is_some_and(|w| w.contains("layer A has 1 polygon")), "{got:?}");
+        assert_eq!((got[1].1.clone(), got[1].2), (None, 1));
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
