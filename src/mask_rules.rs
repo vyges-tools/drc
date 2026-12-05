@@ -27,6 +27,7 @@
 //! within      R.INSIDE      20/5+20/6 20/9 200
 //! stitchenc   R.STENC       20/1 20/2 30
 //! beyond      R.NEAR        20/7 20/1+20/2 400
+//! expr        R.BOOL        20/7 not 20/1 interact 20/2
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -113,6 +114,12 @@
 //! - `beyond A B d`: the parts of A (a layer or a `+` union) farther than `d` from B (also a
 //!   union): A minus B grown by `d` with square corners (`A NOT (SIZE B BY d)`), each polygon one
 //!   result; with no B, all of A.
+//! - `expr A op B [op C ...]`: a layer expression, read left to right, each operand a layer or a `+`
+//!   union; every polygon of the result is one result (a combination that must not exist). `and`,
+//!   `or`, `not` (A minus B) are area operations. `inside` keeps the polygons of the left side that
+//!   lie wholly in the right one (a shared edge allowed), `outside` those with no area in common with
+//!   it (a shared edge or corner allowed), `interact` those that meet it (overlap, a shared edge or a
+//!   corner point), `notinteract` those that do not.
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
 //!   says so instead of letting silence read as clean.
 //!
@@ -146,6 +153,18 @@ pub enum EolTarget {
     Layer(Layer),
     /// a line end of the rule's layer, or (`toeol=L`) of layer L
     LineEnd(Option<Layer>),
+}
+
+/// One step of an `expr` rule: how the next operand combines with what is on the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    And,
+    Or,
+    Not,
+    Inside,
+    Outside,
+    Interact,
+    NotInteract,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +218,8 @@ pub enum Kind {
     StitchEnc { a: Layer, b: Layer, d: i64 },
     /// The parts of `a` farther than `d` from `b`.
     Beyond { a: Vec<Layer>, b: Vec<Layer>, d: i64 },
+    /// A layer expression read left to right; every polygon of the result is flagged.
+    Expr { first: Vec<Layer>, steps: Vec<(BoolOp, Vec<Layer>)> },
     NotChecked { why: String },
 }
 
@@ -260,6 +281,7 @@ impl MaskRule {
             Kind::EndSide { .. } => "endside",
             Kind::Within { .. } => "within",
             Kind::Beyond { .. } => "beyond",
+            Kind::Expr { .. } => "expr",
             Kind::StitchEnc { .. } => "stitchenc",
             Kind::NotChecked { .. } => "notchecked",
         }
@@ -392,6 +414,26 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "stitchenc" => {
                 want(3)?;
                 Kind::StitchEnc { a: layer(0)?, b: layer(1)?, d: num(2)? }
+            }
+            "expr" => {
+                if pos.len() < 3 || pos.len() % 2 == 0 {
+                    return Err(err("expr needs `A op B [op C ...]`"));
+                }
+                let mut steps = Vec::new();
+                for k in (1..pos.len()).step_by(2) {
+                    let op = match pos[k] {
+                        "and" => BoolOp::And,
+                        "or" => BoolOp::Or,
+                        "not" => BoolOp::Not,
+                        "inside" => BoolOp::Inside,
+                        "outside" => BoolOp::Outside,
+                        "interact" => BoolOp::Interact,
+                        "notinteract" => BoolOp::NotInteract,
+                        _ => return Err(err("expr operator must be and, or, not, inside, outside, interact or notinteract")),
+                    };
+                    steps.push((op, lset(k + 1)?));
+                }
+                Kind::Expr { first: lset(0)?, steps }
             }
             "beyond" => {
                 want(3)?;
@@ -1273,6 +1315,12 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.extend(a.iter().copied());
                 want.extend(b.iter().copied());
             }
+            Kind::Expr { first, steps } => {
+                want.extend(first.iter().copied());
+                for (_, l) in steps {
+                    want.extend(l.iter().copied());
+                }
+            }
             Kind::NotChecked { .. } => {}
         }
         if let Region::Exclude(l) | Region::Only(l) = r.region {
@@ -1311,6 +1359,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Space2 { a, b, .. } => vec![a, b],
             Kind::Within { a, .. } => vec![a],
             Kind::Beyond { a, b, .. } => vec![a, b],
+            Kind::Expr { first, steps } => std::iter::once(first).chain(steps.iter().map(|(_, l)| l)).collect(),
             _ => vec![],
         };
         for ls in sets.into_iter().filter(|ls| ls.len() > 1) {
@@ -1388,6 +1437,14 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
                 (*d, beyond(ma, mb, *d))
+            }
+            Kind::Expr { first, steps } => {
+                let get = |ls: &Vec<Layer>| if ls.len() > 1 { &unions[ls] } else { &merged[&ls[0]] };
+                let mut cur = Merged::from_tiles(&get(first).tiles);
+                for (op, ls) in steps {
+                    cur = bool_step(&cur, *op, get(ls));
+                }
+                (0, every_polygon(&cur))
             }
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
@@ -1644,6 +1701,46 @@ fn beyond(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     let near: Vec<Rect> = mb.tiles.iter().map(|t| grown(t, r)).collect();
     let near = boolean::boolean(&near, &[], Op::Or);
     every_polygon(&Merged::from_tiles(&boolean::boolean(&ma.tiles, &near, Op::Not)))
+}
+
+/// One step of an `expr` rule: `m op l`.
+fn bool_step(m: &Merged, op: BoolOp, l: &Merged) -> Merged {
+    let area = |t: &Rect| i64::from(t.x1 - t.x0) * i64::from(t.y1 - t.y0);
+    // the area a tile shares with `l` (its tiles are disjoint after the merge, so the sum is exact)
+    let shared = |t: &Rect| -> i64 {
+        l.idx.overlaps(t).into_iter().map(|j| {
+            let u = l.tiles[j as usize];
+            let w = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+            let h = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+            if w > 0 && h > 0 { w * h } else { 0 }
+        }).sum()
+    };
+    // overlap, a shared edge or a corner point (as `interacting_part`)
+    let meets = |t: &Rect| {
+        l.idx.within(t, 1, None).into_iter().any(|j| {
+            let u = l.tiles[j as usize];
+            u.x0 <= t.x1 && t.x0 <= u.x1 && u.y0 <= t.y1 && t.y0 <= u.y1
+        })
+    };
+    let select = |keep: &dyn Fn(&[Rect]) -> bool| {
+        let mut out: Vec<Rect> = Vec::new();
+        for c in components(m) {
+            let tiles: Vec<Rect> = c.iter().map(|&i| m.tiles[i]).collect();
+            if keep(&tiles) {
+                out.extend(tiles);
+            }
+        }
+        Merged::from_tiles(&out)
+    };
+    match op {
+        BoolOp::And => Merged::from_tiles(&boolean::boolean(&m.tiles, &l.tiles, Op::And)),
+        BoolOp::Or => Merged::from_tiles(&boolean::boolean(&m.tiles, &l.tiles, Op::Or)),
+        BoolOp::Not => Merged::from_tiles(&boolean::boolean(&m.tiles, &l.tiles, Op::Not)),
+        BoolOp::Inside => select(&|ts| ts.iter().map(&shared).sum::<i64>() == ts.iter().map(&area).sum::<i64>()),
+        BoolOp::Outside => select(&|ts| ts.iter().all(|t| shared(t) == 0)),
+        BoolOp::Interact => select(&|ts| ts.iter().any(&meets)),
+        BoolOp::NotInteract => select(&|ts| !ts.iter().any(&meets)),
+    }
 }
 
 /// Each polygon of `m`, as its bounding box with its area: for a layer that must not be drawn.
@@ -2433,6 +2530,43 @@ mod tests {
         // a jog: a 30-long step between two long wires makes two short-short vertices? no: each
         // step vertex has one long edge
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 500, 30), bx(1, 1, 470, 0, 1000, 60)]), 0);
+    }
+
+    /// Rule (expr): a layer expression read left to right, each polygon of the result one result.
+    /// AND/OR/NOT are area operations; INSIDE keeps wholly-covered polygons (a shared edge is
+    /// inside), OUTSIDE those with no common area (a shared edge or corner is outside), INTERACT those
+    /// meeting by area, edge or corner point, NOTINTERACT the rest. A 1-unit gap does not interact.
+    #[test]
+    fn expr_reads_left_to_right_by_polygon() {
+        let a = |x0, y0, x1, y1| bx(1, 1, x0, y0, x1, y1);
+        let b = |x0, y0, x1, y1| bx(1, 2, x0, y0, x1, y1);
+        let c = |x0, y0, x1, y1| bx(1, 3, x0, y0, x1, y1);
+        let n = |r: &str, s: Vec<_>| count(&format!("expr N {r}"), s);
+        // and / not: the overlap, and what is left of A (an L-shape, one polygon)
+        assert_eq!(n("1/1 and 1/2", vec![a(0, 0, 100, 100), b(50, 50, 150, 150)]), 1, "overlap");
+        assert_eq!(n("1/1 and 1/2", vec![a(0, 0, 100, 100), b(100, 0, 200, 100)]), 0, "a shared edge has no area");
+        assert_eq!(n("1/1 not 1/2", vec![a(0, 0, 100, 100), b(0, 0, 100, 100)]), 0, "all covered");
+        assert_eq!(n("1/1 not 1/2", vec![a(0, 0, 100, 100), b(50, 50, 150, 150)]), 1, "the rest, one polygon");
+        // inside: wholly covered, a shared edge allowed; one unit out is not inside
+        assert_eq!(n("1/1 inside 1/2", vec![a(0, 0, 100, 100), b(0, 0, 100, 100)]), 1, "coincident edges are inside");
+        assert_eq!(n("1/1 inside 1/2", vec![a(0, 0, 101, 100), b(0, 0, 100, 100)]), 0, "one unit out");
+        // outside: no common area; a shared edge or corner is still outside
+        assert_eq!(n("1/1 outside 1/2", vec![a(0, 0, 100, 100), b(100, 0, 200, 100)]), 1, "a shared edge is outside");
+        assert_eq!(n("1/1 outside 1/2", vec![a(0, 0, 100, 100), b(99, 0, 200, 100)]), 0, "one unit of overlap");
+        // interact: area, edge or corner point; a 1-unit gap does not
+        assert_eq!(n("1/1 interact 1/2", vec![a(0, 0, 100, 100), b(100, 100, 200, 200)]), 1, "a corner point");
+        assert_eq!(n("1/1 interact 1/2", vec![a(0, 0, 100, 100), b(101, 0, 200, 100)]), 0, "a 1-unit gap");
+        assert_eq!(n("1/1 notinteract 1/2", vec![a(0, 0, 100, 100), b(101, 0, 200, 100), a(300, 0, 400, 100), b(400, 0, 500, 100)]), 1, "only the far one");
+        // whole polygons: an A polygon that interacts keeps all of itself
+        assert_eq!(n("1/1 interact 1/2", vec![a(0, 0, 1000, 100), b(990, 0, 1100, 100), a(0, 500, 100, 600)]), 1, "one of two");
+        // chained, left to right, with a union operand
+        assert_eq!(n("1/1 not 1/2 interact 1/3", vec![a(0, 0, 100, 100), b(0, 0, 50, 100), c(100, 0, 150, 100)]), 1, "the right half touches C");
+        assert_eq!(n("1/1 not 1/2+1/3 interact 1/3", vec![a(0, 0, 100, 100), b(0, 0, 50, 100), c(60, 0, 150, 100)]), 1, "the sliver 50..60 touches C");
+        // order matters: A interact C keeps all of A (it touches C at x = 100), then NOT B leaves the left
+        // half; read right to left (A NOT B, then interact C) nothing would be left
+        assert_eq!(n("1/1 interact 1/3 not 1/2", vec![a(0, 0, 100, 100), b(50, 0, 100, 100), c(100, 0, 150, 100)]), 1, "left to right");
+        assert!(parse("expr N 1/1 and").is_err(), "an operator needs an operand");
+        assert!(parse("expr N 1/1 xor 1/2").is_err(), "unknown operator");
     }
 
     /// Rule (beyond, `A NOT (SIZE B BY d)`): the part of A farther than d from B is one result per
