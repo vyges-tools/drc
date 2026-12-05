@@ -669,6 +669,37 @@ fn deck_scan(args: &[String]) {
     for u in &un.unclosed {
         println!("unclosed: {u}");
     }
+    if let Some(f) = opt(args, "--signatures") {
+        // every expression: the right side of an assignment, and each rule-body statement
+        let sy = vyges_drc::deck::symbols(&stmts);
+        let mut sigs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut add = |toks: &[vyges_drc::deck::Tok]| {
+            let body = match toks.get(1) {
+                Some(vyges_drc::deck::Tok::Sym(e)) if e == "=" => &toks[2..],
+                _ => toks,
+            };
+            *sigs.entry(vyges_drc::deck::signature(&vyges_drc::deck::items(body, &sy))).or_default() += 1;
+        };
+        for st in &stmts {
+            match st {
+                vyges_drc::deck::Stmt::Plain { toks, .. } => {
+                    if matches!(toks.get(1), Some(vyges_drc::deck::Tok::Sym(e)) if e == "=") {
+                        add(toks);
+                    }
+                }
+                vyges_drc::deck::Stmt::Rule { body, .. } => body.iter().for_each(|t| add(t)),
+            }
+        }
+        let mut v: Vec<_> = sigs.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let total: usize = v.iter().map(|x| x.1).sum();
+        println!("expressions {total} | distinct signatures {} | layers {} | variables {}", v.len(), sy.layers.len(), sy.variables.len());
+        let text: String = v.iter().map(|(k, n)| format!("{n}\t{k}\n")).collect();
+        std::fs::write(&f, text).unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        });
+    }
     if let Some(f) = opt(args, "--rules-out") {
         std::fs::write(&f, rules.join("\n") + "\n").unwrap_or_else(|e| {
             diag!("error: {f}: {e}");

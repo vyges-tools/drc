@@ -339,18 +339,26 @@ fn opens(s: &str) -> i64 {
 }
 
 /// The rule-check opener `NAME {` (optionally followed by an `@` description on the same line).
-fn rule_open(s: &str) -> Option<(String, Option<String>)> {
+/// What follows `NAME {` on its own line.
+enum Rest {
+    Nothing,
+    Desc(String),
+    /// A body statement on the opener line (and the rule may close on it too).
+    Body(String),
+}
+
+fn rule_open(s: &str) -> Option<(String, Rest)> {
     let (name, rest) = s.split_once('{')?;
     let name = name.trim();
     if name.is_empty() || name.contains(char::is_whitespace) || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c)) {
         return None;
     }
     let rest = rest.trim();
-    if rest.is_empty() {
-        Some((name.to_string(), None))
-    } else {
-        rest.strip_prefix('@').map(|d| (name.to_string(), Some(d.trim().to_string())))
-    }
+    Some((name.to_string(), match rest.strip_prefix('@') {
+        _ if rest.is_empty() => Rest::Nothing,
+        Some(d) => Rest::Desc(d.trim().to_string()),
+        None => Rest::Body(rest.to_string()),
+    }))
 }
 
 /// Stage 2: the active lines cut into statements and rule checks.
@@ -372,12 +380,31 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
     };
     while i < lines.len() {
         let s = lines[i].text.trim();
-        if let Some((name, d0)) = rule_open(s) {
+        if let Some((name, rest)) = rule_open(s) {
             let at = (lines[i].file.clone(), lines[i].no);
-            let mut desc: Vec<String> = d0.into_iter().collect();
+            let mut desc: Vec<String> = Vec::new();
             let mut body = Vec::new();
-            i += 1;
             let mut closed = false;
+            match rest {
+                Rest::Nothing => {}
+                Rest::Desc(d) => desc.push(d),
+                Rest::Body(b) => {
+                    let st = b.strip_suffix('}').map(str::trim_end);
+                    closed = st.is_some();
+                    let st = st.unwrap_or(&b);
+                    if opens(st) != 0 {
+                        problems.push(format!("{}:{} rule {name}: statement on the opener line spans lines", at.0, at.1));
+                    }
+                    if !st.is_empty() {
+                        body.push(tokens(st));
+                    }
+                }
+            }
+            i += 1;
+            if closed {
+                out.push(Stmt::Rule { name, desc, body, at });
+                continue;
+            }
             while i < lines.len() {
                 let t = lines[i].text.trim();
                 if t == "}" {
@@ -414,6 +441,112 @@ pub fn statements(lines: &[Line]) -> (Vec<Stmt>, Vec<String>) {
         out.push(Stmt::Plain { toks: tokens(&st), at });
     }
     (out, problems)
+}
+
+/// The names an expression may use as operands: layers declared by `LAYER name ...`, derived layers (the left
+/// side of `name = ...`, in the deck or inside any rule body), and `VARIABLE name value` numbers.
+#[derive(Debug, Default, Clone)]
+pub struct Symbols {
+    pub layers: std::collections::HashSet<String>,
+    pub variables: std::collections::HashSet<String>,
+}
+
+fn word(t: &Tok) -> Option<&str> {
+    if let Tok::Word(w) = t { Some(w) } else { None }
+}
+
+/// Stage 3a: the operand names of the whole deck.
+pub fn symbols(stmts: &[Stmt]) -> Symbols {
+    let mut sy = Symbols::default();
+    let mut take = |toks: &[Tok]| match (toks.first().and_then(word), toks.get(1)) {
+        (Some(n), Some(Tok::Sym(e))) if e == "=" => {
+            sy.layers.insert(n.to_string());
+        }
+        (Some(h), Some(Tok::Word(n))) if h.eq_ignore_ascii_case("LAYER") && !n.eq_ignore_ascii_case("MAP") => {
+            sy.layers.insert(n.clone());
+        }
+        (Some(h), Some(Tok::Word(n))) if h.eq_ignore_ascii_case("VARIABLE") => {
+            sy.variables.insert(n.clone());
+        }
+        _ => {}
+    };
+    for st in stmts {
+        match st {
+            Stmt::Plain { toks, .. } => take(toks),
+            Stmt::Rule { body, .. } => body.iter().for_each(|t| take(t)),
+        }
+    }
+    sy
+}
+
+/// One item of an expression, classified by the symbol table rather than by a keyword list: a word that names
+/// a layer is an operand, a word that names a variable is a value, and a run of any other words is one
+/// keyword phrase (`NOT INSIDE`, `SINGULAR REGION`, `COIN INSIDE EDGE`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Layer(String),
+    Num(f64),
+    Var(String),
+    /// A quoted string (a cell or property name, or a layer named in quotes).
+    Str(String),
+    Words(Vec<String>),
+    /// `<`, `<=`, `>`, `>=`, `==`, `!=`
+    Cmp(String),
+    /// A parenthesised sub-expression.
+    Group(Vec<Item>),
+    /// `[ ... ]` (edge and property brackets), kept as items.
+    Bracket(Vec<Item>),
+    /// Any other symbol (`,`, `+`, `-`, ...).
+    Sym(String),
+}
+
+/// Stage 3b: the items of one expression (tokens after `name =`, or a rule-body statement).
+pub fn items(toks: &[Tok], sy: &Symbols) -> Vec<Item> {
+    fn level(toks: &[Tok], i: &mut usize, sy: &Symbols, close: Option<&str>) -> Vec<Item> {
+        let mut out: Vec<Item> = Vec::new();
+        while *i < toks.len() {
+            let t = &toks[*i];
+            *i += 1;
+            match t {
+                Tok::Close if close == Some(")") => return out,
+                Tok::Sym(c) if c == "]" && close == Some("]") => return out,
+                Tok::Open => out.push(Item::Group(level(toks, i, sy, Some(")")))),
+                Tok::Sym(c) if c == "[" => out.push(Item::Bracket(level(toks, i, sy, Some("]")))),
+                Tok::Num(n) => out.push(Item::Num(*n)),
+                Tok::Str(s) => out.push(Item::Str(s.clone())),
+                Tok::Word(w) if sy.layers.contains(w) => out.push(Item::Layer(w.clone())),
+                Tok::Word(w) if sy.variables.contains(w) => out.push(Item::Var(w.clone())),
+                Tok::Word(w) => match out.last_mut() {
+                    Some(Item::Words(run)) => run.push(w.to_ascii_uppercase()),
+                    _ => out.push(Item::Words(vec![w.to_ascii_uppercase()])),
+                },
+                Tok::Sym(c) if ["<", "<=", ">", ">=", "==", "!="].contains(&c.as_str()) => out.push(Item::Cmp(c.clone())),
+                Tok::Sym(c) => out.push(Item::Sym(c.clone())),
+                Tok::Close => out.push(Item::Sym(")".into())), // unbalanced: kept visible
+            }
+        }
+        out
+    }
+    let mut i = 0;
+    level(toks, &mut i, sy, None)
+}
+
+/// The shape of an expression: layers as `L`, values as `n`, groups as `(..)` (their own shape inside).
+pub fn signature(items: &[Item]) -> String {
+    let mut v = Vec::new();
+    for it in items {
+        v.push(match it {
+            Item::Layer(_) => "L".to_string(),
+            Item::Num(_) | Item::Var(_) => "n".to_string(),
+            Item::Str(_) => "s".to_string(),
+            Item::Words(w) => w.join(" "),
+            Item::Cmp(c) => c.clone(),
+            Item::Group(g) => format!("({})", signature(g)),
+            Item::Bracket(g) => format!("[{}]", signature(g)),
+            Item::Sym(c) => c.clone(),
+        });
+    }
+    v.join(" ")
 }
 
 /// The two stages in order.
@@ -510,6 +643,22 @@ mod tests {
         let (st, un, probs) = read_deck(&top, &env(&[("D", &d)])).unwrap();
         assert_eq!(un.scripts, ["s.cal"]);
         assert!(probs.is_empty() && st.len() == 1, "only R1: {st:?}");
+    }
+
+    /// Rule (from usage; no spec is public): a word is an operand when the deck declares it as a layer, derives
+    /// it (also inside a rule body), and a value when it is a VARIABLE; every other run of words is one keyword
+    /// phrase; parentheses nest.
+    #[test]
+    fn items_classify_by_symbols() {
+        let top = deck(&[("t6.cal", "LAYER M1 10\nVARIABLE S 0.05\nW = M1 NOT INSIDE (SIZE M1 BY S)\nR { X = M1 AND W\n EXT X M1 < S ABUT < 90 SINGULAR REGION }\n")]);
+        let (st, _, _) = read_deck(&top, &env(&[])).unwrap();
+        let sy = symbols(&st);
+        let sig = |toks: &[Tok]| signature(&items(toks, &sy));
+        let Stmt::Plain { toks, .. } = &st[2] else { panic!() };
+        assert_eq!(sig(&toks[2..]), "L NOT INSIDE (SIZE L BY n)");
+        let Stmt::Rule { body, .. } = &st[3] else { panic!() };
+        assert_eq!(sig(&body[1]), "EXT L L < n ABUT < n SINGULAR REGION", "X is a rule-local layer");
+        assert!(sy.layers.contains("X") && sy.variables.contains("S"));
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.
