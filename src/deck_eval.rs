@@ -278,17 +278,25 @@ impl Ctx<'_> {
                 let form = head;
                 let d = self.um(nums[0]);
                 let a = self.poly(ops[0])?;
+                // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
+                // edge-pair measurement never reports. ENC's `within` already counts a corner point.
                 let r = if form.starts_with("INT") {
-                    narrow(&a, d)
+                    let mut r = narrow(&a, d);
+                    r.extend(corner_touches(&a, &a));
+                    r
                 } else if form.contains("ENC") {
                     // ENC A B: how far B extends past A, i.e. A within B by d
                     within(&a, &*self.poly(ops[1])?, d)
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
-                    ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None)
+                    let mut r = ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None);
+                    r.extend(corner_touches(&a, &b));
+                    r
                 } else {
                     let e = a.edges();
-                    ext_pairs(&e, &e, d, &a, &a, None)
+                    let mut r = ext_pairs(&e, &e, d, &a, &a, None);
+                    r.extend(corner_touches(&a, &a));
+                    r
                 };
                 Ok(Value::Results(Rc::new(r)))
             }
@@ -424,6 +432,30 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// Points where A and B (the same layer for a one-layer check) meet at a corner only: around the point, A fills
+/// one quadrant, B the diagonally opposite one, and neither fills the other two (else they share an edge).
+/// One result per point, value 0.
+fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
+    let fills = |m: &Merged, (x, y): (i32, i32), (sx, sy): (i32, i32)| {
+        let q = Rect { x0: x.min(x + sx), y0: y.min(y + sy), x1: x.max(x + sx), y1: y.max(y + sy) };
+        shared(&q, m) > 0
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for t in &a.tiles {
+        for p in [(t.x0, t.y0), (t.x1, t.y0), (t.x0, t.y1), (t.x1, t.y1)] {
+            for (qa, qb, o1, o2) in [((1, 1), (-1, -1), (-1, 1), (1, -1)), ((-1, 1), (1, -1), (1, 1), (-1, -1))] {
+                let diag = (fills(a, p, qa) && fills(b, p, qb)) || (fills(a, p, qb) && fills(b, p, qa));
+                let off = fills(a, p, o1) || fills(a, p, o2) || fills(b, p, o1) || fills(b, p, o2);
+                if diag && !off && seen.insert(p) {
+                    out.push(Marker::Edges { a: [p.0, p.1, p.0, p.1], b: [p.0, p.1, p.0, p.1], value: 0 });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `v cmp lim` for a deck comparison word.
@@ -671,6 +703,35 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("G", Some(2)), ("GE", Some(4)), ("EQ", Some(2)), ("LT", Some(2)), ("LE", Some(4))], "{got:?}");
+    }
+
+    /// Rule (measured on the reference tool, public translator notes): SINGULAR adds a corner point-touch to EXT
+    /// (one and two layers) and INT. Two A squares meeting at a corner: one result each for EXT A and INT A; A
+    /// and B meeting at a corner: one for EXT A B; an A that also shares an edge there (B in an off-diagonal
+    /// quadrant) is an edge contact, not a corner touch; an L (three quadrants filled) is no touch.
+    #[test]
+    fn singular_adds_corner_point_touches() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nLAYER E 5\n\
+                    EA { EXT A < 0.05 ABUT < 90 SINGULAR }\nIA { INT A < 0.05 ABUT < 90 SINGULAR }\n\
+                    EAB { EXT C B < 0.05 ABUT < 90 SINGULAR }\nED { EXT D E < 0.05 ABUT < 90 SINGULAR }\n\
+                    EL { EXT E < 0.05 ABUT < 90 SINGULAR }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(100, 100, 200, 200)),
+            ((3, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(1100, 100, 1200, 200)),
+            // D meets E at (2100, 100) at a corner, but E also runs down beside D: an edge contact
+            ((4, 0), rect(2000, 0, 2100, 100)),
+            ((5, 0), rect(2100, 100, 2200, 200)),
+            ((5, 0), rect(2100, 0, 2200, 100)),
+            // E's L: (2100..2200, 0..200) plus (2000..2100, 100..200) would fill three quadrants of (2100, 100)
+            ((5, 0), rect(3000, 0, 3100, 200)),
+            ((5, 0), rect(3100, 100, 3200, 200)),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("EA", Some(1)), ("IA", Some(1)), ("EAB", Some(1)), ("ED", Some(0)), ("EL", Some(0))], "{got:?}");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
