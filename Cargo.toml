@@ -22,6 +22,8 @@ tcmalloc = ["dep:vyges-tcmalloc-lib"]
 
 [dependencies]
 vyges-layout = { git = "https://github.com/vyges-tools/layout", branch = "main" }
+# The rule-deck reader (deck-check) is shared with lvs in the vyges-loom foundation.
+vyges-loom = { git = "https://github.com/vyges-tools/loom", branch = "main", default-features = false }
 # Structured events (vyges-events/1.0) for the MCP causal trail. Core-only (no tracing
 # subscriber pulled into the engine) — vyges-drc emits Event directly.
 vyges-events = { git = "https://github.com/vyges-tools/events", branch = "main", default-features = false }

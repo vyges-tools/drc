@@ -26,7 +26,8 @@ pub use vyges_layout as layout;
 
 pub mod angled;
 pub mod cluster;
-pub mod deck;
+/// The rule-deck reader, from the shared vyges-loom foundation.
+pub use vyges_loom::deck;
 pub mod deck_eval;
 pub mod drc;
 pub mod mask_log;
