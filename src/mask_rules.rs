@@ -621,8 +621,11 @@ impl Merged {
     }
 
     /// Does the closed rectangle `q` touch the region?
+    /// Does the closed rectangle `q` meet the region: overlap, a shared edge, or a corner point?
+    /// The index answers overlap only, so it is asked one unit wider and the closed comparison
+    /// decides (a region marker is read by interaction, and a shape on its edge interacts).
     fn touches(&self, q: &Rect) -> bool {
-        self.idx.overlaps(q).into_iter().any(|i| {
+        self.idx.within(q, 1, None).into_iter().any(|i| {
             let t = self.tiles[i as usize];
             t.x0 <= q.x1 && q.x0 <= t.x1 && t.y0 <= q.y1 && q.y0 <= t.y1
         })
@@ -2812,6 +2815,13 @@ mod tests {
         assert_eq!(count("space S 1/1 60 exclude=9/9", els.clone()), 0);
         assert_eq!(count("space S 1/1 60 only=9/9", els.clone()), 1);
         assert_eq!(count("space S 1/1 60 only=9/8", els), 0);
+        // a marker that only abuts both shapes (an edge shared with each): they interact with it
+        let abut = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 1, 0, 70, 100, 100), bx(9, 9, 100, -10, 200, 110)];
+        assert_eq!(count("space S 1/1 60 only=9/9", abut.clone()), 1, "abutting is interacting");
+        assert_eq!(count("space S 1/1 60 exclude=9/9", abut), 0);
+        // one unit away is not
+        let apart = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 1, 0, 70, 100, 100), bx(9, 9, 101, -10, 200, 110)];
+        assert_eq!(count("space S 1/1 60 only=9/9", apart), 0, "one unit away");
     }
 
     /// The file: every line parses or is an error with its line; names are unique; a
