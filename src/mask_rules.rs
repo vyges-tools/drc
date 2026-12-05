@@ -24,6 +24,7 @@
 //! widespace   R.WIDE        20/0 20/1 20/2 120 50                    [to=W] [run=R]
 //! endside     R.ENDSIDE     20/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80
 //! within      R.INSIDE      20/5+20/6 20/9 200
+//! stitchenc   R.STENC       20/1 20/2 30
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
@@ -102,6 +103,9 @@
 //!   the boundary of B from inside, across space in neither, closer than `d`, and every place A
 //!   touches or crosses B's boundary or lies outside B, a corner point included (value 0).
 //!   Enclosure as `A ENC B < d ABUT <90 SINGULAR`.
+//! - `stitchenc A B d`: the overlap of A and B that lies wholly inside A (reaching A's boundary
+//!   nowhere, `(A AND B) INSIDE (SIZE A BY -1 unit)`), enclosed by A by at least `d`, measured as
+//!   `within`. An overlap that reaches A's edge is not measured.
 //! - `notchecked` states a rule the file knows of and this engine does not check, so the report
 //!   says so instead of letting silence read as clean.
 //!
@@ -183,6 +187,7 @@ pub enum Kind {
     EndSide { layer: Layer, d: i64, p: EndSideParams },
     /// `a` (a union) enclosed by `b` by at least `d` (see the module text).
     Within { a: Vec<Layer>, b: Layer, d: i64 },
+    StitchEnc { a: Layer, b: Layer, d: i64 },
     NotChecked { why: String },
 }
 
@@ -242,6 +247,7 @@ impl MaskRule {
             Kind::Sandwich { .. } => "sandwich",
             Kind::EndSide { .. } => "endside",
             Kind::Within { .. } => "within",
+            Kind::StitchEnc { .. } => "stitchenc",
             Kind::NotChecked { .. } => "notchecked",
         }
     }
@@ -369,6 +375,10 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "space2" => {
                 want(3)?;
                 Kind::Space2 { a: lset(0)?, b: lset(1)?, d: num(2)?, touch }
+            }
+            "stitchenc" => {
+                want(3)?;
+                Kind::StitchEnc { a: layer(0)?, b: layer(1)?, d: num(2)? }
             }
             "within" => {
                 want(3)?;
@@ -923,6 +933,24 @@ fn eol_gap(e: &Edge, r: &Rect) -> i64 {
 /// both, grown past `d`) is a layer like any other: an edge of A facing it across space in neither
 /// layer, closer than `d`, is the enclosure measured inside B ([`ext_pairs`]), and A meeting it
 /// (touching, a corner point included, or overlapping) is A at or across B's boundary, value 0.
+/// The overlap of A and B lying wholly inside A, enclosed by A by at least `d`.
+fn stitch_enclosure(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    let Some(ext) = bbox_of(&ma.tiles) else { return Vec::new() };
+    let over = Merged::from_tiles(&boolean::boolean(&ma.tiles, &mb.tiles, Op::And));
+    // A's complement near A: an overlap piece that meets it (a corner point included) reaches A's edge
+    let outside = Merged::from_tiles(&boolean::boolean(&[grown(&ext, 2)], &ma.tiles, Op::Not));
+    let mut keep: Vec<Rect> = Vec::new();
+    for c in components(&over) {
+        if !c.iter().any(|&i| outside.touches(&over.tiles[i])) {
+            keep.extend(c.iter().map(|&i| over.tiles[i]));
+        }
+    }
+    if keep.is_empty() {
+        return Vec::new();
+    }
+    within(&Merged::from_tiles(&keep), ma, d)
+}
+
 fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
     let Some(ext) = bbox_of(&ma.tiles) else {
         return Vec::new();
@@ -1219,6 +1247,10 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.extend(a.iter().copied());
                 want.insert(*b);
             }
+            Kind::StitchEnc { a, b, .. } => {
+                want.insert(*a);
+                want.insert(*b);
+            }
             Kind::NotChecked { .. } => {}
         }
         if let Region::Exclude(l) | Region::Only(l) = r.region {
@@ -1328,6 +1360,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 (*d, within(ma, &merged[b], *d))
             }
+            Kind::StitchEnc { a, b, d } => (*d, stitch_enclosure(&merged[a], &merged[b], *d)),
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
                 let m = &merged[layer];
@@ -2185,6 +2218,28 @@ mod tests {
 
     fn count(rules: &str, els: Vec<Element>) -> usize {
         run(rules, els)[0].1
+    }
+
+    /// Rule (`((A AND B) INSIDE (SIZE A BY -1 unit)) ENC A < d ABUT <90 SINGULAR INSIDE ALSO`: an
+    /// overlap of the two colours lying wholly inside one is enclosed by it by at least `d`): an
+    /// overlap that reaches A's edge, or crosses it, is not this rule's; one unit in from it is.
+    #[test]
+    fn stitchenc_measures_overlaps_wholly_inside_a() {
+        let r = "stitchenc E 20/1 20/2 30";
+        let a = || bx(20, 1, 0, 0, 1000, 200);
+        let with_b = |y0: i32, y1: i32| count(r, vec![a(), bx(20, 2, 400, y0, 600, y1)]);
+        assert_eq!(with_b(50, 150), 0, "enclosed by 50");
+        assert_eq!(with_b(30, 170), 0, "exactly 30 both sides");
+        assert_eq!(with_b(29, 150), 1, "29 below");
+        assert_eq!(with_b(20, 190), 2, "20 below and 10 above");
+        assert_eq!(with_b(1, 150), 1, "one unit in from A's edge: measured");
+        assert_eq!(with_b(0, 150), 0, "reaching A's edge: not this rule's");
+        assert_eq!(with_b(-50, 150), 0, "crossing A's edge");
+        assert_eq!(count(r, vec![a()]), 0, "no B");
+        assert_eq!(count(r, vec![a(), bx(20, 2, 100, 50, 200, 150), bx(20, 2, 400, 10, 600, 150)]), 1, "one good, one too close");
+        // the sides: x enclosure counts too
+        assert_eq!(count(r, vec![a(), bx(20, 2, 975, 50, 990, 150)]), 1, "10 from A's right edge");
+        assert!(parse("stitchenc E 20/1+20/3 20/2 30").is_err(), "A is one layer");
     }
 
     /// Rule (`NOT RECTANGLE (A INTERACT L SINGULAR ALSO) == w BY == h`, and `INT (A INTERACT L
