@@ -40,6 +40,7 @@ vyges-drc check block.gds --rules sky130.drc            # -> violations report
 vyges-drc check block.oas --rules sky130.drc            # OASIS input (picked by extension)
 vyges-drc check block.gds --rules sky130.drc --top block --json
 vyges-drc check block.gds --rules sky130.drc --fail-on-violation   # exit 3 (CI gate)
+vyges-drc check block.gds --rules sky130.drc --rdb block.rdb   # every violation, for KLayout's marker browser
 vyges-drc fill  block.gds --rules sky130.drc -o filled.gds         # metal-fill generator
 vyges-drc demo                                          # built-in layout with violations
 vyges-drc mask-check block.gds --rules mp.mprules --rdb block.rdb   # named multi-patterning rules

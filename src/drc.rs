@@ -53,6 +53,9 @@ pub struct Violation {
     pub value: i64,
     pub a: Rect,         // the offending shape, spacing pair's first, or density window
     pub b: Option<Rect>, // the second shape, for a spacing violation
+    /// The two edges measured, `[x1, y1, x2, y2]` each, where the check works on edges (width and
+    /// space on angled layers); `None` where the marked boxes are the whole answer.
+    pub edges: Option<[[i32; 4]; 2]>,
 }
 
 /// Overlap area of two axis-aligned rects in DB units² (0 if disjoint).
@@ -79,7 +82,7 @@ pub fn spacing(a: &Rect, b: &Rect) -> Option<i64> {
 }
 
 /// Resolve the top cell to operate on (the only cell, or the named one).
-pub(crate) fn pick_top(lib: &Library, top: Option<&str>) -> Result<String, String> {
+pub fn pick_top(lib: &Library, top: Option<&str>) -> Result<String, String> {
     match top {
         Some(t) => Ok(t.to_string()),
         None if lib.cells.len() == 1 => Ok(lib.cells[0].name.clone()),
@@ -352,6 +355,7 @@ fn edge_spacing_check(
                 value: gap,
                 a,
                 b,
+                edges: None,
             });
         }
     }
@@ -452,6 +456,7 @@ fn sep_violations(rule: &crate::rules::Sep, edges: &[Edge], out: &mut Vec<Violat
             value: edge_gap(&ea, &eb),
             a: bbox_edge(&ea),
             b: Some(bbox_edge(&eb)),
+            edges: None,
         });
     }
 }
@@ -580,6 +585,7 @@ fn c2c_violations(
                 value: (ds as f64).sqrt() as i64,
                 a: na,
                 b: Some(nb),
+                edges: None,
             });
         }
     }
@@ -787,6 +793,7 @@ pub fn check_library_parts(
                         value: area,
                         a: r,
                         b: None,
+                        edges: None,
                     });
                 }
             }
@@ -905,6 +912,7 @@ fn angled_width_space(layer: Layer, polys: &[Vec<(i32, i32)>], rules: &Rules, ou
         x1: s.p1.0.max(s.p2.0) as i32,
         y1: s.p1.1.max(s.p2.1) as i32,
     };
+    let seg = |s: &Seg| [s.p1.0 as i32, s.p1.1 as i32, s.p2.0 as i32, s.p2.1 as i32];
     let union = |a: Rect, b: Rect| Rect {
         x0: a.x0.min(b.x0),
         y0: a.y0.min(b.y0),
@@ -915,16 +923,47 @@ fn angled_width_space(layer: Layer, polys: &[Vec<(i32, i32)>], rules: &Rules, ou
         let ang = rules.width_angle.get(&layer).copied().unwrap_or(90.0);
         for p in edge_pairs(Relation::Width, d, ang, &merged) {
             let a = union(rect(&p.first), rect(&p.second));
-            out.push(Violation { rule: "width", layer: layer.num, limit: d, value: p.distance, a, b: None });
+            let edges = Some([seg(&p.first), seg(&p.second)]);
+            out.push(Violation { rule: "width", layer: layer.num, limit: d, value: p.distance, a, b: None, edges });
         }
     }
     if let Some(&d) = rules.space.get(&layer) {
         let ang = rules.space_angle.get(&layer).copied().unwrap_or(90.0);
         for p in edge_pairs(Relation::Space, d, ang, &merged) {
             let (a, b) = (rect(&p.first), Some(rect(&p.second)));
-            out.push(Violation { rule: "space", layer: layer.num, limit: d, value: p.distance, a, b });
+            let edges = Some([seg(&p.first), seg(&p.second)]);
+            out.push(Violation { rule: "space", layer: layer.num, limit: d, value: p.distance, a, b, edges });
         }
     }
+}
+
+/// Every violation as an ASCII results database (the format KLayout's marker browser reads), one
+/// category per rule and layer, coordinates in DB units with `precision` DB units per micron. A
+/// violation with known edges is an edge pair; any other is the box around its marked shapes.
+pub fn write_rdb(viols: &[Violation], top: &str, precision: u32) -> String {
+    let mut by: BTreeMap<(&str, i16), Vec<&Violation>> = BTreeMap::new();
+    for v in viols {
+        by.entry((v.rule, v.layer)).or_default().push(v);
+    }
+    let mut s = format!("{top} {precision}\n");
+    for ((rule, layer), vs) in &by {
+        let n = vs.len();
+        let limit = vs[0].limit;
+        s.push_str(&format!("{rule}_L{layer}\n{n} {n} 1\n{rule} on layer {layer}, limit {limit}\n"));
+        for (k, v) in vs.iter().enumerate() {
+            let k = k + 1;
+            if let Some([e, f]) = v.edges {
+                s.push_str(&format!("e {k} 2\n{} {} {} {}\n{} {} {} {}\n", e[0], e[1], e[2], e[3], f[0], f[1], f[2], f[3]));
+            } else {
+                let r = match v.b {
+                    Some(b) => Rect { x0: v.a.x0.min(b.x0), y0: v.a.y0.min(b.y0), x1: v.a.x1.max(b.x1), y1: v.a.y1.max(b.y1) },
+                    None => v.a,
+                };
+                s.push_str(&format!("p {k} 4\n{} {}\n{} {}\n{} {}\n{} {}\n", r.x0, r.y0, r.x1, r.y0, r.x1, r.y1, r.x0, r.y1));
+            }
+        }
+    }
+    s
 }
 
 /// Windowed metal-density check: tile the layer's bounding box into `window`-square
@@ -961,6 +1000,7 @@ fn density_violations(
                         value: pct,
                         a: tile,
                         b: None,
+                        edges: None,
                     });
                 } else if pct > d.max_pct {
                     out.push(Violation {
@@ -970,6 +1010,7 @@ fn density_violations(
                         value: pct,
                         a: tile,
                         b: None,
+                        edges: None,
                     });
                 }
             }
@@ -1012,6 +1053,7 @@ fn enclosure_violations(
                 value: -1,
                 a: *inner,
                 b: None,
+                edges: None,
             });
             continue;
         }
@@ -1028,6 +1070,7 @@ fn enclosure_violations(
                 value: m,
                 a: *inner,
                 b: None,
+                edges: None,
             });
         }
     }
@@ -1077,6 +1120,7 @@ fn span_violations(
                 value: dev,
                 a: *cut,
                 b: Some(*m),
+                edges: None,
             });
         }
     }
@@ -1115,6 +1159,7 @@ fn venc_violations(
                 value: -1,
                 a: *inner,
                 b: None,
+                edges: None,
             });
             continue;
         }
@@ -1140,6 +1185,7 @@ fn venc_violations(
                 value: best_major,
                 a: *inner,
                 b: None,
+                edges: None,
             });
         }
     }
@@ -1219,6 +1265,7 @@ fn corner_violations(
                 value: 1,
                 a: *via,
                 b: None,
+                edges: None,
             });
         }
     }
@@ -1310,6 +1357,7 @@ fn runlen_violations(rule: &crate::rules::RunLen, edges: &[Edge], out: &mut Vec<
                     value: run,
                     a: bb,
                     b: None,
+                    edges: None,
                 });
             }
         }
@@ -1352,6 +1400,7 @@ fn grid_violations(rule: &crate::rules::Grid, shapes: &[Rect], out: &mut Vec<Vio
             value: 0,
             a: Rect::new(x, y, x, y),
             b: None,
+            edges: None,
         });
     }
 }
@@ -1435,6 +1484,7 @@ fn emit_merged_track(
                 value: 0,
                 a: rect,
                 b: None,
+                edges: None,
             });
         }
     }
@@ -1686,6 +1736,7 @@ fn antenna_violations(
                     limit: (rule.max_ratio * 100.0).round() as i64,
                     a: net_bbox,
                     b: None,
+                    edges: None,
                 });
             }
         }
@@ -1790,6 +1841,31 @@ mod tests {
         let tri = Element::Boundary { layer: 66, datatype: 0, pts: vec![(0, 0), (400, 0), (0, 400), (0, 0)] };
         let v = check_library(&lib_with(vec![tri]), None, &Rules::parse("area 66 100000\n").unwrap()).unwrap();
         assert_eq!(v.iter().map(|v| (v.rule, v.value)).collect::<Vec<_>>(), vec![("area", 80000)]);
+    }
+
+    /// An angled width violation keeps the two edges it measured, and the results database writes
+    /// it as that edge pair.
+    #[test]
+    fn an_angled_violation_keeps_its_edges_for_the_results_database() {
+        let neck = vec![(0, 0), (200, 0), (235, 35), (265, 35), (300, 0), (500, 0), (500, 100), (300, 100), (265, 65), (235, 65), (200, 100), (0, 100), (0, 0)];
+        let el = Element::Boundary { layer: 1, datatype: 0, pts: neck };
+        let v = check_library(&lib_with(vec![el]), None, &Rules::parse("width 1 69\n").unwrap()).unwrap();
+        assert!(!v.is_empty() && v.iter().all(|v| v.edges.is_some()), "{v:?}");
+        let rdb = write_rdb(&v, "top", 1000);
+        assert!(rdb.starts_with("top 1000\nwidth_L1\n"), "{rdb}");
+        assert_eq!(rdb.matches("\ne ").count(), v.len(), "{rdb}");
+    }
+
+    /// The results database lists every violation, past the text report's 200, one category per
+    /// rule and layer.
+    #[test]
+    fn the_results_database_lists_every_violation() {
+        let els: Vec<Element> = (0..250).map(|k| rect_elem(66, k * 1000, 0, k * 1000 + 50, 400)).collect();
+        let v = check_library(&lib_with(els), None, &Rules::parse("width 66 100\n").unwrap()).unwrap();
+        assert_eq!(v.len(), 250);
+        let rdb = write_rdb(&v, "top", 1000);
+        assert!(rdb.contains("width_L66\n250 250 1\n"), "{}", &rdb[..200]);
+        assert_eq!(rdb.matches("\np ").count(), 250);
     }
 
     #[test]

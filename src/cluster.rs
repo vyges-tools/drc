@@ -199,6 +199,7 @@ mod tests {
             value,
             a: Rect::new(x, 0, x + 10, 10),
             b: None,
+            edges: None,
         }
     }
 

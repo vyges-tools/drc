@@ -39,7 +39,7 @@ const USAGE: &str = "\
 vyges loom drc — geometric design-rule check (GDS/OASIS + rule deck -> violations)
 
 usage:
-  vyges loom drc check GDS --rules DECK [--top CELL] [-o OUT] [--json] [--fail-on-violation]
+  vyges loom drc check GDS --rules DECK [--top CELL] [--rdb OUT.rdb] [-o OUT] [--json] [--fail-on-violation]
   vyges loom drc fill  GDS --rules DECK [--top CELL] -o OUT.gds     # metal-fill generator
   vyges loom drc demo  [--json]
   vyges loom drc mask-check GDS --rules FILE.mprules [--top CELL] [--rdb OUT.rdb] [-o OUT] [--json] [--fail-on-violation]
@@ -53,6 +53,8 @@ flags:
   --pdk NAME            resolve the deck from pdk-store (drc_deck) instead of --rules
   --top CELL            top cell to flatten (default: the sole cell)
   -o FILE               write the report (or, for `fill`, the filled GDS) to FILE
+  --rdb FILE            write every violation as an ASCII results database (KLayout's marker
+                        browser reads it); the text report lists the first 200
   --json                machine-readable JSON instead of text
   --fail-on-violation   exit 3 when any violation is found (CI gate)
   --views DIR    render ranked violation views (PNG) into DIR — diagnostic evidence,
@@ -74,7 +76,7 @@ const DESCRIBE: &str = r#"{
   ],
   "invocation": {
     "args_template": ["check", "{gds}", "--rules", "{deck}"],
-    "optional": [ { "arg": "top", "flag": "--top" }, { "arg": "out", "flag": "-o" } ],
+    "optional": [ { "arg": "top", "flag": "--top" }, { "arg": "out", "flag": "-o" }, { "arg": "rdb", "flag": "--rdb" } ],
     "emits_json": true
   },
   "inputs": {
@@ -84,7 +86,8 @@ const DESCRIBE: &str = r#"{
       "gds":  { "type": "string", "description": "layout file to check (.gds or .oas)" },
       "deck": { "type": "string", "description": "the .drc rule deck" },
       "top":  { "type": "string", "description": "top cell to flatten (default: the sole cell)" },
-      "out":  { "type": "string", "description": "write the report to FILE instead of stdout" }
+      "out":  { "type": "string", "description": "write the report to FILE instead of stdout" },
+      "rdb":  { "type": "string", "description": "write every violation as an ASCII results database to FILE" }
     }
   },
   "artifacts": [
@@ -349,9 +352,14 @@ fn render_json(viols: &[Violation], unchecked: usize, inexact: usize) -> String 
     s.push_str("  \"items\": [\n");
     for (i, v) in viols.iter().enumerate() {
         let comma = if i + 1 < viols.len() { "," } else { "" };
+        let r = |r: &vyges_drc::layout::geom::Rect| format!("[{}, {}, {}, {}]", r.x0, r.y0, r.x1, r.y1);
+        let b = v.b.as_ref().map_or("null".to_string(), r);
+        let edges = v.edges.map_or("null".to_string(), |[e, f]| {
+            format!("[[{}, {}, {}, {}], [{}, {}, {}, {}]]", e[0], e[1], e[2], e[3], f[0], f[1], f[2], f[3])
+        });
         s.push_str(&format!(
-            "    {{\"rule\": \"{}\", \"layer\": {}, \"value\": {}, \"limit\": {}}}{}\n",
-            v.rule, v.layer, v.value, v.limit, comma
+            "    {{\"rule\": \"{}\", \"layer\": {}, \"value\": {}, \"limit\": {}, \"a\": {}, \"b\": {b}, \"edges\": {edges}}}{}\n",
+            v.rule, v.layer, v.value, v.limit, r(&v.a), comma
         ));
     }
     s.push_str("  ]\n}\n");
@@ -713,6 +721,17 @@ pub fn main() {
             exit(1);
         });
     emit_events(&viols); // vyges-events causal trail on stderr; the report goes to stdout / -o
+    if let Some(p) = opt(&args, "--rdb") {
+        // DB units per micron, the results database's precision
+        let precision = (1e-6 / lib.db_unit).round() as u32;
+        // the layout's own top cell, so the markers land on it in a viewer (not the flattened copy)
+        let top_name = drc::pick_top(&lib, top.as_deref()).unwrap_or_else(|_| cell.name.clone());
+        if let Err(e) = std::fs::write(&p, drc::write_rdb(&viols, &top_name, precision)) {
+            diag!("error: {p}: {e}");
+            exit(1);
+        }
+        eprintln!("wrote {p}");
+    }
 
     // What the deck did NOT look at. A clean result on an unexamined layer is not evidence of
     // correctness, and a reader not told so will assume otherwise — so this rides with the
@@ -809,11 +828,20 @@ mod verdict_tests {
             value: 50,
             a: Rect::new(0, 0, 50, 50),
             b: None,
+            edges: None,
         }
     }
 
     /// A defect on a layer that WAS checked is conclusive however much went unchecked.
     /// Incomplete coverage may only ever downgrade a pass — never excuse a failure.
+    /// Each JSON item carries its coordinates: the marked box, the second box and the edges (null
+    /// when absent), so the machine-readable output is complete without the text report.
+    #[test]
+    fn json_items_carry_their_coordinates() {
+        let j = render_json(&[viol()], 0, 0);
+        assert!(j.contains("\"a\": [0, 0, 50, 50], \"b\": null, \"edges\": null"), "{j}");
+    }
+
     #[test]
     fn violations_are_a_conclusive_failure_even_on_a_partial_run() {
         for unchecked in [0, 5] {
