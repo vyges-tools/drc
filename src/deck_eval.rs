@@ -297,6 +297,23 @@ impl Ctx<'_> {
                 let d = self.um(nums[0]) as i32;
                 poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
             }
+            // LENGTH on a polygon layer: its boundary edges (maximal, a straight side is one edge) whose length
+            // meets the constraint; one result per edge.
+            "LENGTH L < n" | "LENGTH L <= n" | "LENGTH L > n" | "LENGTH L >= n" | "LENGTH L == n" => {
+                let a = self.poly(ops[0])?;
+                let lim = self.um(nums[0]);
+                let cmp = form.split(' ').nth(2).expect("the form has a comparison");
+                let r: Vec<Marker> = a
+                    .edges()
+                    .into_iter()
+                    .filter(|e| compare(e.len(), cmp, lim))
+                    .map(|e| {
+                        let s = [e.a.0, e.a.1, e.b.0, e.b.1];
+                        Marker::Edges { a: s, b: s, value: e.len() }
+                    })
+                    .collect();
+                Ok(Value::Results(Rc::new(r)))
+            }
             "AREA L < n" => {
                 let a = self.poly(ops[0])?;
                 let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
@@ -407,6 +424,18 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// `v cmp lim` for a deck comparison word.
+fn compare(v: i64, cmp: &str, lim: i64) -> bool {
+    match cmp {
+        "<" => v < lim,
+        "<=" => v <= lim,
+        ">" => v > lim,
+        ">=" => v >= lim,
+        "==" => v == lim,
+        _ => false,
+    }
 }
 
 /// A polygon (its tiles) is a rectangle when it fills its bounding box.
@@ -629,6 +658,19 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("NS", Some(1)), ("NI", Some(2)), ("SO", Some(1)), ("PN", Some(4)), ("RS", Some(3))], "{got:?}");
+    }
+
+    /// Rule: LENGTH selects boundary edges by length, a straight side counting once even when the polygon is
+    /// drawn as two rectangles. The L here has sides 100, 20, 80, 80, 20, 100.
+    #[test]
+    fn length_selects_whole_edges() {
+        let deck = "LAYER A 1\nG { LENGTH A > 0.09 }\nGE { LENGTH A >= 0.08 }\nEQ { LENGTH A == 0.02 }\nLT { LENGTH A < 0.08 }\n\
+                    LE { LENGTH A <= 0.08 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 20)), ((1, 0), rect(0, 20, 20, 100))];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("G", Some(2)), ("GE", Some(4)), ("EQ", Some(2)), ("LT", Some(2)), ("LE", Some(4))], "{got:?}");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
