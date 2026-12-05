@@ -32,6 +32,9 @@ pub struct Unsettled {
     pub missing_includes: Vec<String>,
     /// Directives left open at the end of a file (an `#IFDEF` without its `#ENDIF`).
     pub unclosed: Vec<String>,
+    /// Files that are scripts (first line `#! tvf`): a Tcl program that writes rules, not rule text. Not read
+    /// here; listed so a caller knows the deck is incomplete without a script front end.
+    pub scripts: Vec<String>,
 }
 
 /// A statement of the active deck.
@@ -172,6 +175,11 @@ impl Pre<'_> {
         let bytes = std::fs::read(path)?;
         let text = String::from_utf8_lossy(&bytes);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if first.strip_prefix("#!").is_some_and(|r| r.trim().eq_ignore_ascii_case("tvf")) {
+            self.un.scripts.push(name);
+            return Ok(());
+        }
         // (parent active, this branch taken)
         let mut stack: Vec<(bool, bool)> = Vec::new();
         let (mut act, mut depth, mut in_block) = (true, 0i64, false);
@@ -491,6 +499,17 @@ mod tests {
         let mut b = false;
         assert_eq!(strip_comments("A \"µm//\" // naïve {", &mut b), "A \"µm//\" ");
         assert_eq!(strip_comments("X /* é */ Y", &mut b), "X  Y");
+    }
+
+    /// Rule: a file whose first non-empty line is `#! tvf` is a script (Tcl that writes rules); it is not read
+    /// as rule text and is reported; the including deck carries on after it.
+    #[test]
+    fn script_files_are_reported_not_read() {
+        let top = deck(&[("t5.cal", "INCLUDE $D/s.cal\nR1 {\n}\n"), ("s.cal", "\n#!  TVF\nRULECHECK X {\nR2 {\n}\n")]);
+        let d = top.parent().unwrap().to_str().unwrap().to_string();
+        let (st, un, probs) = read_deck(&top, &env(&[("D", &d)])).unwrap();
+        assert_eq!(un.scripts, ["s.cal"]);
+        assert!(probs.is_empty() && st.len() == 1, "only R1: {st:?}");
     }
 
     /// Rule: a closing brace on the last body line ends the rule; a name starting with a digit is a word.

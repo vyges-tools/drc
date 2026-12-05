@@ -663,6 +663,9 @@ fn deck_scan(args: &[String]) {
     for m in &un.missing_includes {
         println!("missing include: {m}");
     }
+    for f in &un.scripts {
+        println!("script file (not read): {f}");
+    }
     for u in &un.unclosed {
         println!("unclosed: {u}");
     }
