@@ -593,6 +593,98 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
     }
 }
 
+/// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
+/// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
+/// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
+/// rule asked for ran, 4 when any did not.
+fn deck_check(args: &[String]) {
+    let Some(gds) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        diag!("error: `deck-check` needs a GDS path");
+        exit(2);
+    };
+    let Some(top_deck) = opt(args, "--deck") else {
+        diag!("error: `deck-check` needs --deck TOP");
+        exit(2);
+    };
+    let mut env = std::collections::HashMap::new();
+    if let Some(f) = opt(args, "--env-file") {
+        let t = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        });
+        for l in t.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                env.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    for w in args.windows(2) {
+        if w[0] == "--set" {
+            if let Some((k, v)) = w[1].split_once('=') {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    let only: Vec<String> = match opt(args, "--rules") {
+        Some(f) => std::fs::read_to_string(&f)
+            .unwrap_or_else(|e| {
+                diag!("error: {f}: {e}");
+                exit(1);
+            })
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+        None => Vec::new(),
+    };
+    let (stmts, un, problems) = vyges_drc::deck::read_deck(std::path::Path::new(&top_deck), &env).unwrap_or_else(|e| {
+        diag!("error: {top_deck}: {e}");
+        exit(1);
+    });
+    for p in problems.iter().take(10) {
+        diag!("deck problem: {p}");
+    }
+    for f in &un.scripts {
+        diag!("deck script file not read: {f}");
+    }
+    let lib = Library::load_any(gds).unwrap_or_else(|e| {
+        diag!("error: {gds}: {e}");
+        exit(1);
+    });
+    let top = vyges_drc::drc::pick_top(&lib, opt(args, "--top").as_deref()).unwrap_or_else(|e| {
+        diag!("error: {e}");
+        exit(1);
+    });
+    let cell = vyges_drc::layout::flatten::flatten(&lib, &top).unwrap_or_else(|e| {
+        diag!("error: {e}");
+        exit(1);
+    });
+    let drawn = vyges_drc::deck_eval::drawn_of(&cell.elements);
+    let per_um = 1e-6 / lib.db_unit;
+    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, per_um, &only);
+    for p in mp.iter().take(10) {
+        diag!("layer map: {p}");
+    }
+    let mut not_run = 0;
+    for r in &runs {
+        match &r.not_run {
+            None => println!("{}\tran\t{}", r.name, r.markers.len()),
+            Some(why) => {
+                not_run += 1;
+                println!("{}\tNOT RUN\t0\t{why}", r.name);
+            }
+        }
+    }
+    let missing: Vec<&String> = only.iter().filter(|o| !runs.iter().any(|r| &r.name == *o)).collect();
+    for m in &missing {
+        println!("{m}\tNOT RUN\t0\tno such active rule in the deck");
+    }
+    if not_run > 0 || !missing.is_empty() {
+        exit(4);
+    }
+}
+
 /// `deck-scan TOP [--set NAME=VALUE]... [--env-file FILE] [--rules-out FILE]`: read a rule deck (stages 1-2
 /// of the deck reader) and report what it holds: active lines, statements, rule checks, statement heads, and
 /// what the preprocessor could not settle. `--env-file` holds NAME=VALUE lines; `--set` overrides them.
@@ -727,6 +819,10 @@ pub fn main() {
 
     if args[0] == "mask-check" {
         mask_check(&args, json, fail_on);
+        return;
+    }
+    if args[0] == "deck-check" {
+        deck_check(&args);
         return;
     }
     if args[0] == "deck-scan" {

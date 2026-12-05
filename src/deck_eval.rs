@@ -412,6 +412,17 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
     RuleRun { name: name.to_string(), not_run: None, markers }
 }
 
+/// The drawn polygons of a flattened cell by (layer, datatype): boundaries, and paths as their outlines.
+pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
+    let mut d: Drawn = BTreeMap::new();
+    for e in elements {
+        if let (l, Some(p)) = crate::drc::elem_poly(e) {
+            d.entry((l.num, l.dt)).or_default().push(p);
+        }
+    }
+    d
+}
+
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
     let sy = crate::deck::symbols(stmts);
