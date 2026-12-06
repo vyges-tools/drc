@@ -547,22 +547,15 @@ impl Ctx<'_> {
                 let d = self.um(nums[0]) as i32;
                 poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
             }
-            // LENGTH on a polygon layer: its boundary edges (maximal, a straight side is one edge) whose length
-            // meets the constraint; one result per edge.
+            // LENGTH selects edges by their own length, and its result is an edge layer (so it can feed EXT, COIN
+            // EDGE and the rest): on a polygon layer its boundary edges (maximal, a straight side is one edge), on an
+            // edge layer each edge as that layer holds it. As a rule's output, one result per edge.
             "LENGTH L < n" | "LENGTH L <= n" | "LENGTH L > n" | "LENGTH L >= n" | "LENGTH L == n" => {
-                let a = self.poly(ops[0])?;
+                let a = self.edges(ops[0])?;
                 let lim = self.um(nums[0]);
                 let cmp = form.split(' ').nth(2).expect("the form has a comparison");
-                let r: Vec<Marker> = a
-                    .edges()
-                    .into_iter()
-                    .filter(|e| compare(e.len(), cmp, lim))
-                    .map(|e| {
-                        let s = [e.a.0, e.a.1, e.b.0, e.b.1];
-                        Marker::Edges { a: s, b: s, value: e.len() }
-                    })
-                    .collect();
-                Ok(Value::Results(Rc::new(r)))
+                let kept: Vec<Edge> = a.iter().filter(|e| compare(e.len(), cmp, lim)).cloned().collect();
+                Ok(Value::Edges(Rc::new(kept)))
             }
             "AREA L < n" => {
                 let a = self.poly(ops[0])?;
@@ -1401,6 +1394,31 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("G", Some(2)), ("GE", Some(4)), ("EQ", Some(2)), ("LT", Some(2)), ("LE", Some(4))], "{got:?}");
+    }
+
+    /// Rule (interpretation): LENGTH's result is an edge layer, and its operand may be an edge layer, each edge
+    /// measured as that layer holds it. So `EXT (LENGTH E < l) A < d ... OPPOSITE` checks only the line ends E
+    /// shorter than l against all of A (the line-end spacing rules split by end width). Two rows of wire pairs end
+    /// to end: 30 wide ends 60 apart, 50 wide ends 65 apart. SHORT (ends < 0.042, space < 0.07): the 30 wide pair,
+    /// each end against the other wire (2). LONG (ends >= 0.042, space < 0.067): the 50 wide pair (2). A wire's
+    /// long sides are not ends (WITH LENGTH), and the far ends face nothing. An edge layer is still not a polygon
+    /// layer: CONVEX EDGE of a LENGTH does not run.
+    #[test]
+    fn length_of_an_edge_layer_feeds_a_check() {
+        let deck = "LAYER A 1\nE = CONVEX EDGE A ANGLE1 == 90 ANGLE2 == 90 WITH LENGTH <= 0.06\n\
+                    SHORT { EXT (LENGTH E < 0.042) A < 0.07 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    LONG { EXT (LENGTH E >= 0.042) A < 0.067 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    ENDS { LENGTH E < 0.042 }\nNR { CONVEX EDGE (LENGTH A < 0.042) ANGLE1 == 90 ANGLE2 == 90 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 200, 30)),
+            ((1, 0), rect(260, 0, 360, 30)),
+            ((1, 0), rect(0, 200, 200, 250)),
+            ((1, 0), rect(265, 200, 365, 250)),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("SHORT", Some(2)), ("LONG", Some(2)), ("ENDS", Some(4)), ("NR", None)], "{got:?}");
     }
 
     /// Rule (measured on the reference tool, public translator notes): SINGULAR adds a corner point-touch to EXT
