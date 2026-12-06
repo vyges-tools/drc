@@ -26,6 +26,12 @@
 //!   each end has an angle (inside the solid, degrees: 90 convex, 270 concave) and a neighbouring edge length
 //!   meeting that end's constraints, and whose own length meets WITH LENGTH. Which end is 1 is not settled by
 //!   any public source, so only constraints that are the same at both ends run.
+//! - `X INSIDE CELL "pattern" WITH LAYER W` / `X NOT INSIDE CELL ...`: the parts of X from placements of the cells
+//!   that match the pattern and hold W, and the rest of X. Which cells qualify (the top cell included or not; W
+//!   in the cell itself or anywhere below it) and what of a DERIVED X counts as coming from a cell both depend on
+//!   the hierarchy, and no public source settles them. The evaluator works on the flattened layout, so the form
+//!   runs only where every reading agrees: W is a drawn layer and the layout holds none of it, so no cell
+//!   qualifies; INSIDE CELL is then empty and NOT INSIDE CELL is all of X. With W present it does not run.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
@@ -60,6 +66,8 @@ pub const FORMS: &[&str] = &[
     "AREA L < n",
     "NOT RECTANGLE L ORTHOGONAL ONLY",
     "L COIN EDGE L",
+    "L INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
+    "L NOT INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT COIN EDGE L",
     "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (the same at both ends)",
 ];
@@ -245,6 +253,24 @@ impl Ctx<'_> {
         };
         self.memo.insert(name.to_string(), v.clone());
         v
+    }
+
+    /// How many drawn shapes the layout holds on `name`, when `name` is a drawn layer here (not a rule's local
+    /// layer, not a derived one); `None` otherwise.
+    fn drawn_shapes(&self, name: &str) -> Option<usize> {
+        if self.locals.contains_key(name) || self.defs.contains_key(name) {
+            return None;
+        }
+        let src = self.map.get(name)?;
+        let mut n = 0;
+        for (l, d) in src {
+            for ((dl, dd), ps) in self.drawn {
+                if dl == l && d.is_none_or(|d| d == *dd) {
+                    n += ps.len();
+                }
+            }
+        }
+        Some(n)
     }
 
     fn poly(&mut self, it: &Item) -> Result<Rc<Merged>, String> {
@@ -439,6 +465,27 @@ impl Ctx<'_> {
                 poly(select(&a, |ts| {
                     ts.iter().any(|t| contact(t, &b, true)) && !ts.iter().any(|t| contact(t, &b, false))
                 }))
+            }
+            // Decided only where no cell can qualify under any reading: W drawn, and none of it in the layout.
+            "L INSIDE CELL s WITH LAYER L" | "L NOT INSIDE CELL s WITH LAYER L" => {
+                let w = match ops[1] {
+                    Item::Layer(n) => n.as_str(),
+                    _ => return Err(format!("form not run: {form} with a WITH LAYER expression")),
+                };
+                match self.drawn_shapes(w) {
+                    None => Err(format!("form not run: {form} with {w} not a drawn layer")),
+                    Some(0) => {
+                        let x = self.poly(ops[0])?;
+                        if form.starts_with("L NOT") {
+                            Ok(Value::Poly(x))
+                        } else {
+                            poly(Merged::new(&[]))
+                        }
+                    }
+                    Some(k) => Err(format!(
+                        "form not run: {form} with {w} in the layout ({k} shape(s)): which cells qualify depends on the hierarchy"
+                    )),
+                }
             }
             "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
@@ -1070,6 +1117,35 @@ mod tests {
         assert_eq!(n(2), (None, 3), "a2, a3 and a4");
         assert_eq!(n(3), (None, 3), "C reads datatypes 0 and 3 (no LAYER MAP for 2): a1-a3 inside the big one");
         assert_eq!(n(4), (None, 1), "a4 is partly outside C: not inside");
+    }
+
+    /// Rule (interpretation, see the module docs): `X INSIDE CELL "p" WITH LAYER W` runs only where no cell
+    /// can qualify under any reading of the hierarchy, W drawn and absent: INSIDE CELL is then empty and NOT
+    /// INSIDE CELL is all of X, so the SRAM / non-SRAM split the deck builds from them gives no SRAM part and
+    /// all of the layer as non-SRAM. With W present, or W derived, the form does not run, and says why.
+    #[test]
+    fn inside_cell_only_where_no_cell_can_qualify() {
+        let deck = "LAYER A 1\nLAYER W 5\nWD = W NOT W\n\
+                    R1 { A INSIDE CELL \"*\" WITH LAYER W }\nR2 { A NOT INSIDE CELL \"*\" WITH LAYER W }\n\
+                    R3 { A AND ((A NOT INSIDE CELL \"*\" WITH LAYER W) NOT INSIDE ((A INSIDE CELL \"*\" WITH LAYER W) INTERACT W)) }\n\
+                    R4 { (A INSIDE CELL \"*\" WITH LAYER W) INTERACT W }\n\
+                    R5 { A NOT INSIDE CELL \"*\" WITH LAYER WD }\n\
+                    R6 {\n  W = A NOT A\n  A NOT INSIDE CELL \"*\" WITH LAYER W\n}\n";
+        let a = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(300, 0, 400, 100))];
+        let r = go(deck, &a);
+        let n = |i: usize| (r[i].1.clone(), r[i].2);
+        assert_eq!(n(0), (None, 0), "W absent: nothing of A is inside a qualifying cell");
+        assert_eq!(n(1), (None, 2), "W absent: all of A is outside every qualifying cell");
+        assert_eq!(n(2), (None, 2), "the deck's non-SRAM part is all of A");
+        assert_eq!(n(3), (None, 0), "and its SRAM part is empty");
+        assert!(r[4].1.as_deref().is_some_and(|w| w.contains("WD not a drawn layer")), "{:?}", r[4]);
+        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("W not a drawn layer")), "a rule's local W shadows the drawn one: {:?}", r[5]);
+        let mut with_w = a.clone();
+        with_w.push(((5, 0), rect(0, 0, 50, 50)));
+        let r = go(deck, &with_w);
+        for x in &r[..4] {
+            assert!(x.1.as_deref().is_some_and(|w| w.contains("W in the layout (1 shape(s))")), "{x:?}");
+        }
     }
 
     /// Rule: SIZE BY d moves every edge out by d with square corners (a 100 square becomes 120 at d = 10) and
