@@ -3,9 +3,11 @@
 //! The stages, each one function, called in order by [`run`]:
 //! 1. [`layer_map`] — `LAYER name n...` and `LAYER MAP g DATATYPE [==] d n`: which drawn (layer, datatype)
 //!    pairs each declared layer reads.
-//! 2. [`definitions`] — every `name = expression` of the deck and of each rule body.
+//! 2. [`definitions`] — every `name = expression` at deck level.
 //! 3. [`eval_rule`] — per rule, each body statement that is not an assignment is an output; layers are
-//!    evaluated on demand and kept (a derived layer is computed once for the whole run).
+//!    evaluated on demand and kept (a deck-level derived layer is computed once for the whole run). A layer
+//!    defined inside a rule body is local to that rule: it shadows a deck-level name of the same spelling for
+//!    that rule only, and is computed afresh for each rule (many rules reuse local names such as `v`).
 //!
 //! Operations run only in the exact forms listed in [`FORMS`], each with the option set it was proven with;
 //! any other form makes the rule NOT RUN with the form named, never a silent pass.
@@ -133,20 +135,23 @@ pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
     (out, problems)
 }
 
-/// Stage 2: every `name = expression` (deck level and inside rule bodies), as tokens of the right side.
+/// `name = expression`: the name and the tokens of the right side.
+fn assignment(toks: &[Tok]) -> Option<(&String, &[Tok])> {
+    match (toks.first(), toks.get(1)) {
+        (Some(Tok::Word(n)), Some(Tok::Sym(e))) if e == "=" => Some((n, &toks[2..])),
+        _ => None,
+    }
+}
+
+/// Stage 2: every `name = expression` at deck level, as tokens of the right side. Definitions inside a rule
+/// body are not here: they are local to their rule ([`eval_rule`]).
 pub fn definitions(stmts: &[Stmt]) -> HashMap<String, Vec<Tok>> {
     let mut d = HashMap::new();
-    let mut take = |toks: &[Tok]| {
-        if let (Some(Tok::Word(n)), Some(Tok::Sym(e))) = (toks.first(), toks.get(1)) {
-            if e == "=" {
-                d.insert(n.clone(), toks[2..].to_vec());
-            }
-        }
-    };
     for st in stmts {
-        match st {
-            Stmt::Plain { toks, .. } => take(toks),
-            Stmt::Rule { body, .. } => body.iter().for_each(|t| take(t)),
+        if let Stmt::Plain { toks, .. } = st {
+            if let Some((n, rhs)) = assignment(toks) {
+                d.insert(n.clone(), rhs.to_vec());
+            }
         }
     }
     d
@@ -163,6 +168,9 @@ pub(crate) struct Ctx<'a> {
     /// database units per micron
     pub per_um: f64,
     pub memo: HashMap<String, Result<Value, String>>,
+    /// the definitions of the rule being evaluated, and their values (cleared per rule)
+    pub locals: HashMap<String, Vec<Tok>>,
+    pub local_memo: HashMap<String, Result<Value, String>>,
 }
 
 impl Ctx<'_> {
@@ -178,8 +186,26 @@ impl Ctx<'_> {
         }
     }
 
-    /// A named layer: drawn, or derived (evaluated once).
+    /// A named layer: local to the rule being evaluated, drawn, or derived at deck level (evaluated once).
     fn layer(&mut self, name: &str) -> Result<Value, String> {
+        if let Some(toks) = self.locals.get(name).cloned() {
+            if let Some(v) = self.local_memo.get(name) {
+                return v.clone();
+            }
+            self.local_memo.insert(name.to_string(), Err(format!("{name} reads itself")));
+            let its = items(&toks, self.sy);
+            let v = self.expr(&its);
+            self.local_memo.insert(name.to_string(), v.clone());
+            return v;
+        }
+        // a deck-level layer is the same for every rule: it never sees a rule's local names
+        let locals = std::mem::take(&mut self.locals);
+        let v = self.deck_layer(name);
+        self.locals = locals;
+        v
+    }
+
+    fn deck_layer(&mut self, name: &str) -> Result<Value, String> {
         if let Some(v) = self.memo.get(name) {
             return v.clone();
         }
@@ -691,9 +717,11 @@ fn select(m: &Merged, keep: impl Fn(&[Rect]) -> bool) -> Merged {
 
 /// Stage 3: one rule — every body statement that is not an assignment is an output.
 pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun {
+    cx.locals = body.iter().filter_map(|t| assignment(t)).map(|(n, rhs)| (n.clone(), rhs.to_vec())).collect();
+    cx.local_memo.clear();
     let mut markers = Vec::new();
     for toks in body {
-        if matches!(toks.get(1), Some(Tok::Sym(e)) if e == "=") {
+        if assignment(toks).is_some() {
             continue;
         }
         let its = items(toks, cx.sy);
@@ -776,7 +804,7 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<
             }
         }
     }
-    let mut cx = Ctx { sy: &sy, defs: &defs, map: &map, drawn, vars: &vars, per_um, memo: HashMap::new() };
+    let mut cx = Ctx { sy: &sy, defs: &defs, map: &map, drawn, vars: &vars, per_um, memo: HashMap::new(), locals: HashMap::new(), local_memo: HashMap::new() };
     let mut out = Vec::new();
     for st in stmts {
         if let Stmt::Rule { name, body, .. } = st {
@@ -993,6 +1021,40 @@ mod tests {
         assert_eq!(case(40, true, 120), 0, "wire too wide");
         assert_eq!(case(32, false, 120), 0, "B on one side only");
         assert_eq!(case(32, true, 150), 0, "A too far beyond");
+    }
+
+    /// Rule (rule-local layers): a layer defined inside a rule check belongs to that rule. Rules that reuse a
+    /// local name (`v`) each see their own definition, whichever rule comes last in the deck; a local that
+    /// spells a deck-level name shadows it in that rule only; a deck-level layer that reads that name reads
+    /// the deck-level one, even when first evaluated inside the shadowing rule. Found on a real deck where a
+    /// pair of mirrored rules (colour 1 / colour 2) define the same three local names: the later rule's
+    /// definitions were used for both, and one of them never reported.
+    #[test]
+    fn layers_defined_in_a_rule_are_local_to_it() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nW = C\nU = COPY W\n\
+                    RA { v = COPY A\n v }\n\
+                    RB { v = COPY B\n v }\n\
+                    RW { W = COPY A\n U }\n\
+                    RV { W = COPY A\n W }\n\
+                    RG { W }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(300, 0, 400, 100)),
+            ((2, 0), rect(600, 0, 700, 100)),
+            ((3, 0), rect(900, 0, 1000, 100)),
+            ((3, 0), rect(1200, 0, 1300, 100)),
+            ((3, 0), rect(1500, 0, 1600, 100)),
+        ];
+        let got: Vec<(String, usize)> = go(deck, &shapes)
+            .into_iter()
+            .map(|(n, nr, c)| {
+                assert!(nr.is_none(), "{n} did not run: {nr:?}");
+                (n, c)
+            })
+            .collect();
+        let want = [("RA", 1), ("RB", 2), ("RW", 3), ("RV", 1), ("RG", 3)];
+        assert_eq!(got, want.map(|(n, c)| (n.to_string(), c)), "RA: its v is A (1), not RB's B (2); RW: U is the \
+            deck-level W = C (3) though RW shadows W; RV: its own W is A; RG: W is C again after RV");
     }
 
     /// Rule: the comparison is on zero vs nonzero per rule; a rule we did not run is `not-run`, whatever the
