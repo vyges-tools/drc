@@ -763,7 +763,7 @@ pub(crate) fn grown(t: &Rect, r: i32) -> Rect {
 /// wide erodes to a line, which has no area, so it is not wide; one DB unit wider is. The one-sided
 /// square makes any whole `w` work, odd or even. This is the wide part of a polygon, not the whole
 /// polygon that has one.
-fn wide_part(m: &Merged, w: i64) -> Merged {
+pub(crate) fn wide_part(m: &Merged, w: i64) -> Merged {
     let r = w as i32;
     let Some(bb) = bbox_of(&m.tiles) else { return Merged::from_tiles(&[]) };
     let outside = boolean::boolean(&[grown(&bb, r + 1)], &m.tiles, Op::Not);

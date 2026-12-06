@@ -29,7 +29,7 @@ use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
 use crate::layout::edges::{Axis, Edge};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, within, Marker, Merged};
+use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, wide_part, within, Marker, Merged};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -459,6 +459,23 @@ impl Ctx<'_> {
                     let bb = bbox_of(ts).expect("a polygon has a tile");
                     (is_rectangle(ts) && i64::from(bb.x1 - bb.x0) == s && i64::from(bb.y1 - bb.y0) == s) == want
                 }))
+            }
+            // WITH WIDTH (reading D3, mp-signoff-scope): `> w` is the wide PART of the union, an opening by a w
+            // square (a strip exactly w wide is not wider); in whole DB units `>= w` is the opening by w - 1. The
+            // narrow side is the rest of the union: `<= w` = union NOT (> w), `< w` = union NOT (>= w). Either
+            // operand order; `==` has no reading and does not run.
+            "L WITH WIDTH > n" | "L WITH WIDTH >= n" | "L WITH WIDTH < n" | "L WITH WIDTH <= n" | "WITH WIDTH L > n"
+            | "WITH WIDTH L >= n" | "WITH WIDTH L < n" | "WITH WIDTH L <= n" => {
+                let a = self.poly(ops[0])?;
+                let w = self.um(nums[0]);
+                let cmp = form.rsplit(' ').nth(1).expect("the form ends in a comparison and n");
+                let open = |w: i64| if w > 0 { wide_part(&a, w) } else { Merged::from_tiles(&a.tiles) };
+                poly(match cmp {
+                    ">" => open(w),
+                    ">=" => open(w - 1),
+                    "<=" => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w).tiles, Op::Not)),
+                    _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
+                })
             }
             "EXTENTS L" => {
                 let a = self.poly(ops[0])?;
@@ -934,6 +951,47 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("NS", Some(1)), ("NI", Some(2)), ("SO", Some(1)), ("PN", Some(4)), ("RS", Some(3))], "{got:?}");
+    }
+
+    /// Rule (reading D3): `WITH WIDTH > w` is the PART of the union wider than w (an opening by a w square), so a
+    /// strip exactly w wide is not wider and one unit wider is; `>= w` takes the strip exactly w; `<=` / `<` are
+    /// the rest of the union. On A: a 100 square, strips 40 and 41 wide. On B, a T: the 100 square with a 40
+    /// arm; `> 0.05` keeps the square alone (area 0.01, not the T's 0.018), `< 0.05` the arm alone. Both operand
+    /// orders run; `==` does not.
+    #[test]
+    fn with_width_keeps_the_wide_or_narrow_part() {
+        let deck = "LAYER A 1\nLAYER B 2\nG { A WITH WIDTH > 0.04 }\nGE { A WITH WIDTH >= 0.04 }\n\
+                    LT { A WITH WIDTH < 0.041 }\nLE { A WITH WIDTH <= 0.041 }\nALL { A WITH WIDTH <= 0.1 }\n\
+                    NONE { A WITH WIDTH > 0.1 }\nPRE { WITH WIDTH A >= 0.04 }\nEQ { A WITH WIDTH == 0.04 }\n\
+                    PART { AREA (B WITH WIDTH > 0.05) < 0.0101 }\nARM { B WITH WIDTH < 0.05 }\n\
+                    ARMA { AREA (B WITH WIDTH < 0.05) < 0.0081 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(200, 0, 240, 300)),
+            ((1, 0), rect(400, 0, 441, 300)),
+            ((2, 0), rect(0, 1000, 100, 1100)),
+            ((2, 0), rect(100, 1030, 300, 1070)),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(
+            simple,
+            [
+                ("G", Some(2)),
+                ("GE", Some(3)),
+                ("LT", Some(1)),
+                ("LE", Some(2)),
+                ("ALL", Some(3)),
+                ("NONE", Some(0)),
+                ("PRE", Some(3)),
+                ("EQ", None),
+                ("PART", Some(1)),
+                ("ARM", Some(1)),
+                ("ARMA", Some(1)),
+            ],
+            "{got:?}"
+        );
     }
 
     /// Rule: LENGTH selects boundary edges by length, a straight side counting once even when the polygon is
