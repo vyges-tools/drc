@@ -272,9 +272,22 @@ impl Ctx<'_> {
         let internal = head.starts_with("INT");
         let mut proj = 0;
         let mut opposite = false;
+        // EXTENDED SYMMETRIC v (readings D2/D5, settled on the approved golden cells): both edges widened by v/2
+        // at each end before the facing test. SYMMETRIC alone, on parallel facing edges, changes which parts are
+        // reported, never whether a pair exists. ABUT < 90 adds edges meeting at an angle, which an OPPOSITE
+        // pair never is. EXTENDED without SYMMETRIC has no reading and does not run.
+        let extended = opts.iter().any(|o| o == "EXTENDED");
+        let symmetric = opts.iter().any(|o| o == "SYMMETRIC");
+        let mut ext_value: Option<f64> = None;
+        if extended && !symmetric {
+            return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
+        }
         for o in &opts {
             if o == "OPPOSITE" {
                 opposite = true;
+            } else if o == "EXTENDED" || o == "SYMMETRIC" || o == "ABUT < 90" {
+            } else if let (true, None, Ok(v)) = (extended, ext_value, o.parse::<f64>()) {
+                ext_value = Some(v);
             } else if let Some(v) = o.strip_prefix("PROJ >= ") {
                 let v: f64 = v.parse().map_err(|_| format!("form not run: PROJ value {v}"))?;
                 proj = self.um(v);
@@ -282,9 +295,10 @@ impl Ctx<'_> {
                 return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
             }
         }
-        if !opposite {
+        if !opposite || (extended && ext_value.is_none()) {
             return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
         }
+        let ext = ext_value.map_or(0, |v| self.um(v) / 2);
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_))).collect();
         let k = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found a comparison");
         let mut range = Range::default();
@@ -301,6 +315,7 @@ impl Ctx<'_> {
             i += 2;
         }
         range.proj = proj;
+        range.ext = ext;
         let bracketed = matches!(ops.first(), Some(Item::Bracket(_)));
         if ops.len() > 1 && matches!(ops[1], Item::Bracket(_)) {
             return Err(format!("form not run: {head} with the second operand in brackets"));
@@ -375,7 +390,12 @@ impl Ctx<'_> {
             }
             _ if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "OPPOSITE")))
                 && check_head(its).is_some_and(|(h, o)| {
-                    (h.starts_with("EXT ") || h.starts_with("INT ")) && o.iter().all(|x| x == "OPPOSITE" || x.starts_with("PROJ >= "))
+                    (h.starts_with("EXT ") || h.starts_with("INT "))
+                        && o.iter().all(|x| {
+                            ["OPPOSITE", "EXTENDED", "SYMMETRIC", "ABUT < 90"].contains(&x.as_str())
+                                || x.starts_with("PROJ >= ")
+                                || x.parse::<f64>().is_ok()
+                        })
                 }) =>
             {
                 self.opposite(its)
@@ -569,6 +589,8 @@ struct Range {
     lo: Option<(i64, bool)>,
     hi: Option<(i64, bool)>,
     proj: i64,
+    /// EXTENDED: how far each edge is widened at each end for the facing test.
+    ext: i64,
 }
 
 impl Range {
@@ -605,7 +627,8 @@ fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -
             let h = a.axis() == Axis::Horizontal;
             let span = |e: &Edge| if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
             let ((a0, a1), (b0, b1)) = (span(a), span(b));
-            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            let x = i32::try_from(r.ext).unwrap_or(i32::MAX / 4);
+            let (lo, hi) = ((a0 - x).max(b0 - x), (a1 + x).min(b1 + x));
             if i64::from(hi) - i64::from(lo) < r.proj.max(1) {
                 continue;
             }
@@ -630,8 +653,11 @@ fn seg_of(e: &Edge, lo: i32, hi: i32) -> [i32; 4] {
     [p.a.0, p.a.1, p.b.0, p.b.1]
 }
 
+/// Clipped to the edge itself: a run found with EXTENDED edges can reach past the edge's ends.
 fn part(e: &Edge, lo: i32, hi: i32) -> Edge {
     let h = e.axis() == Axis::Horizontal;
+    let (e0, e1) = if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
+    let (lo, hi) = (lo.clamp(e0, e1), hi.clamp(e0, e1));
     let fwd = if h { e.b.0 > e.a.0 } else { e.b.1 > e.a.1 };
     let (s, t) = if fwd { (lo, hi) } else { (hi, lo) };
     if h { Edge { a: (s, e.a.1), b: (t, e.a.1) } } else { Edge { a: (e.a.0, s), b: (e.a.0, t) } }
@@ -990,6 +1016,31 @@ mod tests {
                 ("ARM", Some(1)),
                 ("ARMA", Some(1)),
             ],
+            "{got:?}"
+        );
+    }
+
+    /// Rule (readings D2/D5): OPPOSITE EXTENDED SYMMETRIC v widens both edges by v/2 at each end before the facing
+    /// test, and the widened runs must overlap (touching is not facing). A's right edge (x 100, y 0..20) and C's
+    /// left edge (x 130, y 30..50) are 30 apart across and 10 apart along: they face at 0.012 (6 per end, overlap
+    /// 2) and 0.016, not at 0.010 (overlap 0) or 0.008, nor without EXTENDED. A measured part is clipped to its own edge, so a next step (CH) sees no metal past A's
+    /// corner. ABUT < 90 and SYMMETRIC alone change
+    /// nothing for an OPPOSITE pair; EXTENDED without SYMMETRIC does not run.
+    #[test]
+    fn opposite_extended_symmetric_widens_each_end_by_half() {
+        let deck = "LAYER A 1\nX16 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    X12 { EXT A < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.012 }\nX10 { EXT A < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.010 }\n\
+                    X8 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.008 }\nPL { EXT A < 0.04 ABUT < 90 OPPOSITE SYMMETRIC }\n\
+                    ES { EXT A < 0.04 OPPOSITE EXTENDED 0.016 }\nNEAR { EXT A < 0.03 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    LAYER B 2\nCH { EXT (EXT [A] < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.016) B < 0.02 OPPOSITE }\n";
+        // B faces only where A's right edge would be if the widened run (y 22..28) were not clipped to it
+        let shapes = vec![((1, 0), rect(0, 0, 100, 20)), ((1, 0), rect(130, 30, 230, 50)), ((2, 0), rect(110, 22, 120, 28))];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(
+            simple,
+            [("X16", Some(1)), ("X12", Some(1)), ("X10", Some(0)), ("X8", Some(0)), ("PL", Some(0)), ("ES", None), ("NEAR", Some(0)), ("CH", Some(0))],
             "{got:?}"
         );
     }
