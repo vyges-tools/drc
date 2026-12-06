@@ -292,10 +292,15 @@ impl Ctx<'_> {
         if extended && !symmetric {
             return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
         }
+        // MEASURE ALL: every qualifying pair, also one with a nearer edge or a shape between; this path already
+        // measures every pair through anything, so it changes nothing here. Only the two words together run.
+        if opts.iter().any(|o| o == "MEASURE") != opts.iter().any(|o| o == "ALL") {
+            return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
+        }
         for o in &opts {
             if o == "OPPOSITE" {
                 opposite = true;
-            } else if o == "EXTENDED" || o == "SYMMETRIC" || o == "ABUT < 90" {
+            } else if o == "EXTENDED" || o == "SYMMETRIC" || o == "ABUT < 90" || o == "MEASURE" || o == "ALL" {
             } else if let (true, None, Ok(v)) = (extended, ext_value, o.parse::<f64>()) {
                 ext_value = Some(v);
             } else if let Some(v) = o.strip_prefix("PROJ >= ") {
@@ -386,6 +391,14 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        // `a INT b ...` is the infix spelling of `INT a b ...`
+        if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
+            if w.len() == 1 && w[0] == "INT" {
+                let mut v = vec![Item::Words(w.clone()), a.clone(), b.clone()];
+                v.extend(rest.iter().cloned());
+                return self.expr(&v);
+            }
+        }
         let form = level_form(its);
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
@@ -442,7 +455,7 @@ impl Ctx<'_> {
                 && check_head(its).is_some_and(|(h, o)| {
                     (h.starts_with("EXT ") || h.starts_with("INT "))
                         && o.iter().all(|x| {
-                            ["OPPOSITE", "EXTENDED", "SYMMETRIC", "ABUT < 90"].contains(&x.as_str())
+                            ["OPPOSITE", "EXTENDED", "SYMMETRIC", "ABUT < 90", "MEASURE", "ALL"].contains(&x.as_str())
                                 || x.starts_with("PROJ >= ")
                                 || x.parse::<f64>().is_ok()
                         })
@@ -546,6 +559,51 @@ impl Ctx<'_> {
                     "<=" => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w).tiles, Op::Not)),
                     _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
                 })
+            }
+            // ANGLE: edges by their angle to the x axis (0..90). Shapes here are rectilinear (a layer with an angled
+            // edge does not run), so an edge is 0 or 90.
+            f if f.starts_with("ANGLE L ") => {
+                let e = self.edges(ops[0])?;
+                let mut cons: Vec<(String, f64)> = Vec::new();
+                let mut i = its.iter().position(|x| matches!(x, Item::Layer(_) | Item::Group(_))).expect("ANGLE L has an operand") + 1;
+                while i < its.len() {
+                    match (&its[i], its.get(i + 1).and_then(|x| self.num(x))) {
+                        (Item::Cmp(c), Some(v)) if ["<", "<=", ">", ">=", "=="].contains(&c.as_str()) => cons.push((c.clone(), v)),
+                        _ => return Err(format!("form not run: {form}")),
+                    }
+                    i += 2;
+                }
+                let angle = |e: &Edge| if e.axis() == Axis::Horizontal { 0.0 } else { 90.0 };
+                let kept: Vec<Edge> = e.iter().filter(|x| cons.iter().all(|(c, v)| compare_f(angle(x), c, *v))).copied().collect();
+                Ok(Value::Edges(Rc::new(kept)))
+            }
+            // HOLES L cmp area: each hole of L (an inner ring) as a filled polygon, kept by its area. A hole holding
+            // an island of L has no settled output (filled or not), so that layer does not run.
+            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" => {
+                let a = self.poly(ops[0])?;
+                let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
+                let cmp = form.split(' ').nth(2).expect("the form has a comparison");
+                let mut kept: Vec<Vec<(i32, i32)>> = Vec::new();
+                for ring in a.rings() {
+                    let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
+                    let twice: i64 = (0..pts.len())
+                        .map(|k| {
+                            let (p, q) = (pts[k], pts[(k + 1) % pts.len()]);
+                            i64::from(p.0) * i64::from(q.1) - i64::from(q.0) * i64::from(p.1)
+                        })
+                        .sum();
+                    if twice >= 0 {
+                        continue; // an outer ring: the solid on the left runs counter-clockwise
+                    }
+                    let hole = Merged::new(std::slice::from_ref(&pts));
+                    if !boolean::boolean(&hole.tiles, &a.tiles, Op::And).is_empty() {
+                        return Err(format!("form not run: {form} (a hole holds an island of the layer)"));
+                    }
+                    if compare(-twice / 2, cmp, lim) {
+                        kept.push(pts);
+                    }
+                }
+                poly(Merged::new(&kept))
             }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
@@ -1205,6 +1263,55 @@ mod tests {
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(simple, [("CO", Some(3)), ("NC", Some(4)), ("CP", Some(0)), ("CH", Some(4))], "{got:?}");
+    }
+
+    /// Rules (interpretation): `a INT b ...` is `INT a b ...`; with OPPOSITE, MEASURE ALL changes nothing (every
+    /// pair is measured already) and MEASURE without ALL does not run. A (100 wide, 140 tall) and B overlap 40
+    /// across in x and fully in y: one internal pair 40 apart (the y extents are 140 and 40 apart, never < 43.7).
+    #[test]
+    fn infix_int_and_measure_all() {
+        let deck = "LAYER A 1\nLAYER B 2\nIX { A INT B < 0.0437 ABUT < 90 OPPOSITE SYMMETRIC MEASURE ALL }\n\
+                    PX { INT A B < 0.0437 ABUT < 90 OPPOSITE SYMMETRIC }\nHM { A INT B < 0.0437 OPPOSITE MEASURE }\n\
+                    WX { A INT B < 0.0399 OPPOSITE MEASURE ALL }\n";
+        let shapes = vec![((1, 0), rect(0, -50, 100, 90)), ((2, 0), rect(60, 0, 200, 40))];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("IX", Some(1)), ("PX", Some(1)), ("HM", None), ("WX", Some(0))], "{got:?}");
+    }
+
+    /// Rules (interpretation): ANGLE keeps edges by their angle to the x axis, 0 horizontal and 90 vertical on
+    /// rectilinear shapes, on a polygon layer's boundary or on an edge layer; HOLES L cmp area keeps each hole
+    /// (inner ring) filled, by its area, and a hole with an island of L inside does not run. F: a 300 square
+    /// frame with a 100 x 100 hole (0.01 um2) and a 200 x 50 bar; G: the same frame with an island in the hole.
+    #[test]
+    fn angle_and_holes() {
+        let deck = "LAYER F 1\nLAYER G 2\nLAYER B 3\n\
+                    A0 { ANGLE F == 0 }\nA9 { ANGLE F == 90 }\nAX { ANGLE F > 0 < 90 }\nAE { ANGLE (F COIN EDGE B) == 90 }\n\
+                    AN { ANGLE F }\nH1 { HOLES F <= 0.0101 }\nH0 { HOLES F < 0.0099 }\nHA { AREA (HOLES F >= 0.0099) < 0.0101 }\n\
+                    HI { HOLES G <= 0.0101 }\n";
+        let shapes = vec![
+            // frame as four bars around the 100..200 hole
+            ((1, 0), rect(0, 0, 300, 100)),
+            ((1, 0), rect(0, 200, 300, 300)),
+            ((1, 0), rect(0, 100, 100, 200)),
+            ((1, 0), rect(200, 100, 300, 200)),
+            ((1, 0), rect(500, 0, 700, 50)),
+            ((2, 0), rect(0, 0, 300, 100)),
+            ((2, 0), rect(0, 200, 300, 300)),
+            ((2, 0), rect(0, 100, 100, 200)),
+            ((2, 0), rect(200, 100, 300, 200)),
+            ((2, 0), rect(140, 140, 160, 160)),
+            ((3, 0), rect(300, 0, 400, 300)), // abuts F's right side: one vertical coincident edge
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(
+            simple,
+            [("A0", Some(6)), ("A9", Some(6)), ("AX", Some(0)), ("AE", Some(1)), ("AN", None), ("H1", Some(1)), ("H0", Some(0)), ("HA", Some(1)), ("HI", None)],
+            "frame: 4 + 4 edges, bar 2 + 2; {got:?}"
+        );
     }
 
     /// Rule: LENGTH selects boundary edges by length, a straight side counting once even when the polygon is
