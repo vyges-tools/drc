@@ -720,6 +720,11 @@ impl Merged {
         self.rings.iter().flatten().copied().collect()
     }
 
+    /// The boundary rings: maximal edges in order, the solid on the left of each.
+    pub(crate) fn rings(&self) -> &[Vec<Edge>] {
+        &self.rings
+    }
+
     /// Does the open rectangle `q` overlap the region with positive area?
     fn overlaps_open(&self, q: &Rect) -> Option<Vec<Rect>> {
         let hit: Vec<Rect> = self

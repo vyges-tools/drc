@@ -19,6 +19,10 @@
 //! - `A INSIDE B`: polygons of A wholly covered by B (a shared edge is inside). `OUTSIDE`: polygons of A that
 //!   share no area with B. `NOT INSIDE` / `NOT OUTSIDE` are the rest of A.
 //! - Polygons are the connected parts of the merged layer (an edge in common joins; a corner point does not).
+//! - `CONVEX EDGE L ANGLEk c a LENGTHk c l ... WITH LENGTH c w`: the maximal boundary edges of L whose corner at
+//!   each end has an angle (inside the solid, degrees: 90 convex, 270 concave) and a neighbouring edge length
+//!   meeting that end's constraints, and whose own length meets WITH LENGTH. Which end is 1 is not settled by
+//!   any public source, so only constraints that are the same at both ends run.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
@@ -52,6 +56,7 @@ pub const FORMS: &[&str] = &[
     "ENC L L < n ABUT < 90 SINGULAR",
     "AREA L < n",
     "NOT RECTANGLE L ORTHOGONAL ONLY",
+    "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (the same at both ends)",
 ];
 
 /// What an expression evaluates to.
@@ -334,6 +339,46 @@ impl Ctx<'_> {
         }
     }
 
+    /// The constraints of `CONVEX EDGE L ...`: per keyword (ANGLE1, LENGTH1, ANGLE2, LENGTH2, WITH LENGTH) the
+    /// comparisons after it, lengths in database units. Runs only when end 1 and end 2 carry the same
+    /// constraints and at least one angle is given.
+    fn convex_spec(&self, its: &[Item]) -> Result<ConvexSpec, String> {
+        let start = its.iter().position(|i| matches!(i, Item::Layer(_) | Item::Group(_))).ok_or("no layer")? + 1;
+        let mut by: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        let mut key: Option<String> = None;
+        let mut i = start;
+        while i < its.len() {
+            match (&its[i], its.get(i + 1).and_then(|x| self.num(x))) {
+                (Item::Words(w), _) => {
+                    let k = w.join(" ");
+                    if !["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2", "WITH LENGTH"].contains(&k.as_str()) {
+                        return Err(format!("keyword {k}"));
+                    }
+                    key = Some(k);
+                    i += 1;
+                }
+                (Item::Cmp(c), Some(v)) => {
+                    let k = key.clone().ok_or("a comparison before any keyword")?;
+                    if !["<", "<=", ">", ">=", "=="].contains(&c.as_str()) {
+                        return Err(format!("comparison {c}"));
+                    }
+                    by.entry(k).or_default().push((c.clone(), v));
+                    i += 2;
+                }
+                (x, _) => return Err(format!("item {}", level_form(std::slice::from_ref(x)))),
+            }
+        }
+        let get = |k: &str| by.get(k).cloned().unwrap_or_default();
+        if get("ANGLE1") != get("ANGLE2") || get("LENGTH1") != get("LENGTH2") {
+            return Err("different constraints at the two ends".into());
+        }
+        if get("ANGLE1").is_empty() {
+            return Err("no angle".into());
+        }
+        let len = |v: Vec<(String, f64)>| v.into_iter().map(|(c, x)| (c, self.um(x))).collect();
+        Ok(ConvexSpec { angle: get("ANGLE1"), neighbour: len(get("LENGTH1")), own: len(get("WITH LENGTH")) })
+    }
+
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
         let form = level_form(its);
@@ -497,6 +542,11 @@ impl Ctx<'_> {
                     _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
                 })
             }
+            f if f.starts_with("CONVEX EDGE L ") => {
+                let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
+                let a = self.poly(ops[0])?;
+                Ok(Value::Edges(Rc::new(convex_edges(&a, &spec))))
+            }
             "EXTENTS L" => {
                 let a = self.poly(ops[0])?;
                 let boxes: Vec<Rect> = components(&a)
@@ -508,6 +558,40 @@ impl Ctx<'_> {
             _ => Err(format!("form not run: {form}")),
         }
     }
+}
+
+/// `CONVEX EDGE` constraints, the same at both ends: the corner angle in degrees, the neighbouring edge's
+/// length and the edge's own length in database units.
+struct ConvexSpec {
+    angle: Vec<(String, f64)>,
+    neighbour: Vec<(String, i64)>,
+    own: Vec<(String, i64)>,
+}
+
+/// The angle inside the solid where edge `i` meets edge `j` (`i` then `j` along the ring, solid on the left):
+/// 90 at a left turn (convex), 270 at a right turn (concave).
+fn corner_angle(i: &Edge, j: &Edge) -> f64 {
+    let (a, b) = (i.dir(), j.dir());
+    if i64::from(a.0) * i64::from(b.1) - i64::from(a.1) * i64::from(b.0) > 0 { 90.0 } else { 270.0 }
+}
+
+/// The edges of `m` meeting a `CONVEX EDGE` spec: own length, and at each end the corner angle and the length
+/// of the edge on the other side of that corner.
+fn convex_edges(m: &Merged, spec: &ConvexSpec) -> Vec<Edge> {
+    let end_ok = |angle: f64, nb: &Edge| {
+        spec.angle.iter().all(|(c, v)| compare_f(angle, c, *v)) && spec.neighbour.iter().all(|(c, v)| compare(nb.len(), c, *v))
+    };
+    let mut out = Vec::new();
+    for ring in m.rings() {
+        let n = ring.len();
+        for (k, e) in ring.iter().enumerate() {
+            let (prev, next) = (&ring[(k + n - 1) % n], &ring[(k + 1) % n]);
+            if spec.own.iter().all(|(c, v)| compare(e.len(), c, *v)) && end_ok(corner_angle(prev, e), prev) && end_ok(corner_angle(e, next), next) {
+                out.push(*e);
+            }
+        }
+    }
+    out
 }
 
 /// SIZE BY d on rectilinear shapes: every edge moved out by `d`, corners square. The union of the pieces each
@@ -701,6 +785,18 @@ fn is_manhattan(pts: &[(i32, i32)]) -> bool {
 
 /// `v cmp lim` for a deck comparison word.
 fn compare(v: i64, cmp: &str, lim: i64) -> bool {
+    match cmp {
+        "<" => v < lim,
+        "<=" => v <= lim,
+        ">" => v > lim,
+        ">=" => v >= lim,
+        "==" => v == lim,
+        _ => false,
+    }
+}
+
+/// `v cmp lim` for a deck comparison word, on a real value (an angle).
+fn compare_f(v: f64, cmp: &str, lim: f64) -> bool {
     match cmp {
         "<" => v < lim,
         "<=" => v <= lim,
@@ -1041,6 +1137,40 @@ mod tests {
         assert_eq!(
             simple,
             [("X16", Some(1)), ("X12", Some(1)), ("X10", Some(0)), ("X8", Some(0)), ("PL", Some(0)), ("ES", None), ("NEAR", Some(0)), ("CH", Some(0))],
+            "{got:?}"
+        );
+    }
+
+    /// Rule (interpretation, gated against the hand line-end rules): CONVEX EDGE keeps whole boundary edges by
+    /// the corner angle inside the solid at each end (90 convex, 270 concave), the length of the neighbouring
+    /// edge at each end, and the edge's own length; the result is an edge layer the OPPOSITE checks read.
+    /// Two wires 40 high, 60 apart end to end; a 40 square; a U (270 x 200, a 90 x 90 notch from the top; values off the 5 nm grid round to it).
+    /// LE: the four wire ends (the square's sides have 40-long neighbours). NOTCH / N3: the notch floor, its
+    /// two corners concave (N2: strictly under 90, so none). MIX: the U's prong tops only (each inner side has
+    /// a concave corner). RANGE: wire ends and square sides. SP: the facing ends, measured. Different
+    /// constraints at the two ends, or an unknown comparison, do not run. GE: an angle bound is inclusive.
+    #[test]
+    fn convex_edge_by_corner_angles_and_lengths() {
+        let le = "CONVEX EDGE A ANGLE1 < 180 LENGTH1 >= 0.0713 ANGLE2 < 180 LENGTH2 >= 0.0713 WITH LENGTH <= 0.0437";
+        let deck = format!(
+            "LAYER A 1\nLE {{ {le} }}\nNOTCH {{ CONVEX EDGE A ANGLE1 == 270 ANGLE2 == 270 }}\n\
+             N2 {{ CONVEX EDGE A ANGLE1 > 180 ANGLE2 > 180 WITH LENGTH < 0.0899 }}\n\
+             N3 {{ CONVEX EDGE A ANGLE1 > 180 ANGLE2 > 180 WITH LENGTH <= 0.0901 }}\n\
+             MIX {{ CONVEX EDGE A ANGLE1 < 180 ANGLE2 < 180 WITH LENGTH == 0.0901 }}\n\
+             RANGE {{ CONVEX EDGE A ANGLE1 < 180 ANGLE2 < 180 WITH LENGTH > 0.0371 <= 0.0437 }}\n\
+             SP {{ X = {le}\n EXT X < 0.0767 OPPOSITE }}\n\
+             ASYM {{ CONVEX EDGE A ANGLE1 < 180 ANGLE2 > 0 }}\nL1 {{ CONVEX EDGE A ANGLE1 == 270 ANGLE2 == 270 LENGTH1 < 0.1137 }}\n\
+             NE {{ CONVEX EDGE A ANGLE1 != 90 ANGLE2 != 90 }}\nGE {{ CONVEX EDGE A ANGLE1 >= 270 ANGLE2 >= 270 }}\n"
+        );
+        let u = vec![(2000, 0), (2270, 0), (2270, 200), (2180, 200), (2180, 110), (2090, 110), (2090, 200), (2000, 200)];
+        let shapes = vec![((1, 0), rect(0, 0, 500, 40)), ((1, 0), rect(560, 0, 1000, 40)), ((1, 0), rect(0, 300, 40, 340)), ((1, 0), u)];
+        let got = go(&deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(
+            simple,
+            [("LE", Some(4)), ("NOTCH", Some(1)), ("N2", Some(0)), ("N3", Some(1)), ("MIX", Some(2)), ("RANGE", Some(8)), ("SP", Some(1)),
+             ("ASYM", None), ("L1", None), ("NE", None), ("GE", Some(1))],
             "{got:?}"
         );
     }
