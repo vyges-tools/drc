@@ -56,7 +56,8 @@ flags:
   --rdb FILE            write every violation as an ASCII results database (KLayout's marker
                         browser reads it); the text report lists the first 200
   --json                machine-readable JSON instead of text
-  --fail-on-violation   exit 3 when any violation is found (CI gate)
+  --fail-on-violation   exit 3 when any violation is found (CI gate); mask-check: a rule with
+                        severity=warning (a recommended rule) is reported, never fails
   --views DIR    render ranked violation views (PNG) into DIR — diagnostic evidence,
                  not sign-off; capped, and the number dropped is reported
   --describe            print a machine-readable JSON description of the command
@@ -538,9 +539,20 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
         vyges_events::emit(&e);
     }
     let found: usize = res.iter().map(|r| r.markers.len()).sum();
+    // a recommended rule (`severity=warning`) is reported, never fails the run
+    let warnings: usize = res.iter().filter(|r| r.severity == vyges_drc::mask_rules::Severity::Warning).map(|r| r.markers.len()).sum();
+    let errors = found - warnings;
     let checked = res.iter().filter(|r| r.checked).count();
     // 🔑 a pass word never comes from a run that did nothing: no checked rule is its own status
-    let status = if checked == 0 { "nothing_checked" } else if found == 0 { "clean" } else { "results" };
+    let status = if checked == 0 {
+        "nothing_checked"
+    } else if found == 0 {
+        "clean"
+    } else if errors == 0 {
+        "warnings"
+    } else {
+        "results"
+    };
     let text = if json {
         // std-only crate: JSON by hand; rule names and reasons are escaped
         let q = |s: &str| -> String {
@@ -560,23 +572,30 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
             .iter()
             .map(|r| {
                 format!(
-                    "    {{\"rule\": {}, \"kind\": {}, \"checked\": {}, \"limit\": {}, \"count\": {}, \"measured\": {}, \"range_ppm\": {}, \"not_checked_because\": {}}}",
+                    "    {{\"rule\": {}, \"kind\": {}, \"checked\": {}, \"limit\": {}, \"count\": {}, \"measured\": {}, \"range_ppm\": {}, \"not_checked_because\": {}, \"severity\": {}}}",
                     q(&r.name), q(r.kind), r.checked, r.limit, r.markers.len(), r.measured,
                     r.range_ppm.map_or("null".to_string(), |(lo, hi)| format!("[{lo}, {hi}]")),
-                    r.why_not.as_deref().map_or("null".to_string(), q)
+                    r.why_not.as_deref().map_or("null".to_string(), q),
+                    q(r.severity.as_str())
                 )
             })
             .collect();
         format!(
-            "{{\n  \"tool\": \"vyges-drc\", \"command\": \"mask-check\", \"status\": {}, \"top\": {}, \"precision\": {precision},\n  \"rules_checked\": {checked}, \"rules_not_checked\": {}, \"results\": {found},\n  \"rules\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"tool\": \"vyges-drc\", \"command\": \"mask-check\", \"status\": {}, \"top\": {}, \"precision\": {precision},\n  \"rules_checked\": {checked}, \"rules_not_checked\": {}, \"results\": {found}, \"errors\": {errors}, \"warnings\": {warnings},\n  \"rules\": [\n{}\n  ]\n}}\n",
             q(status), q(&top_name), res.len() - checked, rows.join(",\n")
         )
     } else {
-        let mut t = format!("vyges-drc mask-check — {status}: {found} result(s), {checked} rule(s) checked, {} not checked\n", res.len() - checked);
+        let mut t = format!(
+            "vyges-drc mask-check — {status}: {found} result(s) ({errors} error, {warnings} warning), {checked} rule(s) checked, {} not checked\n",
+            res.len() - checked
+        );
         for r in &res {
             match &r.why_not {
                 Some(w) => t.push_str(&format!("  {:<40} not checked: {w}\n", r.name)),
-                None => t.push_str(&format!("  {:<40} {:>6}  ({} < {})\n", r.name, r.markers.len(), r.kind, r.limit)),
+                None => {
+                    let tag = if r.severity == vyges_drc::mask_rules::Severity::Warning { ", warning" } else { "" };
+                    t.push_str(&format!("  {:<40} {:>6}  ({} < {}{tag})\n", r.name, r.markers.len(), r.kind, r.limit))
+                }
             }
         }
         t
@@ -588,7 +607,7 @@ fn mask_check(args: &[String], json: bool, fail_on: bool) {
         }),
         None => print!("{text}"),
     }
-    if fail_on && found > 0 {
+    if fail_on && errors > 0 {
         exit(3);
     }
 }

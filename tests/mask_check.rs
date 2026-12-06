@@ -87,3 +87,32 @@ fn mask_check_logs_each_result_in_debug_order() {
     assert_eq!(on.stdout, off.stdout);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Rule: `severity=warning` marks a recommended rule. Its results are reported (count, severity, the
+/// `warnings` total, status `warnings` when nothing else fired) but never fail `--fail-on-violation`;
+/// the same layout under the rule as an error exits 3. A bad severity value is refused with its line.
+#[test]
+fn a_warning_rule_reports_but_does_not_fail() {
+    let dir = std::env::temp_dir().join(format!("vyges_drc_mask_warn_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("r.mprules");
+    let gds = write(&dir, vec![bx(1, 0, 0, 1000, 30), bx(1, 0, 80, 1000, 110)]);
+    let r = rules.to_str().unwrap();
+    std::fs::write(&rules, "space R.SPACE 20/1 40\nspace R.SPACE.R 20/1 60 severity=warning\n").unwrap();
+    let (rc, out) = run(&["mask-check", &gds, "--rules", r, "--json", "--fail-on-violation"]);
+    assert_eq!(rc, 0, "a warning alone does not fail: {out}");
+    assert!(out.contains("\"status\": \"warnings\"") && out.contains("\"errors\": 0, \"warnings\": 1"), "{out}");
+    assert!(out.contains("\"rule\": \"R.SPACE.R\", \"kind\": \"space\", \"checked\": true, \"limit\": 60, \"count\": 1"), "{out}");
+    assert!(out.contains("\"severity\": \"warning\"}") && out.contains("\"severity\": \"error\"}"), "{out}");
+    let (_, text) = run(&["mask-check", &gds, "--rules", r]);
+    assert!(text.contains("(0 error, 1 warning)") && text.contains("(space < 60, warning)"), "{text}");
+    std::fs::write(&rules, "space R.SPACE 20/1 60\nspace R.SPACE.R 20/1 60 severity=warning\n").unwrap();
+    let (rc, out) = run(&["mask-check", &gds, "--rules", r, "--json", "--fail-on-violation"]);
+    assert_eq!(rc, 3, "the error rule still fails: {out}");
+    assert!(out.contains("\"status\": \"results\"") && out.contains("\"errors\": 1, \"warnings\": 1"), "{out}");
+    std::fs::write(&rules, "space R.SPACE.R 20/1 60 severity=info\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_vyges-drc")).args(["mask-check", &gds, "--rules", r]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("severity"));
+    let _ = std::fs::remove_dir_all(dir);
+}

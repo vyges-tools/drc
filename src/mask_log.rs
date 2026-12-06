@@ -63,7 +63,8 @@ pub fn events(results: &[RuleResult]) -> Vec<Event> {
                 .with_objects(vec![format!("rule:{}", r.name)])
         };
         for m in r.markers.iter().take(MAX_PER_RULE) {
-            out.push(event(format!("{} ({}, limit {}): {}", r.name, r.kind, r.limit, place(m))));
+            let tag = if r.severity == crate::mask_rules::Severity::Warning { ", warning" } else { "" };
+            out.push(event(format!("{} ({}, limit {}{tag}): {}", r.name, r.kind, r.limit, place(m))));
         }
         if r.markers.len() > MAX_PER_RULE {
             out.push(event(format!("{}: {} more result(s) not logged, all in the report", r.name, r.markers.len() - MAX_PER_RULE)));
@@ -87,6 +88,7 @@ mod tests {
         RuleResult {
             name: name.into(),
             kind,
+            severity: crate::mask_rules::Severity::Error,
             limit: 10,
             checked: kind != "notchecked",
             why_not: None,

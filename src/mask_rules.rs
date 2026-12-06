@@ -32,6 +32,9 @@
 //! notchecked  R.OTHER       why it is not checked, free text
 //! ```
 //!
+//! Any checked rule may carry `severity=warning` (default `error`): its results are reported as warnings, for
+//! a rule the foundry recommends but does not require. A warning never fails `--fail-on-violation`.
+//!
 //! What each kind measures, on the merged (unioned) shapes of each layer:
 //! - `space L d`: two boundary edges of L facing each other across empty space closer than `d`,
 //!   side to side (projections overlap) or corner to corner (Euclidean); a notch of one polygon
@@ -282,11 +285,31 @@ pub enum AreaShape {
 pub struct MaskRule {
     pub name: String,
     pub kind: Kind,
+    /// `severity=warning`: a recommended rule, its results reported but not failing the run.
+    pub severity: Severity,
     pub region: Region,
     /// Shape rules only: measure just the polygons of the union that touch this layer, or this
     /// union of layers (overlap, a shared edge or a corner point), `INTERACT L SINGULAR ALSO`.
     /// Empty: every polygon.
     pub interacting: Vec<Layer>,
+}
+
+/// How a rule's results count: an error fails the run, a warning (a recommended rule) is reported only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Severity {
+    #[default]
+    Error,
+    Warning,
+}
+
+impl Severity {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
 }
 
 impl MaskRule {
@@ -339,6 +362,7 @@ pub enum Marker {
 pub struct RuleResult {
     pub name: String,
     pub kind: &'static str,
+    pub severity: Severity,
     /// The bound, DB units (0 for `notchecked`).
     pub limit: i64,
     pub checked: bool,
@@ -376,7 +400,7 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             if why.is_empty() {
                 return Err(err("notchecked needs a reason"));
             }
-            out.push(MaskRule { name, kind: Kind::NotChecked { why }, region: Region::All, interacting: Vec::new() });
+            out.push(MaskRule { name, kind: Kind::NotChecked { why }, severity: Severity::Error, region: Region::All, interacting: Vec::new() });
             continue;
         }
         let (pos, opts): (Vec<&str>, Vec<&str>) = toks[2..].iter().partition(|t| !t.contains('=') && **t != "toeol" && **t != "touch" && **t != "bridge" && **t != "bridge2" && **t != "singular");
@@ -396,6 +420,7 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
         let mut touch = false;
         let mut singular = false;
         let mut bridge = Bridge::None;
+        let mut severity = Severity::Error;
         for o in &opts {
             if *o == "bridge" || *o == "bridge2" {
                 if bridge != Bridge::None {
@@ -418,6 +443,13 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             }
             let (k, v) = o.split_once('=').expect("partitioned on '='");
             match k {
+                "severity" => {
+                    severity = match v {
+                        "error" => Severity::Error,
+                        "warning" => Severity::Warning,
+                        _ => return Err(err("severity= is error or warning")),
+                    };
+                }
                 "exclude" | "only" => {
                     let l = Layer::parse(v).ok_or_else(|| err("bad region layer"))?;
                     if region != Region::All {
@@ -679,7 +711,7 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
         if !interacting.is_empty() && !shape_kind {
             return Err(err("interacting= applies to the shape kinds only"));
         }
-        out.push(MaskRule { name, kind: rule, region, interacting });
+        out.push(MaskRule { name, kind: rule, severity, region, interacting });
     }
     Ok(out)
 }
@@ -1461,7 +1493,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
     for r in rules {
         let (limit, markers) = match &r.kind {
             Kind::NotChecked { why } => {
-                out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), limit: 0, checked: false, why_not: Some(why.clone()), markers: vec![], measured: 0, range_ppm: None });
+                out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), severity: r.severity, limit: 0, checked: false, why_not: Some(why.clone()), markers: vec![], measured: 0, range_ppm: None });
                 continue;
             }
             Kind::Ratio { num, den, window, step, min, max, exempt, inside, min_extent } => {
@@ -1482,7 +1514,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                     Some(ext) => ratio_windows(mn, md, (!exempt.is_empty()).then_some(mx), ext, *window, *step, *min, *max),
                 };
                 let limit = min.or(*max).unwrap_or(0);
-                out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), limit, checked: true, why_not: None, markers, measured, range_ppm });
+                out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), severity: r.severity, limit, checked: true, why_not: None, markers, measured, range_ppm });
                 continue;
             }
             Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Forbid { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
@@ -1614,7 +1646,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                     .collect()
             }
         };
-        out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), limit, checked: true, why_not: None, markers, measured: 0, range_ppm: None });
+        out.push(RuleResult { name: r.name.clone(), kind: r.kind_name(), severity: r.severity, limit, checked: true, why_not: None, markers, measured: 0, range_ppm: None });
     }
     Ok(out)
 }
