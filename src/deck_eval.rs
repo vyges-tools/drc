@@ -1370,7 +1370,8 @@ mod tests {
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
                     E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
-                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A }\n";
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A }\n\
+                    RG { EXT A > 0.0437 < 0.0911 ABUT < 90 SINGULAR }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
             ((1, 0), rect(150, 0, 200, 500)),   // 100 from the first: not < 0.1
@@ -1385,5 +1386,9 @@ mod tests {
         assert!(r[3].1.is_none() && r[3].2 >= 1, "the 10 enclosure: {:?}", r[3]);
         assert!(r[4].1.as_deref().is_some_and(|w| w.contains("ABUT")), "{:?}", r[4].1);
         assert!(r[5].1.as_deref().is_some_and(|w| w.contains("HOLES L")), "{:?}", r[5].1);
+        // Shielding (decided 2026-12-06): the plain EXT path skips a pair with a shape between them, the
+        // reference measures through it. For `< d` the nearer pair is flagged anyway, so zero/nonzero holds; for a
+        // RANGE it does not. So a range runs only in the OPPOSITE form (which measures through), never here.
+        assert!(r[6].1.as_deref().is_some_and(|w| w.contains("form not run")), "{:?}", r[6]);
     }
 }
