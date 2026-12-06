@@ -19,6 +19,9 @@
 //! - `A INSIDE B`: polygons of A wholly covered by B (a shared edge is inside). `OUTSIDE`: polygons of A that
 //!   share no area with B. `NOT INSIDE` / `NOT OUTSIDE` are the rest of A.
 //! - Polygons are the connected parts of the merged layer (an edge in common joins; a corner point does not).
+//! - `A COIN EDGE B`: the parts of A's edges (a polygon layer's boundary, or an edge layer) that lie on an edge
+//!   of B, either side and either direction; a point in common is not a part. `NOT COIN EDGE` is the rest of A's
+//!   edges. The result is an edge layer.
 //! - `CONVEX EDGE L ANGLEk c a LENGTHk c l ... WITH LENGTH c w`: the maximal boundary edges of L whose corner at
 //!   each end has an angle (inside the solid, degrees: 90 convex, 270 concave) and a neighbouring edge length
 //!   meeting that end's constraints, and whose own length meets WITH LENGTH. Which end is 1 is not settled by
@@ -31,7 +34,7 @@ use std::rc::Rc;
 
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
-use crate::layout::edges::{Axis, Edge};
+use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
 use crate::layout::geom::Rect;
 use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, wide_part, within, Marker, Merged};
 
@@ -56,6 +59,8 @@ pub const FORMS: &[&str] = &[
     "ENC L L < n ABUT < 90 SINGULAR",
     "AREA L < n",
     "NOT RECTANGLE L ORTHOGONAL ONLY",
+    "L COIN EDGE L",
+    "L NOT COIN EDGE L",
     "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (the same at both ends)",
 ];
 
@@ -541,6 +546,10 @@ impl Ctx<'_> {
                     "<=" => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w).tiles, Op::Not)),
                     _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
                 })
+            }
+            "L COIN EDGE L" | "L NOT COIN EDGE L" => {
+                let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
+                Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
             }
             f if f.starts_with("CONVEX EDGE L ") => {
                 let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
@@ -1173,6 +1182,29 @@ mod tests {
              ("ASYM", None), ("L1", None), ("NE", None), ("GE", Some(1))],
             "{got:?}"
         );
+    }
+
+    /// Rule (interpretation): COIN EDGE keeps the parts of A's edges lying on B's edges, whichever side of the
+    /// edge B is and whichever way it runs; NOT COIN EDGE keeps the rest; the operand may be a polygon layer or
+    /// an edge layer. A 100 x 40 bar; B abuts its right half from above (shared run 50 on the top edge) and
+    /// sits in its bottom-left corner from inside (30 x 10, overlapping A: 30 of the bottom edge and 10 of the
+    /// left edge in common); C meets A at a corner point only. CO: three parts (50, 30, 10). NC: one part per
+    /// side (top 50, bottom 70, left 30, right 40). CP: nothing. Chained on an edge layer: (A NOT COIN EDGE B)
+    /// COIN EDGE A is the same four parts.
+    #[test]
+    fn coin_edge_keeps_coincident_edge_parts() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nCO { A COIN EDGE B }\nNC { A NOT COIN EDGE B }\nCP { A COIN EDGE C }\n\
+                    CH { (A NOT COIN EDGE B) COIN EDGE A }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 40)),
+            ((2, 0), rect(50, 40, 100, 90)),
+            ((2, 0), rect(0, 0, 30, 10)),
+            ((3, 0), rect(100, 40, 130, 70)),
+        ];
+        let got = go(deck, &shapes);
+        let simple: Vec<(&str, Option<usize>)> =
+            got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
+        assert_eq!(simple, [("CO", Some(3)), ("NC", Some(4)), ("CP", Some(0)), ("CH", Some(4))], "{got:?}");
     }
 
     /// Rule: LENGTH selects boundary edges by length, a straight side counting once even when the polygon is
