@@ -545,6 +545,17 @@ impl Ctx<'_> {
             // the last bit of a binary fraction
             let snapped = (v * 1e9).round() / 1e9;
             if compare_f(snapped, &cmp, lim) {
+                // A net with none of the measured layer (the expression's first AREA or PERIMETER layer) that
+                // passes on its prior alone: whether such a net is checked at this stage is not settled. A
+                // value carrier (>= 0, its output unused) is exempt: it keeps values either way.
+                let carrier = cmp == ">=" && lim == 0.0;
+                let measured = expr.as_ref().and_then(|e| first_measured(e)).unwrap_or_else(|| layers[0].clone());
+                let has = st.get(&measured).is_some_and(|x| x.0 > 0.0);
+                if prior_vals.is_some() && !has && !carrier {
+                    return Err(format!(
+                        "form not run: {form} with a net holding no {measured} over the limit on its prior alone (whether such a net is checked at this stage is not settled)"
+                    ));
+                }
                 kept_nets.push(*net);
             }
         }
@@ -1903,6 +1914,28 @@ fn holds_rect(ts: &[Rect], w: i64, h: i64) -> bool {
     !boolean::boolean(&[corners], &blocked, Op::Not).is_empty()
 }
 
+/// The first layer an expression measures (AREA or PERIMETER), in reading order.
+fn first_measured(e: &[Item]) -> Option<String> {
+    for (i, it) in e.iter().enumerate() {
+        match it {
+            Item::Words(w) if w.len() == 1 && (w[0] == "AREA" || w[0] == "PERIMETER") => {
+                if let Some(Item::Group(g)) = e.get(i + 1) {
+                    if let [Item::Layer(l)] = g.as_slice() {
+                        return Some(l.clone());
+                    }
+                }
+            }
+            Item::Group(g) => {
+                if let Some(l) = first_measured(g) {
+                    return Some(l);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A NET AREA RATIO expression: numbers, AREA(l), PERIMETER(l), + - * /, unary - and ! (1 for zero, else 0),
 /// parentheses; usual precedence.
 fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
@@ -2567,6 +2600,20 @@ mod tests {
         // R2: M is not connected before it, so it adds nothing (0, not > 0); R3: 11 > 10; R4: 11 + 3 > 12 (11 alone is not);
         // R5: the diode takes 100 off; R6: M (0.11 um2) is not over 0.2; R7: P's perimeter 0.8 / 0.01 = 80
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(1), Some(0), Some(0), Some(2)], "{r:?}");
+    }
+
+    /// Rule (interpretation): with ACCUMULATE prior, a net holding none of the layer the expression measures
+    /// that passes on its prior alone is not settled (is such a net checked at this stage?) and is not run; a
+    /// value carrier (`>= 0`) keeps its values. P over the gate carries 3; M is absent.
+    #[test]
+    fn accumulate_on_a_net_without_the_measured_layer() {
+        let deck = "LAYER P 1\nLAYER G 2\nLAYER M 3\nCONNECT P G\nCONNECT M P\nAC = NET AREA RATIO P G >= 0 ACCUMULATE\n\
+                    R1 { NET AREA RATIO P M G > 2 ACCUMULATE AC [ AREA ( M ) / AREA ( G ) ] }\n\
+                    R2 { NET AREA RATIO P M G > 5 ACCUMULATE AC [ AREA ( M ) / AREA ( G ) ] }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 100, 100)), ((1, 0), rect(0, 0, 300, 100))];
+        let r = go(deck, &shapes);
+        assert!(r[0].1.as_deref().is_some_and(|w| w.contains("not settled")), "{r:?}");
+        assert_eq!(r[1], ("R2".into(), None, 0), "{r:?}");
     }
 
     /// Rule: a ratio exactly at the limit is not over it (ten 0.1 x 0.1 contacts on a 0.1 x 0.1 gate: 10, not
