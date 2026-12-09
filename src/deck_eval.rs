@@ -58,7 +58,7 @@ use crate::layout::boolean::{self, Op};
 use crate::layout::boolean_any::{self as ba, Polygon};
 use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs_lim, grown, narrow_lim, wide_part, within_lim, Marker, Merged};
+use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs_lim, grown, narrow_lim, wide_part, within_lim, within_through, Marker, Merged};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -2235,7 +2235,34 @@ impl Ctx<'_> {
                 if enc && !singular {
                     r.retain(|m| !matches!(m, Marker::Edges { a, value: 0, .. } if a[0] == a[2] && a[1] == a[3]));
                 }
-                if range && r.iter().any(|m| matches!(m, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. })) {
+                let zero = |m: &Marker| matches!(m, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. });
+                // ENC under `> 0` with an inner edge on (or across) the outer edge: the touch is extension 0, out of
+                // range. A pair behind it (to a farther edge of the outer layer, across its outside) is measured
+                // or shielded depending on the reading (question 21): run where both readings give the same
+                // verdict.
+                if range && enc && r.iter().any(zero) {
+                    let b = self.poly(ops[1])?;
+                    let through = within_through(&a, &b, d, incl);
+                    // shielded: a side-to-side pair whose strip leaves the outer layer is behind a nearer edge
+                    let leaves = |m: &Marker| {
+                        let Marker::Edges { a: sa, b: sb, .. } = m else { return false };
+                        if !projecting(*sa, *sb) {
+                            return false;
+                        }
+                        let (x0, x1) = (sa[0].min(sa[2]).max(sb[0].min(sb[2])), sa[0].max(sa[2]).min(sb[0].max(sb[2])));
+                        let (y0, y1) = (sa[1].min(sa[3]).max(sb[1].min(sb[3])), sa[1].max(sa[3]).min(sb[1].max(sb[3])));
+                        let strip = if sa[1] == sa[3] {
+                            Rect { x0, y0: sa[1].min(sb[1]), x1, y1: sa[1].max(sb[1]) }
+                        } else {
+                            Rect { x0: sa[0].min(sb[0]), y0, x1: sa[0].max(sb[0]), y1 }
+                        };
+                        strip.x0 < strip.x1 && strip.y0 < strip.y1 && !boolean::boolean(&[strip], &b.tiles, Op::Not).is_empty()
+                    };
+                    r.retain(|m| !leaves(m));
+                    if through.iter().any(|m| !zero(m)) != r.iter().any(|m| !zero(m)) {
+                        return Err(format!("form not run: {form} with a range and a pair behind an inner edge on the outer edge (measured through it or not)"));
+                    }
+                } else if range && r.iter().any(zero) {
                     return Err(format!("form not run: {form} with a range and touching shapes (a pair behind them is not measured here)"));
                 }
                 if range {
@@ -5428,6 +5455,31 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(2), Some(2), None, None], "{r:?}");
+    }
+
+    /// Rule (DG_EX_2: DG extension on NW, extension 0 allowed, `ENC NW DG > 0 < 0.47 ABUT>0<90 SINGULAR REGION`):
+    /// an inner edge on the outer edge has extension 0, which the range `> 0` drops. Run where measuring through
+    /// a shape and not doing so give the same verdict (R1: nothing beyond the touching edge; R2: B's other side
+    /// 300 away, past the limit); not run where a pair behind the touching edge decides it (R3: a second B shape
+    /// beyond a 10 gap, its far side 50 from A, question 21).
+    #[test]
+    fn enc_range_with_an_inner_edge_on_the_outer_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nLAYER E 5\n\
+                    R1 { ENC A B > 0 < 0.2 ABUT>0<90 SINGULAR REGION }\nR2 { ENC C D > 0 < 0.2 ABUT>0<90 SINGULAR REGION }\n\
+                    R3 { ENC A E > 0 < 0.2 ABUT>0<90 SINGULAR REGION }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(-300, -300, 100, 400)),
+            ((3, 0), rect(0, 1000, 100, 1100)),
+            ((4, 0), rect(-300, 950, 100, 1400)),
+            ((5, 0), rect(-300, -300, 100, 400)),
+            ((5, 0), rect(110, -300, 150, 400)),
+        ];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
+        // C's bottom edge 50 above D's bottom edge: one pair in range
+        assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
+        assert!(r[2].1.as_deref().is_some_and(|w| w.contains("behind")), "{r:?}");
     }
 
     /// Rule: CMACRO runs the macro's body with its parameters replaced by the arguments; CORNER FILL adds

@@ -1105,13 +1105,25 @@ pub(crate) fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
 
 /// [`within`] with the limit's kind: `incl` true measures `<= d` (a pair at exactly `d` is in), false `< d`.
 pub(crate) fn within_lim(ma: &Merged, mb: &Merged, d: i64, incl: bool) -> Vec<Marker> {
+    within_reading(ma, mb, d, incl, false)
+}
+
+/// [`within_lim`] measured through shapes: a facing pair is kept whatever lies between its edges (a pair
+/// behind a nearer edge of B's outside included), the other reading of shielding.
+pub(crate) fn within_through(ma: &Merged, mb: &Merged, d: i64, incl: bool) -> Vec<Marker> {
+    within_reading(ma, mb, d, incl, true)
+}
+
+fn within_reading(ma: &Merged, mb: &Merged, d: i64, incl: bool, through: bool) -> Vec<Marker> {
     let Some(ext) = bbox_of(&ma.tiles) else {
         return Vec::new();
     };
     let ext = bbox_of(&mb.tiles).map_or(ext, |b| Rect { x0: ext.x0.min(b.x0), y0: ext.y0.min(b.y0), x1: ext.x1.max(b.x1), y1: ext.y1.max(b.y1) });
     let r = i32::try_from(d).unwrap_or(i32::MAX - 2).saturating_add(if incl { 2 } else { 1 });
     let outside = Merged::from_tiles(&boolean::boolean(&[grown(&ext, r)], &mb.tiles, Op::Not));
-    let mut found = ext_pairs_lim(&ma.edges(), &outside.edges(), d, incl, ma, &outside, None);
+    let none = Merged::from_tiles(&[]);
+    let (sa, sb) = if through { (&none, &none) } else { (ma, &outside) };
+    let mut found = ext_pairs_lim(&ma.edges(), &outside.edges(), d, incl, sa, sb, None);
     for m in stitches(ma, &outside, true) {
         if let Marker::Cycle { boxes } = m {
             let b = boxes[0];
