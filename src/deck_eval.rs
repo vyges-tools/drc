@@ -1674,6 +1674,23 @@ impl Ctx<'_> {
             // a number of B polygons satisfying the constraint.
             "L INTERACT L == n" | "L INTERACT L > n" | "L INTERACT L < n" | "L INTERACT L >= n" | "L INTERACT L <= n"
             | "L NOT INTERACT L == n" => {
+                // angled shapes: the polygons of B sharing area or a boundary run of positive length (a point
+                // contact is not counted, as on orthogonal shapes), exactly
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    let want = !form.starts_with("L NOT");
+                    let cmp = form.split(' ').rev().nth(1).expect("the form ends in a comparison and n");
+                    return keep_angled(&v[0], |p| {
+                        let pb = hull_box(p);
+                        let mut n = 0i64;
+                        for q in v[1].iter().filter(|q| boxes_meet(&pb, &hull_box(q))) {
+                            let ov = !ba::boolean_polygons(std::slice::from_ref(p), std::slice::from_ref(q), Op::And).map_err(refused)?.is_empty();
+                            if ov || contact_angled(p, std::slice::from_ref(q)).0 {
+                                n += 1;
+                            }
+                        }
+                        Ok(compare(n, cmp, nums[0].round() as i64) == want)
+                    });
+                }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let want = !form.starts_with("L NOT");
                 let cmp = form.split(' ').rev().nth(1).expect("the form ends in a comparison and n");
@@ -4702,6 +4719,23 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c[..6], [Some(2), Some(2), Some(1), Some(0), Some(0), Some(1)], "{r:?}");
         assert!(r[6].1.as_deref().unwrap_or("").contains("island"), "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): INTERACT cmp n on angled polygons counts the polygons of B sharing area or
+    /// a boundary run with each polygon of A; a point contact is not counted. The diamond meets B1 (overlap) and
+    /// B2 (a shared 45-degree run) and touches B3 at a point.
+    #[test]
+    fn interact_count_on_angled_polygons() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { A INTERACT B == 2 }\nR2 { A INTERACT B > 2 }\nR3 { A NOT INTERACT B == 2 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((2, 0), rect(90, 90, 110, 110)),
+            ((2, 0), vec![(150, 50), (250, 50), (200, 100)]),
+            ((2, 0), rect(100, 200, 120, 220)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0), Some(0)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
