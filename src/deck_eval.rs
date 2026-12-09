@@ -1605,6 +1605,137 @@ impl Ctx<'_> {
                     _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
                 })
             }
+            // DENSITY L cmp v [WINDOW w [STEP s] [BACKUP]] [INSIDE OF LAYER B] [PRINT file]: windows over a boundary,
+            // each kept when the area of L inside it over the window's area meets the constraint; the kept windows
+            // are the output. The boundary is the layout's extent (run only when shapes on undeclared layers do
+            // not widen it), or with INSIDE OF LAYER the one rectangle of B (a B of other shapes is not run: per
+            // shape or its extent is not settled). Without WINDOW the window is the boundary. Windows start at the
+            // boundary's lower left, STEP apart (the window when absent); BACKUP moves a window running past the
+            // boundary back to end on it. Not run: a window larger than the boundary, a window running past it
+            // without BACKUP, GRADIENT and other options.
+            f if f.starts_with("DENSITY L ") => {
+                let mut its2: Vec<Item> = Vec::new();
+                let mut k = 0;
+                while k < its.len() {
+                    // PRINT file: a report the run writes, not part of the check
+                    if let Item::Words(w) = &its[k] {
+                        if let Some(i) = w.iter().position(|x| x.eq_ignore_ascii_case("PRINT")) {
+                            let mut keep = w[..i].to_vec();
+                            if i + 1 < w.len() {
+                                keep.extend(w[i + 2..].iter().cloned());
+                                k += 1;
+                            } else {
+                                k += 2;
+                            }
+                            if !keep.is_empty() {
+                                its2.push(Item::Words(keep));
+                            }
+                            continue;
+                        }
+                    }
+                    its2.push(its[k].clone());
+                    k += 1;
+                }
+                let sig = signature(&its2);
+                let cmp_at = sig.split(' ').nth(2).unwrap_or("").to_string();
+                let num = |i: usize| -> Result<f64, String> {
+                    its2.iter().filter_map(|x| self.num(x)).nth(i).ok_or_else(|| format!("form not run: {form}"))
+                };
+                let (window, step, backup, inside) = match sig.split_at(sig.find(" n").map_or(sig.len(), |i| i + 2)).1 {
+                    "" => (None, None, false, None),
+                    " WINDOW n STEP n BACKUP" => (Some(num(1)?), Some(num(2)?), true, None),
+                    " WINDOW n STEP n" => (Some(num(1)?), Some(num(2)?), false, None),
+                    " WINDOW n STEP n BACKUP INSIDE OF LAYER L" => (Some(num(1)?), Some(num(2)?), true, its2.iter().rev().find(|x| matches!(x, Item::Layer(_) | Item::Group(_)))),
+                    _ => return Err(format!("form not run: {form}")),
+                };
+                if !["<", "<=", ">", ">="].contains(&cmp_at.as_str()) {
+                    return Err(format!("form not run: {form}"));
+                }
+                let lim = num(0)?;
+                let a = self.poly(ops[0])?;
+                let bound = match inside {
+                    Some(b) => {
+                        let m = self.poly(b)?;
+                        let cs = components(&m);
+                        if cs.len() != 1 || cs[0].len() != 1 {
+                            return Err(format!("form not run: {form} with INSIDE OF LAYER not one rectangle"));
+                        }
+                        m.tiles[cs[0][0]]
+                    }
+                    None => {
+                        let declared: Vec<(i16, Option<i16>)> = self.map.values().flatten().copied().collect();
+                        let hit = |k: &(i16, i16)| declared.iter().any(|(l, d)| *l == k.0 && d.is_none_or(|d| d == k.1));
+                        let bb = |pick: &dyn Fn(&(i16, i16)) -> bool| -> Option<Rect> {
+                            let pts = self.drawn.iter().filter(|(k, _)| pick(k)).flat_map(|(_, ps)| ps.iter().flatten());
+                            pts.fold(None, |b: Option<Rect>, &(x, y)| {
+                                Some(b.map_or(Rect { x0: x, y0: y, x1: x, y1: y }, |b| Rect { x0: b.x0.min(x), y0: b.y0.min(y), x1: b.x1.max(x), y1: b.y1.max(y) }))
+                            })
+                        };
+                        let (all, decl) = (bb(&|_| true), bb(&hit));
+                        if all != decl {
+                            return Err(format!("form not run: {form} with shapes on undeclared layers widening the extent"));
+                        }
+                        match all {
+                            Some(b) if b.x1 > b.x0 && b.y1 > b.y0 => b,
+                            _ => return poly(Merged::from_tiles(&[])),
+                        }
+                    }
+                };
+                let (w, st) = match (window, step) {
+                    (Some(w), Some(st)) => (self.um(w) as i32, self.um(st) as i32),
+                    _ => (0, 0),
+                };
+                let starts = |lo: i32, hi: i32| -> Result<Vec<i32>, String> {
+                    if w == 0 {
+                        return Ok(vec![lo]);
+                    }
+                    if hi - lo < w || st <= 0 {
+                        return Err(format!("form not run: {form} with a window larger than the boundary"));
+                    }
+                    let mut v = Vec::new();
+                    let mut x = lo;
+                    loop {
+                        if x + w >= hi {
+                            if x + w > hi {
+                                if !backup {
+                                    return Err(format!("form not run: {form} with a window past the boundary and no BACKUP"));
+                                }
+                                x = hi - w;
+                            }
+                            if v.last() != Some(&x) {
+                                v.push(x);
+                            }
+                            break;
+                        }
+                        v.push(x);
+                        x += st;
+                    }
+                    Ok(v)
+                };
+                let (xs, ys) = (starts(bound.x0, bound.x1)?, starts(bound.y0, bound.y1)?);
+                let (ww, wh) = if w == 0 { (bound.x1 - bound.x0, bound.y1 - bound.y0) } else { (w, w) };
+                let mut kept = Vec::new();
+                for &x in &xs {
+                    for &y in &ys {
+                        let win = Rect { x0: x, y0: y, x1: x + ww, y1: y + wh };
+                        let inside: i64 = a
+                            .idx
+                            .overlaps(&win)
+                            .into_iter()
+                            .map(|i| {
+                                let t = a.tiles[i as usize];
+                                let (dx, dy) = ((t.x1.min(win.x1) - t.x0.max(win.x0)).max(0), (t.y1.min(win.y1) - t.y0.max(win.y0)).max(0));
+                                dx as i64 * dy as i64
+                            })
+                            .sum();
+                        let d = inside as f64 / (ww as f64 * wh as f64);
+                        if compare_f((d * 1e9).round() / 1e9, &cmp_at, lim) {
+                            kept.push(win);
+                        }
+                    }
+                }
+                poly(Merged::from_tiles(&kept))
+            }
             // DRAWN SKEW: the drawn edges that are neither orthogonal nor at 45 degrees. Run only where the layout
             // has none (an empty edge layer); a skew edge is not read here.
             "DRAWN SKEW" => {
@@ -2873,6 +3004,23 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: DENSITY keeps the windows whose share of L meets the constraint. A 1 x 1 layout (a box on B), L
+    /// filling its left 0.3: whole-boundary density 0.3; windows of 0.5 stepped 0.25 (BACKUP) start at 0, 0.25,
+    /// 0.5 in x, with L shares 0.6, 0.1, 0; INSIDE OF LAYER takes one rectangle; a window past the boundary
+    /// without BACKUP is not run.
+    #[test]
+    fn density_windows() {
+        let deck = "LAYER L 1\nLAYER B 2\nR1 { DENSITY L < 0.31 PRINT r1.log }\nR2 { DENSITY L < 0.29 }\n\
+                    R3 { DENSITY L < 0.2 WINDOW 0.5 STEP 0.25 BACKUP PRINT r3.log }\n\
+                    R4 { DENSITY L > 0.5 WINDOW 0.5 STEP 0.25 BACKUP INSIDE OF LAYER B }\n\
+                    R5 { DENSITY L < 0.2 WINDOW 0.4 STEP 0.4 }\nR6 { DENSITY L < 0.2 WINDOW 0.5 STEP 0.5 }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 1000)), ((1, 0), rect(0, 0, 300, 1000))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R3: x starts 0.25 and 0.5 fail, merged per row into one region; R6: windows at 0.5 hold none of L
+        assert_eq!(c, [Some(1), Some(0), Some(1), Some(1), None, Some(1)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
