@@ -1406,10 +1406,17 @@ impl Ctx<'_> {
                 let kept: Vec<Edge> = a.iter().filter(|e| compare(e.len(), cmp, lim)).cloned().collect();
                 Ok(Value::Edges(Rc::new(kept)))
             }
-            "AREA L < n" => {
+            // AREA: the polygons whose area meets the constraint (one or two), compared in whole square database
+            // units
+            "AREA L < n" | "AREA L <= n" | "AREA L > n" | "AREA L >= n" | "AREA L == n" | "AREA L > n < n"
+            | "AREA L >= n < n" | "AREA L > n <= n" | "AREA L >= n <= n" => {
                 let a = self.poly(ops[0])?;
-                let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
-                poly(select(&a, |ts| ts.iter().map(area).sum::<i64>() < lim))
+                let cmps: Vec<&str> = form.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
+                let lims: Vec<i64> = nums.iter().map(|n| (n * self.per_um * self.per_um).round() as i64).collect();
+                poly(select(&a, |ts| {
+                    let ar = ts.iter().map(area).sum::<i64>();
+                    cmps.iter().zip(&lims).all(|(c, l)| compare(ar, c, *l))
+                }))
             }
             // Shapes are rectilinear here, so ORTHOGONAL ONLY (rectangles with orthogonal edges only) changes nothing.
             "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY" => {
@@ -2631,6 +2638,16 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(0), Some(10), Some(10)], "{r:?}");
+    }
+
+    /// Rule: AREA keeps the polygons whose area meets every constraint given. Squares of 0.01, 0.04 and 0.09.
+    #[test]
+    fn area_constraints() {
+        let deck = "LAYER A 1\nR1 { AREA A > 0.01 }\nR2 { AREA A >= 0.01 }\nR3 { AREA A > 0.01 < 0.09 }\nR4 { AREA A == 0.04 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(1000, 0, 1200, 200)), ((1, 0), rect(2000, 0, 2300, 300))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(3), Some(1), Some(1)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
