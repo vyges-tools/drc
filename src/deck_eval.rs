@@ -678,6 +678,46 @@ impl Ctx<'_> {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
             }
+            // EXPAND EDGE E [INSIDE BY i] [OUTSIDE BY o] [EXTEND BY x]: each edge made a rectangle reaching i into
+            // the shape it bounds and o out of it, lengthened by x at both ends; the union is a polygon layer.
+            // CORNER FILL (the corner squares between neighbouring edges) is not run.
+            "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
+            | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
+            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" => {
+                let e = self.edges(ops[0])?;
+                let words: Vec<&str> = form.split(' ').collect();
+                let mut k = 0;
+                let (mut inside, mut outside, mut extend) = (0i64, 0i64, 0i64);
+                for (i, w) in words.iter().enumerate() {
+                    if words.get(i + 1) == Some(&"BY") {
+                        let v = self.um(nums[k]);
+                        k += 1;
+                        match *w {
+                            "INSIDE" => inside = v,
+                            "OUTSIDE" => outside = v,
+                            _ => extend = v,
+                        }
+                    }
+                }
+                let (i, o, x) = (inside as i32, outside as i32, extend as i32);
+                let rects: Vec<Rect> = e
+                    .iter()
+                    .filter_map(|e| {
+                        let (ox, oy) = crate::drc::outward_edge(e);
+                        let r = if e.axis() == Axis::Horizontal {
+                            let (x0, x1) = (e.a.0.min(e.b.0) - x, e.a.0.max(e.b.0) + x);
+                            let y = e.a.1;
+                            if oy > 0 { Rect { x0, y0: y - i, x1, y1: y + o } } else { Rect { x0, y0: y - o, x1, y1: y + i } }
+                        } else {
+                            let (y0, y1) = (e.a.1.min(e.b.1) - x, e.a.1.max(e.b.1) + x);
+                            let xx = e.a.0;
+                            if ox > 0 { Rect { x0: xx - i, y0, x1: xx + o, y1 } } else { Rect { x0: xx - o, y0, x1: xx + i, y1 } }
+                        };
+                        (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
+                    })
+                    .collect();
+                poly(Merged::from_tiles(&boolean::boolean(&rects, &[], Op::Or)))
+            }
             // ENCLOSE RECTANGLE A w l: the polygons of A that hold a w x l rectangle. Held orthogonally (either way
             // round) is a yes under every reading; ORTHOGONAL ONLY admits only that. Otherwise a rotated rectangle
             // may or may not count: a polygon that cannot hold one at any angle (narrower than w across x or y,
@@ -1788,6 +1828,24 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(1), None, Some(0)], "{r:?}");
+    }
+
+    /// Rule (interpretation): EXPAND EDGE makes each edge a rectangle reaching INSIDE BY into the shape it bounds
+    /// and OUTSIDE BY out of it, EXTEND BY longer at both ends. The right side of a 100 x 100 square, OUTSIDE BY
+    /// 0.02: 20 x 100 (area 0.002); INSIDE BY 0.02 OUTSIDE BY 0.01: 30 x 100; EXTEND BY 0.01 adds 10 at each end.
+    #[test]
+    fn expand_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nE = A COIN EDGE B\n\
+                    R1 { AREA (EXPAND EDGE E OUTSIDE BY 0.02) < 0.00201 }\nR2 { AREA (EXPAND EDGE E OUTSIDE BY 0.02) < 0.002 }\n\
+                    R3 { AREA (EXPAND EDGE E INSIDE BY 0.02 OUTSIDE BY 0.01) < 0.00301 }\nR4 { AREA (EXPAND EDGE E INSIDE BY 0.02 OUTSIDE BY 0.01) < 0.003 }\n\
+                    R5 { AREA (EXPAND EDGE E OUTSIDE BY 0.02 EXTEND BY 0.01) < 0.00241 }\nR6 { AREA (EXPAND EDGE E OUTSIDE BY 0.02 EXTEND BY 0.01) < 0.0024 }\n\
+                    R7 { (EXPAND EDGE E OUTSIDE BY 0.02) AND A }\n";
+        // B marks the right side x = 100 of A
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(100, 0, 300, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R7: the outside rectangle lies outside A
+        assert_eq!(c, [Some(1), Some(0), Some(1), Some(0), Some(1), Some(0), Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
