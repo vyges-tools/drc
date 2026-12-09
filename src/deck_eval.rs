@@ -1372,10 +1372,13 @@ pub fn compare_counts(theirs: &vyges_loom::deck_results::Results, ours_tsv: &str
 
 /// The drawn polygons of a flattened cell by (layer, datatype): boundaries, and paths as their outlines.
 pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
+    use crate::layout::gds::Element;
     let mut d: Drawn = BTreeMap::new();
     for e in elements {
-        if let (l, Some(p)) = crate::drc::elem_poly(e) {
-            d.entry((l.num, l.dt)).or_default().push(p);
+        // the points as drawn: an angled shape stays angled, so a rule reading its layer is not run (a bounding
+        // box in its place would be measured as if drawn)
+        if let Element::Boundary { layer, datatype: dt, pts } | Element::Box { layer, boxtype: dt, pts } = e {
+            d.entry((*layer, *dt)).or_default().push(pts.clone());
         }
     }
     d
@@ -1543,6 +1546,22 @@ mod tests {
         assert!(r[2].1.as_deref().is_some_and(|w| w.contains("edge layer holding edges")), "{r:?}");
         // the REGION output is a layer: selections take it
         assert_eq!(r[3], ("R4".into(), None, 0), "{r:?}");
+    }
+
+    /// Rule: an angled shape in the layout reaches the evaluator as drawn, so a rule reading its layer is not run,
+    /// never run on the shape's bounding box.
+    #[test]
+    fn angled_shapes_are_kept_as_drawn() {
+        use crate::layout::gds::Element;
+        let pts = vec![(0, 0), (100, 100), (100, 200), (0, 100), (0, 0)];
+        let d = drawn_of(&[Element::Boundary { layer: 1, datatype: 0, pts: pts.clone() }]);
+        assert_eq!(d.get(&(1, 0)).map(|v| v[0].clone()), Some(pts), "{d:?}");
+        let dir = std::env::temp_dir().join(format!("deck-eval-angled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { INT A < 0.05 }\n").unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let r = run(&st, &d, 1000.0, &[]).0;
+        assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
