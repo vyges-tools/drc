@@ -760,7 +760,7 @@ impl Ctx<'_> {
                 for o in &ops {
                     if let Ok(Value::Edges(e)) = self.value(o) {
                         if e.is_empty() {
-                            return Ok(Value::Results(Rc::new(Vec::new())));
+                            return Ok(if region { Value::Regions(Rc::new(Vec::new())) } else { Value::Results(Rc::new(Vec::new())) });
                         }
                         return Err(format!("form not run: {form} on an edge layer holding edges"));
                     }
@@ -1536,11 +1536,13 @@ mod tests {
     /// a Manhattan layout, as the decks use for diagonal spacing) gives no result; one holding edges is not run.
     #[test]
     fn measuring_an_empty_edge_layer() {
-        let deck = "LAYER A 1\nX = ANGLE A == 45\nY = ANGLE A == 0\nR1 { EXT X A < 0.1 REGION }\nR2 { INT X < 0.1 }\nR3 { EXT Y < 0.1 }\n";
+        let deck = "LAYER A 1\nX = ANGLE A == 45\nY = ANGLE A == 0\nR1 { EXT X A < 0.1 REGION }\nR2 { INT X < 0.1 }\nR3 { EXT Y < 0.1 }\nR4 { (EXT X A < 0.1 REGION) NOT INSIDE A }\n";
         let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(150, 0, 250, 100))];
         let r = go(deck, &shapes);
         assert_eq!((&r[0], &r[1]), (&("R1".into(), None, 0), &("R2".into(), None, 0)), "{r:?}");
         assert!(r[2].1.as_deref().is_some_and(|w| w.contains("edge layer holding edges")), "{r:?}");
+        // the REGION output is a layer: selections take it
+        assert_eq!(r[3], ("R4".into(), None, 0), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
