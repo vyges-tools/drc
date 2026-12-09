@@ -1580,10 +1580,28 @@ impl Ctx<'_> {
             // or a bounding-box diagonal shorter than l) is a no; any other is not settled and is not run.
             "ENCLOSE RECTANGLE L n n" | "ENCLOSE RECTANGLE L n n ORTHOGONAL ONLY" | "NOT ENCLOSE RECTANGLE L n n"
             | "NOT ENCLOSE RECTANGLE L n n ORTHOGONAL ONLY" => {
-                let a = self.poly(ops[0])?;
                 let (w, l) = (self.um(nums[0]), self.um(nums[1]));
                 let orth = form.ends_with("ORTHOGONAL ONLY");
                 let want = !form.starts_with("NOT");
+                // angled polygons: a yes where an orthogonal w x l rectangle placed against the polygon's vertex
+                // coordinates fits (exact containment), a no where none fits at any angle (box or area too
+                // small); any other is not decided here and is not run
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    return keep_angled(&v[0], |p| {
+                        let fits = holds_rect_angled(p, w, l)? || holds_rect_angled(p, l, w)?;
+                        if !fits {
+                            let bb = hull_box(p);
+                            let (bw, bh) = (i64::from(bb.x1 - bb.x0), i64::from(bb.y1 - bb.y0));
+                            let (s, g) = (w.min(l), w.max(l));
+                            let cannot = bw.min(bh) < s || bw * bw + bh * bh < g * g || area2(p) < 2 * w * l;
+                            if !cannot {
+                                return Err(format!("form not run: {form} with an angled polygon whose holding the rectangle is not decided"));
+                            }
+                        }
+                        Ok(fits == want)
+                    });
+                }
+                let a = self.poly(ops[0])?;
                 let mut keep: Vec<Rect> = Vec::new();
                 for c in components(&a) {
                     let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
@@ -3417,6 +3435,30 @@ fn rect_sides(p: &Polygon, orth: bool) -> Option<(i64, i64, bool)> {
     Some(if tilted || a.1 == 0 { (l0, l1, tilted) } else { (l1, l0, false) })
 }
 
+/// Whether an orthogonal `w` (across x) by `h` rectangle fits inside the polygon with its left or right side
+/// on a vertex's x and its bottom or top side on a vertex's y (exact containment). A yes is settled; a no only
+/// says no such placement fits.
+fn holds_rect_angled(p: &Polygon, w: i64, h: i64) -> Result<bool, String> {
+    let (Ok(w), Ok(h)) = (i32::try_from(w), i32::try_from(h)) else { return Ok(false) };
+    let pts = std::iter::once(&p.hull).chain(&p.holes).flatten();
+    let mut xs: Vec<i32> = pts.clone().flat_map(|q| [q.0, q.0 - w]).collect();
+    let mut ys: Vec<i32> = pts.flat_map(|q| [q.1, q.1 - h]).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let bb = hull_box(p);
+    for &x in xs.iter().filter(|&&x| x >= bb.x0 && x + w <= bb.x1) {
+        for &y in ys.iter().filter(|&&y| y >= bb.y0 && y + h <= bb.y1) {
+            let r = Polygon { hull: vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)], holes: Vec::new() };
+            if ba::boolean_polygons(&[r], std::slice::from_ref(p), Op::Not).map_err(refused)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The polygons of `a` that `keep` accepts.
 fn keep_angled(a: &[Polygon], mut keep: impl FnMut(&Polygon) -> Result<bool, String>) -> Result<Value, String> {
     let mut out = Vec::new();
@@ -4122,7 +4164,7 @@ mod tests {
         assert_eq!(d.get(&(1, 0)).map(|v| v[0].clone()), Some(pts), "{d:?}");
         let dir = std::env::temp_dir().join(format!("deck-eval-angled-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { ENCLOSE RECTANGLE A 0.01 0.01 }\n").unwrap();
+        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { A INTERACT A SINGULAR ONLY }\n").unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
         let r = run(&st, &d, &Texts::new(), 1000.0, &[]).0;
         assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
@@ -4809,6 +4851,23 @@ mod tests {
         assert!(r[5].1.as_deref().unwrap_or("").contains("tilted rectangle"), "{r:?}");
     }
 
+    /// Rule (as on orthogonal shapes): ENCLOSE RECTANGLE on angled polygons. An octagon 300 across holds a 100 x
+    /// 200 rectangle (placed on its vertices' coordinates); a diamond 100 across cannot hold one at any angle;
+    /// a diamond 400 across may (a placement off the vertex coordinates): not decided, not run.
+    #[test]
+    fn enclose_rectangle_on_angled_polygons() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { ENCLOSE RECTANGLE A 0.1 0.2 }\nR2 { NOT ENCLOSE RECTANGLE A 0.1 0.2 }\nR3 { ENCLOSE RECTANGLE B 0.1 0.2 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 0), (300, 100), (300, 200), (200, 300), (100, 300), (0, 200), (0, 100)]),
+            ((1, 0), vec![(1050, 0), (1100, 50), (1050, 100), (1000, 50)]),
+            ((2, 0), vec![(2200, 0), (2400, 200), (2200, 400), (2000, 200)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..2], [Some(1), Some(1)], "{r:?}");
+        assert!(r[2].1.as_deref().unwrap_or("").contains("not decided"), "{r:?}");
+    }
+
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
     /// a layout with one is not run. NOT ANGLE keeps what ANGLE drops (the two horizontal edges of a box).
     #[test]
@@ -5311,7 +5370,7 @@ mod tests {
     /// count and the point.
     #[test]
     fn angled_polygons_make_the_rule_not_run() {
-        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { ENCLOSE RECTANGLE A 0.01 0.01 }\nRB { AREA B < 1 }\nRE { COPY E }\n";
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { A INTERACT B SINGULAR ONLY }\nRB { AREA B < 1 }\nRE { COPY E }\n";
         let shapes = vec![
             ((1, 0), vec![(0, 0), (100, 0), (0, 100)]),
             ((2, 0), rect(0, 0, 10, 10)),
