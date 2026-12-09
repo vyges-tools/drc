@@ -1950,6 +1950,21 @@ impl Ctx<'_> {
                 // so every such limit keeps the pairs ABUT < 90 keeps (the decks write ABUT < 89 to waive the 89 to
                 // 90 degree pairs of angled shapes)
                 let mut abut_lim: Option<f64> = None;
+                // ABUT > 0 < a (0 < a <= 90): touching pairs at an angle above 0 and under a. Edges of orthogonal
+                // shapes touch at 0 or 90 degrees only, so none is kept: the check is the one without ABUT. At any
+                // angle the pairs under a are kept less the collinear (angle 0) ones.
+                let mut abut_over_zero = false;
+                opts.retain(|o| {
+                    let w: Vec<&str> = o.split(' ').collect();
+                    let hit = w.len() == 5 && w[0] == "ABUT" && w[1] == ">" && w[3] == "<"
+                        && w[2].parse::<f64>().is_ok_and(|v| v == 0.0)
+                        && w[4].parse::<f64>().is_ok_and(|v| v > 0.0 && v <= 90.0);
+                    if hit {
+                        abut_over_zero = true;
+                        abut_lim = w[4].parse::<f64>().ok();
+                    }
+                    !hit
+                });
                 for o in opts.iter_mut() {
                     if let Some(v) = o.strip_prefix("ABUT < ").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && *v <= 90.0) {
                         abut_lim = Some(v);
@@ -2040,7 +2055,7 @@ impl Ctx<'_> {
                     if kind == any_measure::Kind::Enc && operands.iter().any(|o| matches!(o, AnyOperand::Edges(_))) {
                         return not_here("with an edge layer");
                     }
-                    let spec = any_measure::Spec { kind, d, abut: abut.then_some(abut_lim.unwrap_or(90.0)), singular, opposite };
+                    let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite };
                     // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
                     let conn = match conn_opt {
                         Some(same) => {
@@ -2066,9 +2081,9 @@ impl Ctx<'_> {
                             return not_here("where the two layers touch without overlapping");
                         }
                         let o = Rc::new(ba::boolean_polygons(pa, pb, Op::And).map_err(refused)?);
-                        return any_angle_check_between(&form, &spec, &[AnyOperand::Polys(o)], region, None, Some((pa, pb)));
+                        return any_angle_check_between(&form, &spec, &[AnyOperand::Polys(o)], region, None, Some((pa, pb)), abut_over_zero);
                     }
-                    return any_angle_check(&form, &spec, &operands, region, conn.as_ref());
+                    return any_angle_check_between(&form, &spec, &operands, region, conn.as_ref(), None, abut_over_zero);
                 }
                 let a = self.poly(ops[0])?;
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
@@ -3191,10 +3206,6 @@ impl AnyOperand {
 /// REGION on orthogonal shapes). A REGION pair whose region holds material of the measured polygon layers (EXT: a
 /// shape between the two edges; INT: a gap; ENC: anything but the band between the two layers) is left out, as
 /// the orthogonal measurement leaves such a pair out; an edge layer carries no material to check.
-fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool, conn: Option<&(bool, Vec<Vec<usize>>)>) -> Result<Value, String> {
-    any_angle_check_between(form, spec, ops, region, conn, None)
-}
-
 /// Whether polygons of `a` and `b` touch without sharing area there: a pair of polygons in contact with no area
 /// in common, or an edge of `a` lying on an edge of `b` with the two on opposite sides.
 fn touch_without_overlap(a: &[Polygon], b: &[Polygon]) -> Result<bool, String> {
@@ -3233,7 +3244,8 @@ fn on_boundary_of(e: ((i32, i32), (i32, i32)), ps: &[Polygon]) -> bool {
     })
 }
 
-/// [`any_angle_check`], with `between` (INT A B): only the pairs with one edge on A's boundary and the other on B's.
+/// EXT / INT / ENC at any angle. `between` (INT A B): only the pairs with one edge on A's boundary and the other
+/// on B's. `abut_over_zero` (ABUT > 0 < a): the collinear touching pairs (angle 0) are left out.
 fn any_angle_check_between(
     form: &str,
     spec: &any_measure::Spec,
@@ -3241,12 +3253,16 @@ fn any_angle_check_between(
     region: bool,
     conn: Option<&(bool, Vec<Vec<usize>>)>,
     between: Option<(&[Polygon], &[Polygon])>,
+    abut_over_zero: bool,
 ) -> Result<Value, String> {
     let (a, b) = (&ops[0], ops.get(1));
     if spec.kind == any_measure::Kind::Enc && (a.polys().is_none() || b.and_then(AnyOperand::polys).is_none()) {
         return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
     }
     let mut found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    if abut_over_zero {
+        found.retain(|f| !(f.touch && f.parallel));
+    }
     if let Some((pa, pb)) = between {
         found.retain(|f| (on_boundary_of(f.e1, pa) && on_boundary_of(f.e2, pb)) || (on_boundary_of(f.e1, pb) && on_boundary_of(f.e2, pa)));
     }
@@ -4944,6 +4960,28 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c[..3], [Some(1), Some(0), Some(0)], "{r:?}");
         assert!(r[3].1.as_deref().unwrap_or("").contains("touch without overlapping"), "{r:?}");
+    }
+
+    /// Rule: ABUT > 0 < 90 keeps touching pairs at an angle above 0 and under 90. Orthogonal shapes touch at 0 or
+    /// 90 only, so it is the check without ABUT: A abutting B along an edge is no pair (ABUT < 90 counts it,
+    /// angle 0), the 50-apart pair is one. On angled shapes a triangle of T touches the diamond D's edge with
+    /// a vertex (its horizontal edge meets D's at 45 degrees: kept), another lies along D's edge (angle 0, left
+    /// out).
+    #[test]
+    fn abut_over_zero_range() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER D 3\nLAYER T 4\nR1 { EXT A B < 0.06 ABUT>0<90 }\nR2 { EXT A B < 0.06 ABUT<90 }\nR3 { EXT A B < 0.06 }\n\
+                    R4 { EXT D T < 0.01 ABUT>0<90 }\nR5 { EXT D T < 0.01 ABUT<90 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(100, 0, 200, 100)),
+            ((2, 0), rect(0, 150, 100, 250)),
+            ((3, 0), vec![(1100, 0), (1200, 100), (1100, 200), (1000, 100)]),
+            ((4, 0), vec![(1150, 50), (1250, 50), (1250, -20)]),
+            ((4, 0), vec![(1050, 50), (1000, 0), (1100, 0)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(1), Some(1), Some(2)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
