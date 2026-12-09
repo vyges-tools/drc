@@ -589,6 +589,16 @@ impl Ctx<'_> {
         }
         let gate = layers.last().expect("two layers or more").clone();
         let nets = self.nets()?;
+        // a listed layer that selects whole polygons of a connected layer (`X NOT INTERACT Y`) keeps their nets
+        let mut extra: HashMap<String, NetLayer> = HashMap::new();
+        for l in &layers {
+            if !nets.layers.contains_key(l) {
+                if let Some(x) = self.selected_net_layer(l, &nets)? {
+                    extra.insert(l.clone(), x);
+                }
+            }
+        }
+        let nets = Rc::new(Nets { layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect() });
         let pu = self.per_um;
         // per net: area and perimeter per listed layer
         let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
@@ -681,6 +691,51 @@ impl Ctx<'_> {
         };
         let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
         Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+    }
+
+    /// A layer defined as whole polygons selected from a connected layer (`X INTERACT ...`, `X NOT INSIDE ...`
+    /// and the other selections): each polygon keeps the net of the polygon of X it is. None when the layer is
+    /// not such a selection.
+    fn selected_net_layer(&mut self, name: &str, nets: &Nets) -> Result<Option<NetLayer>, String> {
+        let toks = match self.locals.get(name).or_else(|| self.defs.get(name)) {
+            Some(t) => t.clone(),
+            None => return Ok(None),
+        };
+        let word = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.to_ascii_uppercase()) } else { None };
+        let sel = ["INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT", "WITH"];
+        let op_ok = match (word(1), word(2)) {
+            (Some(a), _) if sel.contains(&a.as_str()) => true,
+            (Some(n), Some(b)) if n == "NOT" && sel.contains(&b.as_str()) => true,
+            _ => false,
+        };
+        let Some(x) = word(0).and(if let Some(Tok::Word(w)) = toks.first() { Some(w.clone()) } else { None }) else { return Ok(None) };
+        if !op_ok {
+            return Ok(None);
+        }
+        let Some((xm, _, xnet, xof)) = nets.layers.get(&x) else { return Ok(None) };
+        let m = self.poly(&Item::Layer(name.to_string()))?;
+        let cs = components(&m);
+        let mut of = vec![0usize; m.tiles.len()];
+        let mut netv = Vec::new();
+        for (j, c) in cs.iter().enumerate() {
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            for &i in c {
+                of[i] = j;
+                let t = m.tiles[i];
+                for k in xm.idx.overlaps(&t) {
+                    let u = xm.tiles[k as usize];
+                    if t.x0.max(u.x0) < t.x1.min(u.x1) && t.y0.max(u.y0) < t.y1.min(u.y1) {
+                        seen.insert(xnet[xof[k as usize]]);
+                    }
+                }
+            }
+            if seen.len() != 1 {
+                return Ok(None);
+            }
+            netv.push(*seen.iter().next().expect("one net"));
+        }
+        let tiles: Vec<Vec<Rect>> = cs.iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect();
+        Ok(Some((m, tiles, netv, of)))
     }
 
     /// The nets of the CONNECT statements this evaluation sees. CONNECT a b: polygons of a and b that overlap
@@ -3356,6 +3411,16 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: a layer selecting whole polygons of a connected layer (`X NOT INTERACT Y`) keeps their nets, so
+    /// NET AREA RATIO can use it as its gate layer.
+    #[test]
+    fn selections_keep_nets() {
+        let deck = "LAYER M 1\nLAYER P 2\nLAYER Y 3\nCONNECT M P\nG = M NOT INTERACT Y\nR1 { NET AREA RATIO P G > 0 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(10, 10, 60, 60)), ((1, 0), rect(500, 0, 600, 100)), ((3, 0), rect(550, 0, 560, 10))];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
     }
 
     /// Rule: STAMP A BY B is A's polygons, each taking the net of the B polygons it overlaps (B's nets are not
