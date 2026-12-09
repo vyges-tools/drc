@@ -1187,6 +1187,8 @@ impl Ctx<'_> {
         match v {
             Value::Poly(m) => Ok(Rc::new(m.edges())),
             Value::Edges(e) => Ok(e),
+            // a check with no result: no pair, so no edge under any reading of a result used as an edge layer
+            Value::Results(r) if r.is_empty() => Ok(Rc::new(Vec::new())),
             Value::Results(_) => Err("a check result used as a layer".into()),
             Value::Regions(r) => Ok(Rc::new(regions_poly(&r)?.edges())),
             v @ Value::Angled(_) => Ok(Rc::new(as_poly(v)?.edges())),
@@ -3558,6 +3560,8 @@ fn any_angle_check_between(
 fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
     match v {
         Value::Poly(m) => Ok(m),
+        // a check with no result: no area under any reading of a result used as a layer
+        Value::Results(r) if r.is_empty() => Ok(Rc::new(Merged::from_tiles(&[]))),
         Value::Results(_) => Err("a check result used as a layer".into()),
         Value::Edges(_) | Value::AngledEdges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
         Value::Regions(r) => regions_poly(&r),
@@ -5095,6 +5099,29 @@ mod tests {
         assert_eq!(ran, [("R1", 1), ("R2", 1), ("R3", 1), ("R4", 1)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R5").contains("CONNECTED on an expression"), "{got:?}");
+    }
+
+    /// Rule (HRP_O_1 `((INT (SDP_CK) (SAB INTERACT RES_HRP) <= 0.3 ABUT < 90) NOT INSIDE EDGE SRINGBLK) NOT INSIDE
+    /// EDGE SRAMALL`): a check's result (its edge pairs, no REGION) used as the operand of a layer operation.
+    /// Where the check found nothing there is no pair, so the operation's input is empty under any reading of how
+    /// a pair becomes edges or area, and so is its output. A result holding pairs stays not run.
+    #[test]
+    fn empty_check_result_as_a_layer() {
+        let deck = "LAYER A 1\nLAYER S 2\nLAYER P 3\nE = ANGLE A == 45\n\
+                    R1 { (INT E S <= 0.1 ABUT < 90) NOT INSIDE EDGE S }\nR2 { (EXT A < 0.1) NOT INSIDE EDGE S }\n\
+                    R3 { (EXT A < 0.1) AND S }\nR4 { (EXT P < 0.1) NOT INSIDE EDGE S }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(500, 0, 600, 100)),
+            ((2, 0), rect(-100, -100, 1000, 1000)),
+            ((3, 0), rect(2000, 0, 2100, 100)),
+            ((3, 0), rect(2150, 0, 2250, 100)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0), ("R2", 0), ("R3", 0)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R4").contains("a check result used as a layer"), "{got:?}");
     }
 
     #[test]
