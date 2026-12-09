@@ -754,6 +754,17 @@ impl Ctx<'_> {
                 let singular = have.iter().any(|h| h == "SINGULAR");
                 let abut = have.iter().any(|h| h == "ABUT < 90");
                 let form = head;
+                // an edge-layer operand with no edges (diagonal edges selected from a Manhattan layout): every
+                // measured pair needs one of its edges, so there are none, with or without REGION. An edge layer
+                // holding edges is not measured here (which side is outside needs the shape it came from).
+                for o in &ops {
+                    if let Ok(Value::Edges(e)) = self.value(o) {
+                        if e.is_empty() {
+                            return Ok(Value::Results(Rc::new(Vec::new())));
+                        }
+                        return Err(format!("form not run: {form} on an edge layer holding edges"));
+                    }
+                }
                 let d = self.um(nums[0]);
                 let a = self.poly(ops[0])?;
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
@@ -1519,6 +1530,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), None], "{r:?}");
+    }
+
+    /// Rule: a measurement pairs edges of its operands, so an edge-layer operand with no edges (ANGLE == 45 of
+    /// a Manhattan layout, as the decks use for diagonal spacing) gives no result; one holding edges is not run.
+    #[test]
+    fn measuring_an_empty_edge_layer() {
+        let deck = "LAYER A 1\nX = ANGLE A == 45\nY = ANGLE A == 0\nR1 { EXT X A < 0.1 REGION }\nR2 { INT X < 0.1 }\nR3 { EXT Y < 0.1 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(150, 0, 250, 100))];
+        let r = go(deck, &shapes);
+        assert_eq!((&r[0], &r[1]), (&("R1".into(), None, 0), &("R2".into(), None, 0)), "{r:?}");
+        assert!(r[2].1.as_deref().is_some_and(|w| w.contains("edge layer holding edges")), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
