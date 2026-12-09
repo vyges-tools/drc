@@ -1917,7 +1917,7 @@ impl Ctx<'_> {
             }
             _ if check_head(its).is_some_and(|(h, _)| {
                 ["EXT L < n", "EXT L L < n", "INT L < n", "INT L L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())
-                    || ["EXT L > n < n", "EXT L L > n < n", "INT L > n < n", "ENC L L > n < n", "EXT L >= n < n", "EXT L L >= n < n", "INT L >= n < n", "ENC L L >= n < n"]
+                    || ["EXT L > n < n", "EXT L L > n < n", "INT L > n < n", "INT L L > n < n", "ENC L L > n < n", "EXT L >= n < n", "EXT L L >= n < n", "INT L >= n < n", "INT L L >= n < n", "ENC L L >= n < n"]
                         .contains(&h.as_str())
             }) =>
             {
@@ -2095,7 +2095,8 @@ impl Ctx<'_> {
                     // (ABUT, SINGULAR) is not settled for two layers: not run where A and B touch outside each
                     // other.
                     let b = self.poly(ops[1])?;
-                    if !corner_touches(&a, &b).is_empty() || !abutting(&a.edges(), &b.edges()).is_empty() {
+                    // under a range `> 0` a touch (distance 0) is out of range under every reading
+                    if !range && (!corner_touches(&a, &b).is_empty() || !abutting(&a.edges(), &b.edges()).is_empty()) {
                         return Err(format!("form not run: {form} where the two layers touch without overlapping"));
                     }
                     let o = Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, Op::And));
@@ -4982,6 +4983,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: INT A B > 0 < b keeps the overlap pairs under b and over 0 (an overlap of 0, A and B touching, is
+    /// allowed: DG_O_1 "Overlap = 0 is allowed"). B overlaps A by 30 (a pair); C abuts A (distance 0, none).
+    #[test]
+    fn int_two_layers_range() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { INT A B > 0 < 0.047 ABUT>0<90 SINGULAR REGION }\nR2 { INT A C > 0 < 0.047 ABUT>0<90 SINGULAR }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(70, 0, 200, 100)), ((1, 0), rect(1000, 0, 1100, 100)), ((3, 0), rect(1100, 0, 1200, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
