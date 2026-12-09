@@ -96,6 +96,8 @@ pub const FORMS: &[&str] = &[
     "AREA L cmp n [cmp n] (any angle)",
     "L [NOT] COIN EDGE L, L [NOT] TOUCH EDGE L, L [NOT] INSIDE EDGE L, L [NOT] OUTSIDE EDGE L (any angle)",
     "ANGLE L cmp n [cmp n] with n 0, 45 or 90 (any angle; exact)",
+    "L [NOT] TOUCH L [cmp n], TOUCH L L, L [NOT] ENCLOSE L [cmp n], L [NOT] WITH EDGE L [cmp n] (any angle)",
+    "L WITH WIDTH cmp n, WITH WIDTH L cmp n (any angle: an angled polygon only where its box is no wider than n)",
     "EXT L [L] < n, INT L < n, [L] ENC L [L] < n [ABUT < a] [SINGULAR] [OPPOSITE] [REGION] (any angle; Euclidean, exact; REGION where exact and on the grid; ENC with every inner shape inside)",
 ];
 
@@ -1429,6 +1431,20 @@ impl Ctx<'_> {
             // settled; a layout holding such a polygon is not run.
             "L TOUCH L" | "L NOT TOUCH L" | "TOUCH L L" | "L TOUCH L == n" | "L TOUCH L > n" | "L TOUCH L < n"
             | "L TOUCH L >= n" | "L TOUCH L <= n" => {
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    let want = !form.starts_with("L NOT");
+                    let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                    return keep_angled(&v[0], |p| {
+                        let (n, ov, pt) = touch_counts(p, &v[1])?;
+                        if ov && n > 0 {
+                            return Err(format!("form not run: {form} with a polygon both overlapping and touching the other layer"));
+                        }
+                        if n == 0 && pt {
+                            return Err(format!("form not run: {form} with a polygon meeting the other layer at a point only"));
+                        }
+                        Ok(cmp.map_or(n > 0, |c| compare(n, c, nums[0].round() as i64)) == want)
+                    });
+                }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let bc = components(&b);
                 let mut comp_of = vec![0usize; b.tiles.len()];
@@ -1541,6 +1557,25 @@ impl Ctx<'_> {
             // length); `cmp n` counts those edges of E; NOT WITH EDGE the rest of A.
             "L WITH EDGE L" | "L NOT WITH EDGE L" | "L WITH EDGE L == n" | "L WITH EDGE L > n" | "L WITH EDGE L < n"
             | "L WITH EDGE L >= n" | "L WITH EDGE L <= n" => {
+                if let Some(v) = self.angled_values(&ops[..2])? {
+                    let want = !form.starts_with("L NOT");
+                    let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                    let mut v = v.into_iter();
+                    let pa = as_polygons(v.next().expect("two operands"))?;
+                    let e = angled_edges(v.next().expect("two operands"))?;
+                    return keep_angled(&pa, |p| {
+                        let bb = grown(&hull_box(p), 1);
+                        let bnd: Vec<Edge> = angled_edges(Value::Angled(Rc::new(vec![p.clone()])))?.to_vec();
+                        let n = e
+                            .iter()
+                            .filter(|x| {
+                                let q = Rect { x0: x.a.0.min(x.b.0), y0: x.a.1.min(x.b.1), x1: x.a.0.max(x.b.0), y1: x.a.1.max(x.b.1) };
+                                q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1 && !coin_parts(x, &bnd).is_empty()
+                            })
+                            .count() as i64;
+                        Ok(cmp.map_or(n > 0, |c| compare(n, c, nums[0].round() as i64)) == want)
+                    });
+                }
                 let (a, e) = (self.poly(ops[0])?, self.edges(ops[1])?);
                 let want = !form.starts_with("L NOT");
                 let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
@@ -1571,6 +1606,23 @@ impl Ctx<'_> {
             // counts the B polygons so held; NOT ENCLOSE the rest of A.
             "L ENCLOSE L" | "L NOT ENCLOSE L" | "L ENCLOSE L == n" | "L ENCLOSE L > n" | "L ENCLOSE L < n" | "L ENCLOSE L >= n"
             | "L ENCLOSE L <= n" => {
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    let want = !form.starts_with("L NOT");
+                    let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                    return keep_angled(&v[0], |p| {
+                        let bb = hull_box(p);
+                        let mut n = 0i64;
+                        for q in v[1].iter() {
+                            let qb = hull_box(q);
+                            if qb.x0 >= bb.x0 && qb.x1 <= bb.x1 && qb.y0 >= bb.y0 && qb.y1 <= bb.y1
+                                && ba::boolean_polygons(std::slice::from_ref(q), std::slice::from_ref(p), Op::Not).map_err(refused)?.is_empty()
+                            {
+                                n += 1;
+                            }
+                        }
+                        Ok(cmp.map_or(n > 0, |c| compare(n, c, nums[0].round() as i64)) == want)
+                    });
+                }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let want = !form.starts_with("L NOT");
                 let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
@@ -1994,9 +2046,43 @@ impl Ctx<'_> {
             // operand order; `==` has no reading and does not run.
             "L WITH WIDTH > n" | "L WITH WIDTH >= n" | "L WITH WIDTH < n" | "L WITH WIDTH <= n" | "WITH WIDTH L > n"
             | "WITH WIDTH L >= n" | "WITH WIDTH L < n" | "WITH WIDTH L <= n" => {
-                let a = self.poly(ops[0])?;
                 let w = self.um(nums[0]);
                 let cmp = form.rsplit(' ').nth(1).expect("the form ends in a comparison and n");
+                // angled shapes: how wide a part at an angle is (a square opening, an inscribed circle) is not
+                // settled, so this runs only where every reading agrees: an angled polygon whose box is no wider
+                // than w in one direction holds no part wider than w (none at least w when narrower than w)
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    let strict = cmp == ">" || cmp == "<=";
+                    let (mut rect, mut narrow) = (Vec::new(), Vec::new());
+                    for p in v[0].iter() {
+                        if ba::tiles_of(std::slice::from_ref(p)).is_some() {
+                            rect.push(p.clone());
+                            continue;
+                        }
+                        let b = hull_box(p);
+                        let m = i64::from((b.x1 - b.x0).min(b.y1 - b.y0));
+                        if (strict && m <= w) || (!strict && m < w) {
+                            narrow.push(p.clone());
+                        } else {
+                            return Err(format!("form not run: {form} on an angled polygon {m} units across its box (width at an angle not settled)"));
+                        }
+                    }
+                    let tiles = ba::tiles_of(&rect).expect("rectilinear polygons");
+                    let a = Merged::from_tiles(&tiles);
+                    let open = |w: i64| if w > 0 { wide_part(&a, w) } else { Merged::from_tiles(&a.tiles) };
+                    let r = match cmp {
+                        ">" => open(w),
+                        ">=" => open(w - 1),
+                        "<=" => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w).tiles, Op::Not)),
+                        _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
+                    };
+                    let mut out = ba::polygons_of_rects(&r.tiles);
+                    if cmp.starts_with('<') {
+                        out.extend(narrow);
+                    }
+                    return Ok(angled_value(ba::boolean_polygons(&out, &[], Op::Or).map_err(refused)?));
+                }
+                let a = self.poly(ops[0])?;
                 let open = |w: i64| if w > 0 { wide_part(&a, w) } else { Merged::from_tiles(&a.tiles) };
                 poly(match cmp {
                     ">" => open(w),
@@ -2872,6 +2958,36 @@ fn hull_box(p: &Polygon) -> Rect {
 /// The closed boxes meet (a point in common is enough).
 fn boxes_meet(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The polygons of `a` that `keep` accepts.
+fn keep_angled(a: &[Polygon], mut keep: impl FnMut(&Polygon) -> Result<bool, String>) -> Result<Value, String> {
+    let mut out = Vec::new();
+    for p in a {
+        if keep(p)? {
+            out.push(p.clone());
+        }
+    }
+    Ok(angled_value(out))
+}
+
+/// TOUCH on angled polygons: how many polygons of `b` share a boundary run of positive length with `p` without
+/// sharing area (`.0`), whether any shares area (`.1`), and whether any meets it at points only (`.2`).
+fn touch_counts(p: &Polygon, b: &[Polygon]) -> Result<(i64, bool, bool), String> {
+    let pb = hull_box(p);
+    let (mut n, mut ov, mut pt) = (0i64, false, false);
+    for q in b.iter().filter(|q| boxes_meet(&pb, &hull_box(q))) {
+        let o = !ba::boolean_polygons(std::slice::from_ref(p), std::slice::from_ref(q), Op::And).map_err(refused)?.is_empty();
+        let (edge, point) = contact_angled(p, std::slice::from_ref(q));
+        if o {
+            ov = true;
+        } else if edge {
+            n += 1;
+        } else if point {
+            pt = true;
+        }
+    }
+    Ok((n, ov, pt))
 }
 
 /// The polygons of `a` that `keep` accepts, given each polygon and the polygons of `b` whose boxes meet its
@@ -4696,6 +4812,43 @@ mod tests {
         assert!(why("R13").contains("not inside the outer layer"), "{got:?}");
         assert!(why("R14").contains("CONNECTED on angled shapes"), "{got:?}");
         assert!(why("R20").contains("with an edge layer"), "{got:?}");
+    }
+
+    /// Rule (interpretation, as on orthogonal shapes): TOUCH, ENCLOSE and WITH EDGE select angled polygons exactly.
+    /// A holds a diamond D1 (half-diagonals 100) and a second diamond D2 apart; B a triangle sharing half of D1's
+    /// lower-right edge from outside; S a triangle inside D1; E the 45-degree edges of B, one on D1's boundary.
+    /// TOUCH needs a boundary run of positive length and no area in common; a polygon both overlapping and
+    /// touching (P with Q), or meeting the other layer at a point only (P2 with Q3), is not run. WITH WIDTH runs on
+    /// an angled polygon only where its box is no wider than the limit (every reading of width at an angle then
+    /// agrees: no part is wider).
+    #[test]
+    fn angled_touch_enclose_with_edge_width() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER S 3\nLAYER P 4\nLAYER Q 5\nLAYER P2 6\nLAYER Q3 7\nE = ANGLE B == 45\n\
+                    R1 { A TOUCH B }\nR2 { A NOT TOUCH B }\nR3 { A TOUCH B == 1 }\nR4 { TOUCH A B }\nR5 { A ENCLOSE S }\n\
+                    R6 { A NOT ENCLOSE S }\nR7 { A WITH EDGE E }\nR8 { A NOT WITH EDGE E }\nR9 { A WITH WIDTH > 0.5 }\n\
+                    R10 { A WITH WIDTH < 0.5 }\nR11 { A WITH WIDTH > 0.1 }\nR12 { P TOUCH Q }\nR13 { P2 TOUCH Q3 }\nR14 { A TOUCH B == 2 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((1, 0), vec![(1100, 0), (1200, 100), (1100, 200), (1000, 100)]),
+            ((2, 0), vec![(150, 50), (250, 50), (200, 100)]),
+            ((3, 0), vec![(90, 90), (110, 90), (100, 110)]),
+            ((4, 0), vec![(3100, 0), (3200, 100), (3100, 200), (3000, 100)]),
+            ((5, 0), vec![(3100, 100), (3300, 100), (3300, 300)]),
+            ((5, 0), vec![(3050, 0), (3100, 0), (3050, 50)]),
+            ((6, 0), vec![(5100, 0), (5200, 100), (5100, 200), (5000, 100)]),
+            ((7, 0), vec![(5200, 100), (5300, 50), (5300, 150)]),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(
+            ran,
+            [("R1", 1), ("R2", 1), ("R3", 1), ("R4", 1), ("R5", 1), ("R6", 1), ("R7", 1), ("R8", 1), ("R9", 0), ("R10", 2), ("R14", 0)],
+            "{got:?}"
+        );
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R11").contains("width at an angle not settled"), "{got:?}");
+        assert!(why("R12").contains("both overlapping and touching"), "{got:?}");
+        assert!(why("R13").contains("at a point only"), "{got:?}");
     }
 
     /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)
