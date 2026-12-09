@@ -805,7 +805,10 @@ impl Ctx<'_> {
                 // along an edge (EXT); a shape on the boundary of the one around it (ENC) `within` reports
                 // REGION: the output is the area of each measured pair, not the pair
                 let region = opts.iter().any(|o| o == "REGION");
-                let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION").collect();
+                // ANGLED < 1: pairs with no angled edge (read as a count of angled edges in the pair, or as a separate
+                // constraint for angled pairs). Shapes here are orthogonal (a layer with an angled shape does not
+                // run), so every pair qualifies under both readings and the option changes nothing.
+                let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION" && o != "ANGLED < 1").collect();
                 // EXT and INT: SINGULAR and ABUT < 90 each add their own part (corner point-touches, abutting
                 // edges), so either may be absent; ENC runs only with both, the set its measurement was proven with
                 let enc = head.contains("ENC");
@@ -1706,6 +1709,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(2), Some(2), Some(1), Some(2), None], "{r:?}");
+    }
+
+    /// Rule (interpretation; the decks write only `ANGLED < 1`): on orthogonal shapes every measured pair has no
+    /// angled edge, so `ANGLED < 1` keeps every pair; any other ANGLED constraint is not run.
+    #[test]
+    fn angled_below_one_on_orthogonal_shapes() {
+        let deck = "LAYER A 1\nR1 { INT A < 0.06 ABUT < 90 SINGULAR ANGLED < 1 }\nR2 { INT A < 0.06 ABUT < 90 SINGULAR ANGLED > 0 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 50, 500))];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert!(r[1].1.is_some(), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
