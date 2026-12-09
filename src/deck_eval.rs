@@ -1590,6 +1590,13 @@ impl Ctx<'_> {
                 let d = self.um(nums[0]) as i32;
                 poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
             }
+            // UNDEROVER: sized under by n, then over by n (a part narrower than 2n goes); OVERUNDER the other way
+            // round (a gap narrower than 2n fills). Each step is the plain SIZE above.
+            "SIZE L BY n UNDEROVER" | "SIZE L BY n OVERUNDER" => {
+                let a = self.poly(ops[0])?;
+                let d = self.um(nums[0]) as i32;
+                poly(if form.ends_with("UNDEROVER") { grow(&shrink(&a, d), d) } else { shrink(&grow(&a, d), d) })
+            }
             // LENGTH selects edges by their own length, and its result is an edge layer (so it can feed EXT, COIN
             // EDGE and the rest): on a polygon layer its boundary edges (maximal, a straight side is one edge), on an
             // edge layer each edge as that layer holds it. As a rule's output, one result per edge.
@@ -3093,6 +3100,25 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: SIZE ... UNDEROVER sizes under then over by the amount (a part narrower than twice it goes);
+    /// OVERUNDER over then under (a gap narrower than twice it fills). A 100-wide bar with a 30-wide tab, and two
+    /// bars 30 apart.
+    #[test]
+    fn size_underover() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { AREA (SIZE A BY 0.02 UNDEROVER) < 0.0301 }\nR2 { (SIZE A BY 0.02 UNDEROVER) NOT A }\n\
+                    R3 { SIZE B BY 0.02 OVERUNDER }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 300)),
+            ((1, 0), rect(100, 100, 300, 130)),
+            ((2, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(1130, 0, 1230, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R1: the tab goes, the bar (0.03 um2) stays; R3: the 30 gap fills, one polygon
+        assert_eq!(c, [Some(1), Some(0), Some(1)], "{r:?}");
     }
 
     /// Rule: a range `> 0 < b` keeps the pairs under b over 0, ABUT > 0 < 90 adding no pair. Run only where
