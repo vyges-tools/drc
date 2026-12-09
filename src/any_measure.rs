@@ -74,6 +74,10 @@ pub(crate) struct Found {
     pub value: i64,
     pub touch: bool,
     pub parallel: bool,
+    /// The operand (0 or 1) and polygon of `e1` and of `e2` (`usize::MAX`: an edge layer's edge, or a
+    /// singular point).
+    pub p1: (u8, usize),
+    pub p2: (u8, usize),
 }
 
 /// An operand: polygons, or an edge layer (directed edges, the solid on the left of each, as the polygons
@@ -249,6 +253,8 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
         value,
         touch,
         parallel: projecting((e1.a, e1.b), (e2.a, e2.b)),
+        p1: (e1.layer, e1.poly),
+        p2: (e2.layer, e2.poly),
     };
     match seg::intersection((e1.a, e1.b), (e2.a, e2.b)) {
         Crossing::Overlap(..) => {
@@ -400,7 +406,7 @@ fn singular_points(edges: &[Sided], kept: &[Found], two: bool) -> Vec<Found> {
         .collect();
     at.into_iter()
         .filter(|p| !near.contains(p))
-        .map(|p| Found { e1: (p, p), e2: (p, p), s1: 0, s2: 0, value: 0, touch: true, parallel: false })
+        .map(|p| Found { e1: (p, p), e2: (p, p), s1: 0, s2: 0, value: 0, touch: true, parallel: false, p1: (0, usize::MAX), p2: (0, usize::MAX) })
         .collect()
 }
 
@@ -568,7 +574,7 @@ mod tests {
             assert_eq!(a2, 10000, "{q:?}");
         }
         // the run starts where (11, 0) projects onto e1: (5.5, 5.5), half a unit off the grid
-        let off = Found { e1: ((0, 0), (10, 10)), e2: ((21, 10), (11, 0)), s1: -1, s2: -1, value: 8, touch: false, parallel: true };
+        let off = Found { e1: ((0, 0), (10, 10)), e2: ((21, 10), (11, 0)), s1: -1, s2: -1, value: 8, touch: false, parallel: true, p1: (0, 0), p2: (0, 1) };
         let r2 = region_quad(&off, true).unwrap_err();
         assert!(r2.contains("off the grid at (11/2, 11/2)"), "{r2}");
     }

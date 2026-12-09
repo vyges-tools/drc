@@ -858,6 +858,33 @@ impl Ctx<'_> {
         Ok(Some(SelNet::Tiles((m, tiles, netv, of))))
     }
 
+    /// The net of each polygon of `ps`, the polygons of the connected layer `name` (any angle): the one net of the
+    /// pieces of `name` in the connectivity it shares area with. A polygon over none, or over two, is not run.
+    fn polygon_nets(&mut self, form: &str, name: &str, ps: &Rc<Vec<Polygon>>) -> Result<Vec<usize>, String> {
+        let nets = self.nets()?;
+        if let Some((qs, net)) = nets.angled.get(name) {
+            if Rc::ptr_eq(qs, ps) {
+                return Ok(net.clone());
+            }
+        }
+        let (xs, xnet): (Vec<Vec<Polygon>>, &[usize]) = match (nets.angled.get(name), nets.layers.get(name)) {
+            (Some((qs, net)), _) => (qs.iter().map(|p| vec![p.clone()]).collect(), net),
+            (None, Some((_, ts, net, _))) => (ts.iter().map(|t| ba::polygons_of_rects(t)).collect(), net),
+            _ => return Err(nets.absent(form, name)),
+        };
+        let groups: Vec<Vec<Polygon>> = ps.iter().map(|p| vec![p.clone()]).collect();
+        let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ps.len()];
+        for (i, j) in angled_overlaps(&groups, &xs)? {
+            seen[i].insert(xnet[j]);
+        }
+        seen.iter()
+            .map(|n| match n.len() {
+                1 => Ok(*n.iter().next().expect("one net")),
+                _ => Err(format!("form not run: {form} with a polygon of {name} not on one net")),
+            })
+            .collect()
+    }
+
     /// The nets of the CONNECT statements this evaluation sees. CONNECT a b: polygons of a and b that overlap
     /// are one net; CONNECT a b ... BY v: each of a, b, ... joins the polygons of v it overlaps. Overlap is a
     /// shared area.
@@ -1965,9 +1992,6 @@ impl Ctx<'_> {
                     if range {
                         return not_here("with a range");
                     }
-                    if conn_opt.is_some() {
-                        return not_here("with CONNECTED");
-                    }
                     if angled_opt {
                         return not_here("with ANGLED");
                     }
@@ -1985,7 +2009,20 @@ impl Ctx<'_> {
                         return not_here("with an edge layer");
                     }
                     let spec = any_measure::Spec { kind, d, abut: abut.then_some(abut_lim.unwrap_or(90.0)), singular, opposite };
-                    return any_angle_check(&form, &spec, &operands, region);
+                    // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
+                    let conn = match conn_opt {
+                        Some(same) => {
+                            let mut nets_of: Vec<Vec<usize>> = Vec::new();
+                            for (o, op) in ops.iter().zip(&operands) {
+                                let Item::Layer(name) = o else { return not_here("with CONNECTED on an expression") };
+                                let AnyOperand::Polys(ps) = op else { return not_here("with CONNECTED on an edge layer") };
+                                nets_of.push(self.polygon_nets(&form, name, ps)?);
+                            }
+                            Some((same, nets_of))
+                        }
+                        None => None,
+                    };
+                    return any_angle_check(&form, &spec, &operands, region, conn.as_ref());
                 }
                 let a = self.poly(ops[0])?;
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
@@ -3047,7 +3084,7 @@ impl AnyOperand {
 /// REGION on orthogonal shapes). A REGION pair whose region holds material of the measured polygon layers (EXT: a
 /// shape between the two edges; INT: a gap; ENC: anything but the band between the two layers) is left out, as
 /// the orthogonal measurement leaves such a pair out; an edge layer carries no material to check.
-fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool) -> Result<Value, String> {
+fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool, conn: Option<&(bool, Vec<Vec<usize>>)>) -> Result<Value, String> {
     let (a, b) = (&ops[0], ops.get(1));
     if spec.kind == any_measure::Kind::Enc {
         let (Some(pa), Some(pb)) = (a.polys(), b.and_then(AnyOperand::polys)) else {
@@ -3057,7 +3094,24 @@ fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], reg
             return Err(format!("form not run: {form} on angled shapes with a shape of the inner layer not inside the outer layer"));
         }
     }
-    let found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    let mut found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    // CONNECTED: pairs whose two polygons are on one net; NOT CONNECTED: on two. As on orthogonal shapes, a pair of
+    // one edge with itself (abutting shapes, a point touch) is not run.
+    if let Some((same, nets)) = conn {
+        let net = |(l, k): (u8, usize)| nets.get(usize::from(l)).or(nets.first()).and_then(|n| n.get(k)).copied();
+        let mut kept = Vec::new();
+        for f in found {
+            let (n1, n2) = (net(f.p1), net(f.p2));
+            if f.value == 0 && (f.e1 == f.e2 || f.e1 == (f.e2.1, f.e2.0) || n1.is_none() || n2.is_none()) {
+                return Err(format!("form not run: {form} CONNECTED on abutting or point-touching shapes"));
+            }
+            let (Some(n1), Some(n2)) = (n1, n2) else { return Err(format!("form not run: {form} CONNECTED on a pair without its polygons")) };
+            if (n1 == n2) == *same {
+                kept.push(f);
+            }
+        }
+        found = kept;
+    }
     if !region {
         return Ok(Value::Results(Rc::new(
             found
@@ -4329,6 +4383,21 @@ mod tests {
         assert!(r[2].1.as_deref().unwrap_or("").contains("C holding angled shapes in the connectivity"), "{r:?}");
     }
 
+    /// Rule (as on orthogonal shapes): EXT ... CONNECTED keeps the pairs whose two polygons are on one net, NOT
+    /// CONNECTED those on two; at any angle. Three 45-degree bars 70.7 units apart, the first two joined by C.
+    #[test]
+    fn connected_on_angled_shapes() {
+        let deck = "LAYER A 1\nLAYER C 2\nCONNECT A C\nR1 { EXT A < 0.08 CONNECTED }\nR2 { EXT A < 0.08 NOT CONNECTED }\n\
+                    R3 { EXT A < 0.08 }\nR4 { EXT A < 0.08 OPPOSITE REGION NOT CONNECTED }\n";
+        let bar = |x: i32| vec![(x, 0), (x + 100, 0), (x + 600, 500), (x + 500, 500)];
+        let shapes = vec![((1, 0), bar(0)), ((1, 0), bar(200)), ((1, 0), bar(400)), ((2, 0), rect(50, 10, 260, 30))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..3], [Some(1), Some(1), Some(2)], "{r:?}");
+        assert_eq!(r[3].1, None, "{r:?}");
+        assert_eq!(r[3].2, 1, "{r:?}");
+    }
+
     /// Rule (as on orthogonal shapes): NET AREA RATIO reads a layer with angled shapes by its exact area. P holds
     /// two diamonds (areas 20000 and 5000 units, 0.02 and 0.005 um2), each over one 20 x 20 gate of G: ratios 50
     /// and 12.5; with P as the gate layer, 0.02 and 0.08. S, the angled polygons a NET AREA RATIO keeps, keeps
@@ -5178,7 +5247,7 @@ mod tests {
         assert!(why("R8").contains("REGION of a touching pair"), "{got:?}");
         assert!(why("R11").contains("run past each other"), "{got:?}");
         assert!(why("R13").contains("not inside the outer layer"), "{got:?}");
-        assert!(why("R14").contains("CONNECTED on angled shapes"), "{got:?}");
+        assert!(why("R14").contains("A not in the connectivity"), "{got:?}");
         assert!(why("R20").contains("with an edge layer"), "{got:?}");
     }
 
