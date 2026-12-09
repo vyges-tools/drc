@@ -25,6 +25,7 @@ extern crate self as vyges_drc;
 pub use vyges_layout as layout;
 
 pub mod angled;
+pub(crate) mod any_measure;
 pub mod cluster;
 /// The rule-deck reader, from the shared vyges-loom foundation.
 pub use vyges_loom::deck;

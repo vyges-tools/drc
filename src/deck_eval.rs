@@ -40,6 +40,9 @@
 //!   Where the kernel would have to round (two edges crossing between grid points) or a drawn polygon crosses
 //!   itself (its reading would depend on a fill rule), the rule is NOT RUN with that reason. A result with no
 //!   angled edge left is an ordinary rectilinear layer again.
+//! - Angled `EXT|INT|ENC`: Euclidean edge pairs at any angle, decided exactly ([`crate::any_measure`]). On angled
+//!   layers one-layer INT is Euclidean (corner-to-corner pairs across the inside included, the reference's
+//!   default metric); on orthogonal layers it stays the square-across width it was proven with.
 //! - Angled `A INTERACT B`: a polygon of A interacts when it has area in common with B or a boundary run of
 //!   positive length on B's boundary; a single point in common (a vertex on an edge, or two vertices) counts
 //!   only with `SINGULAR ALSO`, as a corner point does on rectilinear shapes.
@@ -49,6 +52,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
+use crate::any_measure;
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
 use crate::layout::boolean_any::{self as ba, Polygon};
@@ -92,6 +96,7 @@ pub const FORMS: &[&str] = &[
     "AREA L cmp n [cmp n] (any angle)",
     "L [NOT] COIN EDGE L, L [NOT] TOUCH EDGE L, L [NOT] INSIDE EDGE L, L [NOT] OUTSIDE EDGE L (any angle)",
     "ANGLE L cmp n [cmp n] with n 0, 45 or 90 (any angle; exact)",
+    "EXT L [L] < n, INT L < n, [L] ENC L [L] < n [ABUT < a] [SINGULAR] [OPPOSITE] [REGION] (any angle; Euclidean, exact; REGION where exact and on the grid; ENC with every inner shape inside)",
 ];
 
 /// What an expression evaluates to.
@@ -1679,11 +1684,14 @@ impl Ctx<'_> {
                 // ABUT < a with 0 < a <= 90: on orthogonal shapes two touching edges meet at 0 or 90 degrees only,
                 // so every such limit keeps the pairs ABUT < 90 keeps (the decks write ABUT < 89 to waive the 89 to
                 // 90 degree pairs of angled shapes)
+                let mut abut_lim: Option<f64> = None;
                 for o in opts.iter_mut() {
-                    if o.strip_prefix("ABUT < ").and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v > 0.0 && v <= 90.0) {
+                    if let Some(v) = o.strip_prefix("ABUT < ").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && *v <= 90.0) {
+                        abut_lim = Some(v);
                         *o = "ABUT < 90".into();
                     }
                 }
+                let angled_opt = opts.iter().any(|o| o.starts_with("ANGLED"));
                 let want = ["ABUT < 90", "SINGULAR"];
                 // ABUT < 90 (every option set run here) takes in abutting edges, angle 0: two layers touching
                 // along an edge (EXT); a shape on the boundary of the one around it (ENC) `within` reports
@@ -1740,6 +1748,42 @@ impl Ctx<'_> {
                     }
                 }
                 let d = self.um(nums[0]);
+                // angled shapes or angled edges: the any-angle measurement (exact), in the option sets it has a
+                // reading for
+                if let Some(vals) = self.angled_values(&ops)? {
+                    let kind = if form.contains("ENC") {
+                        any_measure::Kind::Enc
+                    } else if form.starts_with("INT") {
+                        any_measure::Kind::Int
+                    } else {
+                        any_measure::Kind::Ext
+                    };
+                    let not_here = |what: &str| Err(format!("form not run: {form} {what} on angled shapes"));
+                    if range {
+                        return not_here("with a range");
+                    }
+                    if conn_opt.is_some() {
+                        return not_here("with CONNECTED");
+                    }
+                    if angled_opt {
+                        return not_here("with ANGLED");
+                    }
+                    if kind == any_measure::Kind::Int && vals.len() == 2 {
+                        return not_here("on two layers");
+                    }
+                    let operands: Vec<AnyOperand> = vals
+                        .into_iter()
+                        .map(|v| match v {
+                            Value::Edges(e) | Value::AngledEdges(e) => Ok(AnyOperand::Edges(e.iter().map(|x| (x.a, x.b)).collect())),
+                            v => as_polygons(v).map(AnyOperand::Polys),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    if kind == any_measure::Kind::Enc && operands.iter().any(|o| matches!(o, AnyOperand::Edges(_))) {
+                        return not_here("with an edge layer");
+                    }
+                    let spec = any_measure::Spec { kind, d, abut: abut.then_some(abut_lim.unwrap_or(90.0)), singular, opposite };
+                    return any_angle_check(&form, &spec, &operands, region);
+                }
                 let a = self.poly(ops[0])?;
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
                 // edge-pair measurement never reports. ENC's `within` already counts a corner point.
@@ -2703,6 +2747,79 @@ fn angle_holds(e: &Edge, cmp: &str, n: f64) -> Option<bool> {
 /// The end of the reason a form with no any-angle reading gives (the form is added after it).
 const ANGLED_FORM: &str = "in a form not run on angled shapes";
 
+/// An operand of the any-angle measurement as the evaluator holds it.
+enum AnyOperand {
+    Polys(Rc<Vec<Polygon>>),
+    Edges(Vec<((i32, i32), (i32, i32))>),
+}
+
+impl AnyOperand {
+    fn view(&self) -> any_measure::Operand<'_> {
+        match self {
+            AnyOperand::Polys(p) => any_measure::Operand::Polys(p),
+            AnyOperand::Edges(e) => any_measure::Operand::Edges(e),
+        }
+    }
+    fn polys(&self) -> Option<&[Polygon]> {
+        match self {
+            AnyOperand::Polys(p) => Some(p),
+            AnyOperand::Edges(_) => None,
+        }
+    }
+}
+
+/// EXT / INT / ENC on operands holding angled shapes or angled edges ([`any_measure`]): the measured pairs, or
+/// with REGION the union of their exact regions. ENC runs only on polygon layers where every shape of the inner
+/// layer lies inside the outer one (a shape crossing the enclosing layer has no settled reading here, as with
+/// REGION on orthogonal shapes). A REGION pair whose region holds material of the measured polygon layers (EXT: a
+/// shape between the two edges; INT: a gap; ENC: anything but the band between the two layers) is left out, as
+/// the orthogonal measurement leaves such a pair out; an edge layer carries no material to check.
+fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool) -> Result<Value, String> {
+    let (a, b) = (&ops[0], ops.get(1));
+    if spec.kind == any_measure::Kind::Enc {
+        let (Some(pa), Some(pb)) = (a.polys(), b.and_then(AnyOperand::polys)) else {
+            return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
+        };
+        if !ba::boolean_polygons(pa, pb, Op::Not).map_err(refused)?.is_empty() {
+            return Err(format!("form not run: {form} on angled shapes with a shape of the inner layer not inside the outer layer"));
+        }
+    }
+    let found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    if !region {
+        return Ok(Value::Results(Rc::new(
+            found
+                .iter()
+                .map(|f| Marker::Edges { a: [f.e1.0 .0, f.e1.0 .1, f.e1.1 .0, f.e1.1 .1], b: [f.e2.0 .0, f.e2.0 .1, f.e2.1 .0, f.e2.1 .1], value: f.value })
+                .collect(),
+        )));
+    }
+    // the material a region may not hold (EXT), or must lie in (INT, the outer layer of ENC)
+    let pa = a.polys().unwrap_or(&[]);
+    let pb = b.and_then(AnyOperand::polys).unwrap_or(&[]);
+    let all: Vec<Polygon> = ba::boolean_polygons(pa, pb, Op::Or).map_err(refused)?;
+    let mut quads: Vec<Vec<(i32, i32)>> = Vec::new();
+    for f in &found {
+        let q = any_measure::region_quad(f, spec.opposite)?;
+        let qp = [Polygon { hull: q.clone(), holes: Vec::new() }];
+        let held = match spec.kind {
+            any_measure::Kind::Ext => ba::boolean_polygons(&qp, &all, Op::And),
+            any_measure::Kind::Int if a.polys().is_some() => ba::boolean_polygons(&qp, &all, Op::Not),
+            any_measure::Kind::Int => Ok(Vec::new()),
+            // the band between the inner shape's outside and the outer shape's inside
+            any_measure::Kind::Enc => match ba::boolean_polygons(&qp, pb, Op::Not) {
+                Ok(o) if o.is_empty() => ba::boolean_polygons(&qp, pa, Op::And),
+                r => r,
+            },
+        }
+        .map_err(refused)?;
+        if held.is_empty() {
+            quads.push(q);
+        }
+    }
+    let merged = ba::boolean_any(&quads, &[], Op::Or).map_err(refused)?;
+    Ok(angled_value(merged))
+}
+
 /// A value as a rectilinear polygon layer; an angled layer whose shapes are all rectilinear is one, any other
 /// is NOT RUN here (the form has no any-angle reading yet).
 fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
@@ -3432,7 +3549,7 @@ mod tests {
         assert_eq!(d.get(&(1, 0)).map(|v| v[0].clone()), Some(pts), "{d:?}");
         let dir = std::env::temp_dir().join(format!("deck-eval-angled-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { INT A < 0.05 }\n").unwrap();
+        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { HOLES A }\n").unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
         let r = run(&st, &d, &Texts::new(), 1000.0, &[]).0;
         assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
@@ -4450,7 +4567,7 @@ mod tests {
     /// count and the point.
     #[test]
     fn angled_polygons_make_the_rule_not_run() {
-        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { INT A < 0.001 }\nRB { AREA B < 1 }\nRE { COPY E }\n";
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { HOLES A }\nRB { AREA B < 1 }\nRE { COPY E }\n";
         let shapes = vec![
             ((1, 0), vec![(0, 0), (100, 0), (0, 100)]),
             ((2, 0), rect(0, 0, 10, 10)),
@@ -4526,15 +4643,59 @@ mod tests {
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(
             ran,
-            [("R1", 4), ("R2", 0), ("R3", 4), ("R5", 1), ("R6", 4), ("R7", 1), ("R8", 3), ("R9", 2), ("R10", 2), ("R11", 2), ("R12", 0), ("R15", 1)],
+            [("R1", 4), ("R2", 0), ("R3", 4), ("R5", 1), ("R6", 4), ("R7", 1), ("R8", 3), ("R9", 2), ("R10", 2), ("R11", 2), ("R12", 0), ("R14", 0), ("R15", 1)],
             "{got:?}"
         );
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R4").contains("exact at 0, 45 and 90 only"), "{got:?}");
         // F's edge x + 3y = 1003 crosses G's right side x = 1002 at y = 1/3
         assert!(why("R13").contains("off-grid intersection at (3006/3, 1/3)"), "{got:?}");
-        // an angled edge layer in a form with no any-angle reading is not run
-        assert!(!why("R14").is_empty(), "{got:?}");
+        // an angled edge layer is measured at any angle: the diamond's edges face away from each other
+        assert!(why("R14").is_empty(), "{got:?}");
+    }
+
+    /// Rule (interpretation, see `any_measure`): EXT / INT / ENC run on angled shapes with a Euclidean measurement
+    /// decided exactly. A and the second A bar are two parallel 45-degree bars 170 / sqrt(2) = 120.2 apart;
+    /// D is a diamond 500 sqrt(2) = 707.1 across; T a triangle with two 45-degree corners; P a diamond inside
+    /// the larger diamond Q by 50 / sqrt(2) = 35.4; X a box crossing Q. With REGION the area between a pair is
+    /// output where it is exact with its vertices on the grid; a touching pair, a pair whose edges run past
+    /// each other (outside OPPOSITE), and a vertex off the grid are not run by name. The four OPPOSITE bands
+    /// around P meet at points only: four polygons. E45, the 45-degree edges of A, is an edge layer measured with
+    /// the solid on the left of each edge, as the decks' `EXT (ANGLE M1 == 45) M1` and `INT (ANGLE M1 == 45)`:
+    /// each bar is 135 sqrt(2) = 190.9 wide, two bars give two width regions.
+    #[test]
+    fn angled_ext_int_enc() {
+        let deck = "LAYER A 1\nLAYER D 2\nLAYER T 3\nLAYER P 4\nLAYER Q 5\nLAYER X 6\nLAYER N 7\n\
+                    R1 { EXT A < 0.121 ABUT < 89 SINGULAR REGION }\nR2 { EXT A < 0.120 ABUT < 90 SINGULAR REGION }\n\
+                    R3 { (EXT A < 0.121 ABUT < 90 SINGULAR REGION) NOT INSIDE N }\nR4 { INT D < 0.708 ABUT < 90 SINGULAR REGION }\n\
+                    R5 { INT D < 0.707 ABUT < 90 SINGULAR REGION }\nR6 { INT T < 0.01 ABUT < 90 SINGULAR }\nR7 { INT T < 0.01 ABUT < 45 SINGULAR }\n\
+                    R8 { INT T < 0.01 ABUT < 90 SINGULAR REGION }\nR9 { ENC P Q < 0.036 ABUT < 90 SINGULAR }\nR10 { ENC P Q < 0.035 ABUT < 90 SINGULAR }\n\
+                    R11 { ENC P Q < 0.036 ABUT < 90 SINGULAR REGION }\nR12 { ENC P Q < 0.036 ABUT < 90 OPPOSITE REGION }\n\
+                    R13 { ENC X Q < 0.036 ABUT < 90 SINGULAR }\nR14 { EXT A < 0.121 ABUT < 90 CONNECTED REGION }\nR15 { EXT A < 0.121 }\n\
+                    E45 = ANGLE A == 45\nR16 { (EXT E45 A < 0.121 REGION) NOT INSIDE N }\nR17 { EXT E45 A < 0.120 REGION }\n\
+                    R18 { INT E45 < 0.191 REGION }\nR19 { INT E45 < 0.190 REGION }\nR20 { ENC E45 D < 0.1 ABUT < 90 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(5000, 5000), (4865, 5135), (6865, 7135), (7000, 7000)]),
+            ((1, 0), vec![(4780, 5220), (4645, 5355), (6645, 7355), (6780, 7220)]),
+            ((2, 0), vec![(20000, 19500), (20500, 20000), (20000, 20500), (19500, 20000)]),
+            ((3, 0), vec![(30000, 0), (31000, 0), (31000, 1000)]),
+            ((4, 0), vec![(40000, 40100), (40100, 40000), (40200, 40100), (40100, 40200)]),
+            ((5, 0), vec![(39950, 40100), (40100, 39950), (40250, 40100), (40100, 40250)]),
+            ((6, 0), rect(40200, 40000, 40400, 40050)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(
+            ran,
+            [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1), ("R5", 0), ("R6", 2), ("R7", 0), ("R9", 4), ("R10", 0), ("R12", 4), ("R15", 1), ("R16", 1), ("R17", 0), ("R18", 2), ("R19", 0)],
+            "{got:?}"
+        );
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R8").contains("REGION of a touching pair"), "{got:?}");
+        assert!(why("R11").contains("run past each other"), "{got:?}");
+        assert!(why("R13").contains("not inside the outer layer"), "{got:?}");
+        assert!(why("R14").contains("CONNECTED on angled shapes"), "{got:?}");
+        assert!(why("R20").contains("with an edge layer"), "{got:?}");
     }
 
     /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)

@@ -184,7 +184,7 @@ dependencies = [
 [[package]]
 name = "vyges-geom"
 version = "0.1.56"
-source = "git+https://github.com/vyges-tools/geom?branch=deck-tvf#460604c41cea8634ce7b83462c35389359d5f5d3"
+source = "git+https://github.com/vyges-tools/geom?branch=deck-tvf#a863bbc98dc0ab9a634f6ed27e6ce520784e8013"
 
 [[package]]
 name = "vyges-layout"
