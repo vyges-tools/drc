@@ -774,7 +774,9 @@ fn deck_scan(args: &[String]) {
     });
     let (stmts, problems) = vyges_drc::deck::statements(&lines);
     // the problems read_deck reports: the script runs', the statements', and undefined names
+    // (with encrypted blocks, a name the readable text never defines may be defined in one: counted apart)
     let undefined = vyges_drc::deck::undefined(&stmts, &vyges_drc::deck::symbols(&stmts));
+    let (undefined, hidden) = if un.encrypted.is_empty() { (undefined, Vec::new()) } else { (Vec::new(), undefined) };
     let problems = [un.script_problems.clone(), problems, undefined].concat();
     let mut macros = 0;
     let mut heads: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -821,6 +823,7 @@ fn deck_scan(args: &[String]) {
     }
     if !un.encrypted.is_empty() {
         println!("encrypted blocks (not readable, not read): {}", un.encrypted.len());
+        println!("names the readable text never defines (may be defined in an encrypted block): {}", hidden.len());
     }
     for u in &un.unclosed {
         println!("unclosed: {u}");

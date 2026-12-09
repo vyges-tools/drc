@@ -198,7 +198,7 @@ dependencies = [
 [[package]]
 name = "vyges-loom"
 version = "0.1.56"
-source = "git+https://github.com/vyges-tools/loom?branch=deck-tvf#1df3b53f2a0eafa973e8a8ff4d9ef5bc9832458b"
+source = "git+https://github.com/vyges-tools/loom?branch=deck-tvf#22c5e37ad8b261833d898865aa8cea7500598af5"
 dependencies = [
  "regex",
 ]
