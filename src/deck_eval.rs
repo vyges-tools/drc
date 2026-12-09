@@ -1076,6 +1076,16 @@ impl Ctx<'_> {
                 let neg = form.starts_with("L NOT");
                 Ok(Value::Edges(Rc::new(a.iter().flat_map(|e| edge_parts_by_sides(e, &b, inside, neg)).collect())))
             }
+            // TOUCH EDGE: the whole edges of A coinciding with an edge of B over a run of positive length (COIN EDGE
+            // gives only the coincident part); NOT TOUCH EDGE the other edges of A. As for COIN EDGE, a point
+            // contact (an edge ending on B's side, a corner) is not a coincidence.
+            "L TOUCH EDGE L" | "L NOT TOUCH EDGE L" => {
+                let (a, be) = (self.edges(ops[0])?, self.edges(ops[1])?);
+                let want = form == "L TOUCH EDGE L";
+                let kept: Vec<Edge> =
+                    a.iter().filter(|e| edges_and(std::slice::from_ref(*e), &be).is_empty() != want).copied().collect();
+                Ok(Value::Edges(Rc::new(kept)))
+            }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
@@ -1846,6 +1856,23 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         // R7: the outside rectangle lies outside A
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(0), Some(1), Some(0), Some(0)], "{r:?}");
+    }
+
+    /// Rule (interpretation, as COIN EDGE reads coincidence): TOUCH EDGE keeps the whole edges of A that coincide
+    /// with an edge of B over a run of positive length; NOT TOUCH EDGE the rest. A butts B along its right side
+    /// over half its height: the right edge (100 long) is kept whole; A's top edge ends on B's side, a point
+    /// contact, and is not kept; C meets B at a corner only.
+    #[test]
+    fn touch_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { A TOUCH EDGE B }\nR2 { LENGTH (A TOUCH EDGE B) == 0.1 }\nR3 { A NOT TOUCH EDGE B }\nR4 { C TOUCH EDGE B }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(100, 50, 200, 150)),
+            ((3, 0), rect(200, 150, 300, 250)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(3), Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
