@@ -3075,6 +3075,13 @@ impl Ctx<'_> {
             {
                 Ok(Value::Results(Rc::new(Vec::new())))
             }
+            // ENC/EXT/INT with an operand in brackets (the output: the measured parts of its edges), where that operand
+            // has no edges: no part is measured under any reading
+            f if (f.starts_with("ENC [..] ") || f.starts_with("EXT [..] ") || f.starts_with("INT [..] "))
+                && its.iter().find(|i| matches!(i, Item::Bracket(_))).is_some_and(|b| self.edges(b).is_ok_and(|e| e.is_empty())) =>
+            {
+                Ok(Value::Edges(Rc::new(Vec::new())))
+            }
             _ => Err(format!("form not run: {form}")),
         }
     }
@@ -5356,6 +5363,24 @@ mod tests {
         assert_eq!(ran, [("R1", 1), ("R2", 3)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R3").contains("inner edge outside"), "{got:?}");
+    }
+
+    /// Rule (CT_EN_2b `X = RECTANGLE ENC (CT INTERACT AA) AA ...`, `A = ENC [X] AA < 0.03 OPPOSITE`, `D2 = INT A < 0.01
+    /// ABUT==90 INTERSECTING ONLY REGION`): the bracketed operand's measured edge parts are the output, so with that
+    /// operand empty (no contact in AA) the output is empty and so is everything built on it; with edges it stays
+    /// not run.
+    #[test]
+    fn bracket_output_of_an_empty_operand() {
+        let deck = "LAYER C 1\nLAYER A 2\n\
+                    R1 { X = RECTANGLE ENC (C INTERACT A) A ABUT<90 OUTSIDE ALSO GOOD 0.015 OPPOSITE 0.03 OPPOSITE 0.015 OPPOSITE 0.03 OPPOSITE\n\
+                    Y = ENC [X] A < 0.03 OPPOSITE\nINT Y < 0.01 ABUT==90 INTERSECTING ONLY REGION }\n\
+                    R2 { ENC [A] A < 0.03 OPPOSITE }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 1000))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R2").contains("ENC [..]"), "{got:?}");
     }
 
     #[test]
