@@ -2399,6 +2399,53 @@ impl Ctx<'_> {
                 let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| (is_rectangle(ts) && size(ts) == (s, t)) == want))
             }
+            // RECTANGLE L c1 a BY c2 b with comparisons (not ==): the first constraint on the shorter side and the
+            // second on the longer, or the first across x and the second along y, or either orientation. The
+            // first and third agree when both are lower bounds or both upper bounds; any rectangle on which the
+            // readings differ is not run.
+            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && f.contains(" BY ")
+                && !f.contains("==") && f.split(' ').filter(|w| ["<", "<=", ">", ">="].contains(w)).count() == 2
+                && nums.len() == 2 && !f.contains("ORTHOGONAL") && !f.contains("ASPECT") =>
+            {
+                if self.angled_operands(&ops[..1])?.is_some() {
+                    return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
+                }
+                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">="].contains(w)).collect();
+                let (c1, c2) = (cmps[0], cmps[1]);
+                let (l1, l2) = (self.um(nums[0]), self.um(nums[1]));
+                let a = self.poly(ops[0])?;
+                let meets = |x: i64, y: i64| compare(x, c1, l1) && compare(y, c2, l2);
+                let mut unsettled = false;
+                let mut hits = Vec::new();
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    if !is_rectangle(&ts) {
+                        hits.push(false);
+                        continue;
+                    }
+                    let bb = bbox_of(&ts).expect("a polygon has a tile");
+                    let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
+                    let short_long = meets(w.min(h), w.max(h));
+                    let xy = meets(w, h);
+                    let either = meets(w, h) || meets(h, w);
+                    if short_long != xy || short_long != either {
+                        unsettled = true;
+                    }
+                    hits.push(short_long);
+                }
+                if unsettled {
+                    return Err(format!("form not run: {f} with a rectangle on which the side readings differ (which side the first constraint names is not settled)"));
+                }
+                let want = !f.starts_with("NOT");
+                poly(select(&a, |ts| {
+                    let hit = is_rectangle(ts) && {
+                        let bb = bbox_of(ts).expect("a polygon has a tile");
+                        let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
+                        meets(w.min(h), w.max(h))
+                    };
+                    hit == want
+                }))
+            }
             // WITH WIDTH (reading D3, mp-signoff-scope): `> w` is the wide PART of the union, an opening by a w
             // square (a strip exactly w wide is not wider); in whole DB units `>= w` is the opening by w - 1. The
             // narrow side is the rest of the union: `<= w` = union NOT (> w), `< w` = union NOT (>= w). Either
@@ -5210,6 +5257,23 @@ mod tests {
         let r = go(deck, &shapes[..2]);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1)], "orthogonal only: {r:?}");
+    }
+
+    /// Rule: NOT RECTANGLE L >= a BY >= b keeps every shape that is not a rectangle at least a by b. The side
+    /// readings (shorter/longer, x/y, either orientation) agree on a 2 x 5 rectangle standing up (kept out), a 1 x 5
+    /// (kept) and an L (kept); a 5 x 3 lying down splits them (x/y says no) and is not run.
+    #[test]
+    fn not_rectangle_lower_bounds() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { NOT RECTANGLE A >= 2 BY >= 4.5 }\nR2 { NOT RECTANGLE B >= 2 BY >= 4.5 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 2000, 5000)),
+            ((1, 0), rect(10000, 0, 11000, 5000)),
+            ((1, 0), vec![(20000, 0), (30000, 0), (30000, 5000), (25000, 5000), (25000, 10000), (20000, 10000)]),
+            ((2, 0), rect(0, 0, 5000, 3000)),
+        ];
+        let r = go(deck, &shapes);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 2), "{r:?}");
+        assert!(r[1].1.as_deref().unwrap_or("").contains("side readings differ"), "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
