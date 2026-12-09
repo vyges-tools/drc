@@ -708,8 +708,11 @@ impl Ctx<'_> {
             (Some(n), Some(b)) if n == "NOT" && sel.contains(&b.as_str()) => true,
             _ => false,
         };
-        let Some(x) = word(0).and(if let Some(Tok::Word(w)) = toks.first() { Some(w.clone()) } else { None }) else { return Ok(None) };
-        if !op_ok {
+        // NET AREA RATIO X ...: whole polygons of its first layer, X
+        let nar = word(0).as_deref() == Some("NET") && word(1).as_deref() == Some("AREA") && word(2).as_deref() == Some("RATIO");
+        let first = if nar { 3 } else { 0 };
+        let Some(x) = (if let Some(Tok::Word(w)) = toks.get(first) { Some(w.clone()) } else { None }) else { return Ok(None) };
+        if !op_ok && !nar {
             return Ok(None);
         }
         let Some((xm, _, xnet, xof)) = nets.layers.get(&x) else { return Ok(None) };
@@ -3413,14 +3416,17 @@ mod tests {
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
     }
 
-    /// Rule: a layer selecting whole polygons of a connected layer (`X NOT INTERACT Y`) keeps their nets, so
-    /// NET AREA RATIO can use it as its gate layer.
+    /// Rule: a layer selecting whole polygons of a connected layer (`X NOT INTERACT Y`, or NET AREA RATIO X ...,
+    /// whose output is polygons of X) keeps their nets, so NET AREA RATIO can use it as a listed layer.
     #[test]
     fn selections_keep_nets() {
-        let deck = "LAYER M 1\nLAYER P 2\nLAYER Y 3\nCONNECT M P\nG = M NOT INTERACT Y\nR1 { NET AREA RATIO P G > 0 }\n";
+        let deck = "LAYER M 1\nLAYER P 2\nLAYER Y 3\nCONNECT M P\nG = M NOT INTERACT Y\nR1 { NET AREA RATIO P G > 0 }\n\
+                    H = NET AREA RATIO M G > 0\nR2 { NET AREA RATIO P H > 0 }\n";
         let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(10, 10, 60, 60)), ((1, 0), rect(500, 0, 600, 100)), ((3, 0), rect(550, 0, 560, 10))];
         let r = go(deck, &shapes);
         assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        // R2: H is the M polygon on the net with G, and keeps that net
+        assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
     }
 
     /// Rule: STAMP A BY B is A's polygons, each taking the net of the B polygons it overlaps (B's nets are not
