@@ -865,6 +865,32 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        // deck arithmetic on constants (`< 3 - 0.001`): a number, an operator, a number fold to one number, left
+        // to right, `*` and `/` before `+` and `-`. A sign after a keyword (`BY - 0.01`) has no number before it.
+        if its.windows(3).any(|w| self.num(&w[0]).is_some() && matches!(&w[1], Item::Sym(o) if ["+", "-", "*", "/"].contains(&o.as_str())) && self.num(&w[2]).is_some()) {
+            let mut v: Vec<Item> = its.to_vec();
+            for ops in [["*", "/"], ["+", "-"]] {
+                let mut i = 0;
+                while i + 2 < v.len() {
+                    if let (Some(a), Item::Sym(o), Some(b)) = (self.num(&v[i]), &v[i + 1], self.num(&v[i + 2])) {
+                        if ops.contains(&o.as_str()) {
+                            let r = match o.as_str() {
+                                "*" => a * b,
+                                "/" if b != 0.0 => a / b,
+                                "/" => return Err("form not run: division by zero in deck arithmetic".into()),
+                                "+" => a + b,
+                                _ => a - b,
+                            };
+                            // to a part in 1e9: 3 - 0.001 is 2.999, not its binary neighbour
+                            v.splice(i..i + 3, [Item::Num((r * 1e9).round() / 1e9)]);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            return self.expr(&v);
+        }
         // `a INT b ...` is the infix spelling of `INT a b ...`
         if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
             if w.len() == 1 && w[0] == "INT" {
@@ -2648,6 +2674,19 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(2), Some(3), Some(1), Some(1)], "{r:?}");
+    }
+
+    /// Rule: deck arithmetic on constants folds before the check (`< 0.1 - 0.001` is `< 0.099`), products
+    /// first; a sign after BY stays a sign. A 99-wide bar is under 0.1 but not under 0.099.
+    #[test]
+    fn deck_arithmetic() {
+        let deck = "LAYER A 1\nR1 { INT A < 0.1 - 0.001 ABUT < 90 SINGULAR }\nR2 { INT A < 0.1 ABUT < 90 SINGULAR }\n\
+                    R3 { INT A < 0.05 * 2 + 0.0005 ABUT < 90 SINGULAR }\nR4 { AREA (SIZE A BY - 0.01) < 0.0158 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 99, 200))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R4: 79 x 180 = 0.01422 < 0.0158
+        assert_eq!(c, [Some(0), Some(1), Some(1), Some(1)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
