@@ -28,7 +28,8 @@
 //! measures through). On orthogonal shapes the pairs found agree with the rectilinear measurement in
 //! whether a rule fires (an oracle test in `deck_eval`).
 
-use crate::layout::boolean_any::Polygon;
+use crate::layout::boolean::Op;
+use crate::layout::boolean_any::{self as ba, Polygon};
 use crate::layout::seg::{self, Crossing, Pt};
 
 /// Which measurement.
@@ -386,6 +387,68 @@ fn covers(ps: &[Polygon], m: (f64, f64)) -> bool {
     w > 0
 }
 
+/// ENC with inner shapes not inside the outer layer: where the inner layer meets the outside of the outer
+/// layer, one meeting per connected piece of the two closed sets (an overlap, an inner edge lying on an outer
+/// edge, a point), as the orthogonal path reports them (zero-distance results). Each meeting as its bounding
+/// box (lower left, upper right).
+pub(crate) fn outside_meetings(pa: &[Polygon], pb: &[Polygon]) -> Result<Vec<(Pt, Pt)>, ba::Refusal> {
+    let mut objs: Vec<Vec<(Pt, Pt)>> = Vec::new();
+    for p in ba::boolean_polygons(pa, pb, Op::Not)? {
+        objs.push(rings(std::slice::from_ref(&p)).flat_map(|r| r.windows(2).map(|w| (w[0], w[1]))).collect());
+    }
+    for ra in rings(pa) {
+        for ea in ra.windows(2) {
+            for rb in rings(pb) {
+                for eb in rb.windows(2) {
+                    match seg::intersection((ea[0], ea[1]), (eb[0], eb[1])) {
+                        Crossing::Overlap(p, q) => objs.push(vec![(p, q)]),
+                        Crossing::Point(r) => {
+                            if let Some(q) = r.on_grid() {
+                                objs.push(vec![(q, q)]);
+                            }
+                        }
+                        Crossing::None => {}
+                    }
+                }
+            }
+        }
+    }
+    let bx = |o: &[(Pt, Pt)]| {
+        o.iter().fold(((i32::MAX, i32::MAX), (i32::MIN, i32::MIN)), |(lo, hi), (a, b)| {
+            ((lo.0.min(a.0).min(b.0), lo.1.min(a.1).min(b.1)), (hi.0.max(a.0).max(b.0), hi.1.max(a.1).max(b.1)))
+        })
+    };
+    let boxes: Vec<(Pt, Pt)> = objs.iter().map(|o| bx(o)).collect();
+    let mut parent: Vec<usize> = (0..objs.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for i in 0..objs.len() {
+        for j in i + 1..objs.len() {
+            let (a, b) = (boxes[i], boxes[j]);
+            if a.0 .0 > b.1 .0 || b.0 .0 > a.1 .0 || a.0 .1 > b.1 .1 || b.0 .1 > a.1 .1 || find(&mut parent, i) == find(&mut parent, j) {
+                continue;
+            }
+            let meet = objs[i].iter().any(|s| objs[j].iter().any(|t| !matches!(seg::intersection(*s, *t), Crossing::None)));
+            if meet {
+                let (x, y) = (find(&mut parent, i), find(&mut parent, j));
+                parent[x] = y;
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, (Pt, Pt)> = std::collections::BTreeMap::new();
+    for (i, b) in boxes.iter().enumerate() {
+        let r = find(&mut parent, i);
+        let g = groups.entry(r).or_insert(*b);
+        *g = ((g.0 .0.min(b.0 .0), g.0 .1.min(b.0 .1)), (g.1 .0.max(b.1 .0), g.1 .1.max(b.1 .1)));
+    }
+    Ok(groups.into_values().collect())
+}
+
 /// Stage 4: points where two different polygons meet vertex to vertex with no pair kept there.
 fn singular_points(edges: &[Sided], kept: &[Found], two: bool) -> Vec<Found> {
     use std::collections::BTreeSet;
@@ -583,8 +646,6 @@ mod tests {
 #[cfg(test)]
 mod oracle {
     use super::*;
-    use crate::layout::boolean::Op;
-    use crate::layout::boolean_any as ba;
     use crate::mask_rules::{corner_touches, ext_pairs, narrow, within, Merged};
 
     fn rnd(x: &mut u64, n: i32) -> i32 {
@@ -603,6 +664,27 @@ mod oracle {
                 vec![(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
             })
             .collect()
+    }
+
+    /// Rule (as the orthogonal ENC reports it): each connected piece where the inner layer meets the outside of
+    /// the outer layer is one meeting: a crossing shape (its outside part and the points where it crosses), a
+    /// shape lying on the outer layer's edge from inside, a shape touching it at a point from inside, a shape
+    /// wholly outside. A shape strictly inside meets nothing.
+    #[test]
+    fn meetings_with_the_outside() {
+        let outer = [Polygon { hull: vec![(0, 0), (1000, 0), (1000, 1000), (0, 1000), (0, 0)], holes: Vec::new() }];
+        let tri = |p: Vec<Pt>| Polygon { hull: p, holes: Vec::new() };
+        let inner = [
+            tri(vec![(900, 400), (1100, 500), (900, 600), (900, 400)]), // crosses the right edge
+            tri(vec![(0, 100), (100, 200), (0, 300), (0, 100)]),       // lies on the left edge
+            tri(vec![(500, 0), (600, 100), (400, 100), (500, 0)]),     // a point on the bottom edge
+            tri(vec![(500, 500), (600, 600), (400, 600), (500, 500)]), // strictly inside
+            tri(vec![(2000, 0), (2100, 100), (1900, 100), (2000, 0)]), // wholly outside
+        ];
+        let mut m = outside_meetings(&inner, &outer).unwrap();
+        m.sort_unstable();
+        // the crossing shape's meeting is its part outside (with the crossing points on the edge)
+        assert_eq!(m, [((0, 100), (0, 300)), ((500, 0), (500, 0)), ((1000, 450), (1100, 550)), ((1900, 0), (2100, 100))], "{m:?}");
     }
 
     /// Rule (oracle): on orthogonal shapes the any-angle EXT (one layer, ABUT < 90 SINGULAR) fires exactly

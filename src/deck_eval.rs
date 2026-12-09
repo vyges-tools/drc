@@ -3086,15 +3086,30 @@ impl AnyOperand {
 /// the orthogonal measurement leaves such a pair out; an edge layer carries no material to check.
 fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool, conn: Option<&(bool, Vec<Vec<usize>>)>) -> Result<Value, String> {
     let (a, b) = (&ops[0], ops.get(1));
-    if spec.kind == any_measure::Kind::Enc {
-        let (Some(pa), Some(pb)) = (a.polys(), b.and_then(AnyOperand::polys)) else {
-            return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
-        };
-        if !ba::boolean_polygons(pa, pb, Op::Not).map_err(refused)?.is_empty() {
-            return Err(format!("form not run: {form} on angled shapes with a shape of the inner layer not inside the outer layer"));
-        }
+    if spec.kind == any_measure::Kind::Enc && (a.polys().is_none() || b.and_then(AnyOperand::polys).is_none()) {
+        return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
     }
     let mut found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    // ENC with inner shapes not inside the outer layer (as the orthogonal ENC reads it): each piece where the
+    // inner layer meets the outside of the outer layer is one result at distance 0, in place of the touching pairs
+    let mut meetings: Vec<Marker> = Vec::new();
+    if spec.kind == any_measure::Kind::Enc {
+        let (Some(pa), Some(pb)) = (a.polys(), b.and_then(AnyOperand::polys)) else { unreachable!("checked above") };
+        if !ba::boolean_polygons(pa, pb, Op::Not).map_err(refused)?.is_empty() {
+            if region {
+                return Err(format!("form not run: {form} REGION on angled shapes with a shape of the inner layer not inside the outer layer"));
+            }
+            if conn.is_some() {
+                return Err(format!("form not run: {form} CONNECTED on angled shapes with a shape of the inner layer not inside the outer layer"));
+            }
+            found.retain(|f| !f.touch);
+            meetings = any_measure::outside_meetings(pa, pb)
+                .map_err(refused)?
+                .into_iter()
+                .map(|(lo, hi)| Marker::Edges { a: [lo.0, lo.1, hi.0, hi.1], b: [lo.0, lo.1, hi.0, hi.1], value: 0 })
+                .collect();
+        }
+    }
     // CONNECTED: pairs whose two polygons are on one net; NOT CONNECTED: on two. As on orthogonal shapes, a pair of
     // one edge with itself (abutting shapes, a point touch) is not run.
     if let Some((same, nets)) = conn {
@@ -3117,6 +3132,7 @@ fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], reg
             found
                 .iter()
                 .map(|f| Marker::Edges { a: [f.e1.0 .0, f.e1.0 .1, f.e1.1 .0, f.e1.1 .1], b: [f.e2.0 .0, f.e2.0 .1, f.e2.1 .0, f.e2.1 .1], value: f.value })
+                .chain(meetings)
                 .collect(),
         )));
     }
@@ -5210,7 +5226,8 @@ mod tests {
     /// Rule (interpretation, see `any_measure`): EXT / INT / ENC run on angled shapes with a Euclidean measurement
     /// decided exactly. A and the second A bar are two parallel 45-degree bars 170 / sqrt(2) = 120.2 apart;
     /// D is a diamond 500 sqrt(2) = 707.1 across; T a triangle with two 45-degree corners; P a diamond inside
-    /// the larger diamond Q by 50 / sqrt(2) = 35.4; X a box crossing Q. With REGION the area between a pair is
+    /// the larger diamond Q by 50 / sqrt(2) = 35.4; X a box crossing Q (one result at 0: its part outside Q, as
+    /// the orthogonal ENC reports a shape not inside the outer layer). With REGION the area between a pair is
     /// output where it is exact with its vertices on the grid; a touching pair, a pair whose edges run past
     /// each other (outside OPPOSITE), and a vertex off the grid are not run by name. The four OPPOSITE bands
     /// around P meet at points only: four polygons. E45, the 45-degree edges of A, is an edge layer measured with
@@ -5240,13 +5257,12 @@ mod tests {
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(
             ran,
-            [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1), ("R5", 0), ("R6", 2), ("R7", 0), ("R9", 4), ("R10", 0), ("R12", 4), ("R15", 1), ("R16", 1), ("R17", 0), ("R18", 2), ("R19", 0)],
+            [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1), ("R5", 0), ("R6", 2), ("R7", 0), ("R9", 4), ("R10", 0), ("R12", 4), ("R13", 1), ("R15", 1), ("R16", 1), ("R17", 0), ("R18", 2), ("R19", 0)],
             "{got:?}"
         );
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R8").contains("REGION of a touching pair"), "{got:?}");
         assert!(why("R11").contains("run past each other"), "{got:?}");
-        assert!(why("R13").contains("not inside the outer layer"), "{got:?}");
         assert!(why("R14").contains("A not in the connectivity"), "{got:?}");
         assert!(why("R20").contains("with an edge layer"), "{got:?}");
     }
