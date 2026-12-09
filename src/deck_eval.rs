@@ -1253,6 +1253,13 @@ impl Ctx<'_> {
                     a.iter().filter(|e| edges_and(std::slice::from_ref(*e), &be).is_empty() != want).copied().collect();
                 Ok(Value::Edges(Rc::new(kept)))
             }
+            // OR EDGE: the edges of either layer; where both hold an edge, it is taken once (A's)
+            "L OR EDGE L" => {
+                let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
+                let mut out: Vec<Edge> = a.as_ref().clone();
+                out.extend(edges_not(&b, &a));
+                Ok(Value::Edges(Rc::new(out)))
+            }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
@@ -2131,6 +2138,18 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: OR EDGE is the edges of either edge layer, a stretch both hold taken once. The left side of A and
+    /// the right side of A (two LENGTH-selected sets sharing nothing), then a set with itself.
+    #[test]
+    fn or_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nL = A COIN EDGE B\nT = LENGTH A > 0.15\nR1 { L OR EDGE T }\nR2 { LENGTH (T OR EDGE T) > 0 }\n";
+        // B touches A's left side; T: A's two 200-long sides
+        let shapes = vec![((1, 0), rect(0, 0, 100, 200)), ((2, 0), rect(-100, 0, 0, 200))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(2)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
