@@ -1605,6 +1605,42 @@ impl Ctx<'_> {
                     _ => Merged::from_tiles(&boolean::boolean(&a.tiles, &open(w - 1).tiles, Op::Not)),
                 })
             }
+            // DRAWN SKEW: the drawn edges that are neither orthogonal nor at 45 degrees. Run only where the layout
+            // has none (an empty edge layer); a skew edge is not read here.
+            "DRAWN SKEW" => {
+                let skew = self.drawn.values().flatten().any(|p| {
+                    (0..p.len()).any(|i| {
+                        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                        let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+                        dx != 0 && dy != 0 && dx != dy
+                    })
+                });
+                if skew {
+                    return Err(format!("form not run: {form} on a layout with a skew edge"));
+                }
+                Ok(Value::Edges(Rc::new(Vec::new())))
+            }
+            // DFM COPY of an edge layer with EDGE: the same edges
+            "DFM COPY L EDGE" => match self.value(ops[0])? {
+                Value::Edges(e) => Ok(Value::Edges(e)),
+                _ => Err(format!("form not run: {form} of a layer other than an edge layer")),
+            },
+            // NOT ANGLE: the edges ANGLE would not keep
+            f if f.starts_with("NOT ANGLE L ") => {
+                let e = self.edges(ops[0])?;
+                let mut v = its.to_vec();
+                match v.first_mut() {
+                    Some(Item::Words(w)) if w.len() > 1 && w[0] == "NOT" => {
+                        w.remove(0);
+                    }
+                    Some(Item::Words(w)) if w.len() == 1 && w[0] == "NOT" => {
+                        v.remove(0);
+                    }
+                    _ => return Err(format!("form not run: {form}")),
+                }
+                let Value::Edges(k) = self.expr(&v)? else { return Err(format!("form not run: {form}")) };
+                Ok(Value::Edges(Rc::new(e.iter().filter(|x| !k.contains(x)).copied().collect())))
+            }
             // ANGLE: edges by their angle to the x axis (0..90). Shapes here are rectilinear (a layer with an angled
             // edge does not run), so an edge is 0 or 90.
             f if f.starts_with("ANGLE L ") => {
@@ -2837,6 +2873,18 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
+    /// a layout with one is not run. NOT ANGLE keeps what ANGLE drops (the two horizontal edges of a box).
+    #[test]
+    fn drawn_skew_and_not_angle() {
+        let deck = "LAYER A 1\nR1 { X = DFM COPY ( DRAWN SKEW ) EDGE\nX NOT COIN EDGE ( ANGLE X >= 44.9 <= 45.1 ) }\n\
+                    R2 { NOT ANGLE A > 10 }\nR3 { ANGLE A > 10 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 200))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(0), Some(2), Some(2)], "{r:?}");
     }
 
     /// Rule: a parenthesised constant is its value: EXPAND EDGE ... OUTSIDE BY ( 0.01 + 0.01 ) is BY 0.02.
