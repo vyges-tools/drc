@@ -2143,8 +2143,10 @@ impl Ctx<'_> {
                             v => as_polygons(v).map(AnyOperand::Polys),
                         })
                         .collect::<Result<_, _>>()?;
-                    if kind == any_measure::Kind::Enc && operands.iter().any(|o| matches!(o, AnyOperand::Edges(_))) {
-                        return not_here("with an edge layer");
+                    // ENC: an inner edge layer is measured (below, where it lies inside the outer layer); an outer
+                    // edge layer is not (the enclosing side needs the outer shape)
+                    if kind == any_measure::Kind::Enc && matches!(operands.get(1), Some(AnyOperand::Edges(_))) {
+                        return not_here("with an outer edge layer");
                     }
                     let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl };
                     // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
@@ -3529,8 +3531,19 @@ fn any_angle_check_between(
     abut_over_zero: bool,
 ) -> Result<Value, String> {
     let (a, b) = (&ops[0], ops.get(1));
-    if spec.kind == any_measure::Kind::Enc && (a.polys().is_none() || b.and_then(AnyOperand::polys).is_none()) {
+    if spec.kind == any_measure::Kind::Enc && b.and_then(AnyOperand::polys).is_none() {
         return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
+    }
+    // ENC of an inner edge layer: measured where every inner edge lies inside or on the outer layer; a part outside
+    // it (which the polygon reading reports as a meeting at distance 0) has no settled reading for a bare edge
+    if spec.kind == any_measure::Kind::Enc {
+        if let (AnyOperand::Edges(es), Some(pb)) = (a, b.and_then(AnyOperand::polys)) {
+            for &(p, q) in es.iter() {
+                if !angled_parts_by_sides(&Edge { a: p, b: q }, pb, false, false)?.is_empty() {
+                    return Err(format!("form not run: {form} with an inner edge outside the outer layer"));
+                }
+            }
+        }
     }
     let mut found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
     if abut_over_zero {
@@ -3542,8 +3555,7 @@ fn any_angle_check_between(
     // ENC with inner shapes not inside the outer layer (as the orthogonal ENC reads it): each piece where the
     // inner layer meets the outside of the outer layer is one result at distance 0, in place of the touching pairs
     let mut meetings: Vec<Marker> = Vec::new();
-    if spec.kind == any_measure::Kind::Enc {
-        let (Some(pa), Some(pb)) = (a.polys(), b.and_then(AnyOperand::polys)) else { unreachable!("checked above") };
+    if let (any_measure::Kind::Enc, Some(pa), Some(pb)) = (spec.kind, a.polys(), b.and_then(AnyOperand::polys)) {
         if !ba::boolean_polygons(pa, pb, Op::Not).map_err(refused)?.is_empty() {
             if region {
                 return Err(format!("form not run: {form} REGION on angled shapes with a shape of the inner layer not inside the outer layer"));
@@ -5306,7 +5318,7 @@ mod tests {
     /// PO) < 0.15 REGION OPPOSITE`): an edge layer's edges keep the side of the shape they came from (the solid on
     /// their left), so EXT measures from their outside and INT from their inside, as for angled edge layers. Two
     /// gates 50 apart on one AA: one EXT pair; each gate 200 wide: two INT pairs under 0.25, none under 0.15. ENC with
-    /// an edge layer is still not run here.
+    /// an edge layer runs since (see `enc_of_an_inner_edge_layer`).
     #[test]
     fn checks_on_an_orthogonal_edge_layer() {
         let deck = "LAYER A 1\nLAYER P 2\nX = (A AND P) COIN EDGE P\nGW = A INSIDE EDGE P\n\
@@ -5319,9 +5331,31 @@ mod tests {
         ];
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
-        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 2), ("R4", 0), ("R5", 1)], "{got:?}");
+        // R6 (since ENC of an inner edge layer runs): X's edges lie inside A, the nearest A edge 100 away
+        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 2), ("R4", 0), ("R5", 1), ("R6", 0)], "{got:?}");
+    }
+
+    /// Rule (NP_EN_1 `X = ((AA NOT SDNNR) NOT COIN EDGE PACT) NOT COIN EDGE SDP`, `ENC X SDN < 0.02 ABUT<90 REGION`):
+    /// an inner edge layer keeps the side of the shape it came from, so ENC measures from its outside to the outer
+    /// layer's inside, only for the edges the layer still holds. A 1000 x 200 shape 50 inside B on the right, 150
+    /// above and below, its left edge removed: one pair under 0.1, three under 0.2. Where an inner edge lies outside
+    /// the outer layer it is not run (the polygon reading's distance-0 meeting has no bare-edge counterpart).
+    #[test]
+    fn enc_of_an_inner_edge_layer() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nLAYER E 5\nX = A NOT COIN EDGE C\nY = D NOT COIN EDGE C\n\
+                    R1 { ENC X B < 0.1 ABUT<90 OPPOSITE REGION }\nR2 { ENC X B < 0.2 ABUT<90 }\nR3 { ENC Y E < 0.2 ABUT<90 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 1000, 200)),
+            ((2, 0), rect(-50, -150, 1050, 350)),
+            ((3, 0), rect(-100, 0, 0, 200)),
+            ((4, 0), rect(3000, 0, 3200, 200)),
+            ((5, 0), rect(3100, -100, 3500, 300)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 3)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
-        assert!(why("R6").contains("edge layer"), "{got:?}");
+        assert!(why("R3").contains("inner edge outside"), "{got:?}");
     }
 
     #[test]
@@ -6315,7 +6349,7 @@ mod tests {
         assert!(why("R8").contains("REGION of a touching pair"), "{got:?}");
         assert!(why("R11").contains("run past each other"), "{got:?}");
         assert!(why("R14").contains("A not in the connectivity"), "{got:?}");
-        assert!(why("R20").contains("with an edge layer"), "{got:?}");
+        assert!(why("R20").contains("inner edge outside the outer layer"), "{got:?}");
     }
 
     /// Rule (interpretation, as on orthogonal shapes): TOUCH, ENCLOSE and WITH EDGE select angled polygons exactly.
