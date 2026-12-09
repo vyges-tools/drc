@@ -2838,8 +2838,8 @@ impl Ctx<'_> {
                     holed == want
                 }))
             }
-            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" | "HOLES L INNER EMPTY" | "HOLES L INNER L"
-                if form != "HOLES L INNER L" || matches!(ops.get(1), Some(Item::Layer(w)) if w == "EMPTY") =>
+            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" | "HOLES L INNER EMPTY" | "HOLES L INNER L" | "HOLES L L" | "HOLES L EMPTY"
+                if !form.ends_with(" L L") || matches!(ops.get(1), Some(Item::Layer(w)) if w == "EMPTY") =>
             {
                 // EMPTY (holes holding no shape of L) agrees with every hole run here: a hole holding an island is
                 // not run anyway
@@ -5276,6 +5276,16 @@ mod tests {
         assert!(r[1].1.as_deref().unwrap_or("").contains("side readings differ"), "{r:?}");
     }
 
+    /// Rule: HOLES L EMPTY (no INNER; EMPTY read as a word, not a layer) is the holes holding no shape of L: a ring's
+    /// hole is one.
+    #[test]
+    fn holes_empty_without_inner() {
+        let deck = "LAYER A 1\nR1 { HOLES A EMPTY }\n";
+        let ring = vec![(0, 0), (300, 0), (300, 300), (0, 300), (0, 0), (100, 100), (100, 200), (200, 200), (200, 100), (100, 100)];
+        let r = go(deck, &[((1, 0), ring)]);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "{r:?}");
+    }
+
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
     /// a layout with one is not run. NOT ANGLE keeps what ANGLE drops (the two horizontal edges of a box).
     #[test]
@@ -5999,7 +6009,7 @@ mod tests {
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
                     E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
-                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A EMPTY }\n\
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { DFM SPACE A < 0.1 BY INT }\n\
                     RG { EXT A > 0.0437 < 0.0911 ABUT < 90 SINGULAR }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
@@ -6015,7 +6025,7 @@ mod tests {
         assert!(r[3].1.is_none() && r[3].2 >= 1, "the 10 enclosure: {:?}", r[3]);
         // ABUT < 80 on orthogonal shapes keeps what ABUT < 90 keeps: touching edges meet at 0 or 90 degrees
         assert_eq!((r[4].1.clone(), r[4].2), (None, 1), "as E");
-        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("HOLES L")), "{:?}", r[5].1);
+        assert!(r[5].1.as_deref().is_some_and(|w| w.contains("DFM SPACE")), "{:?}", r[5].1);
         // Shielding (decided 2026-12-06): the plain EXT path skips a pair with a shape between them, the
         // reference measures through it. For `< d` the nearer pair is flagged anyway, so zero/nonzero holds; for a
         // RANGE it does not. So a range runs only in the OPPOSITE form (which measures through), never here.
