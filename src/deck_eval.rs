@@ -26,6 +26,8 @@
 //!   each end has an angle (inside the solid, degrees: 90 convex, 270 concave) and a neighbouring edge length
 //!   meeting that end's constraints, and whose own length meets WITH LENGTH. Which end is 1 is not settled by
 //!   any public source, so only constraints that are the same at both ends run.
+//! - `EXT|INT|ENC ... REGION`: the area between each measured pair (see [`Region`]); exact where the facing edges
+//!   share their run, else bounded, and then used only where every reading gives the same answer.
 //! - `X INSIDE CELL "pattern" WITH LAYER W` / `X NOT INSIDE CELL ...`: the parts of X from placements of the cells
 //!   that match the pattern and hold W, and the rest of X. Which cells qualify (the top cell included or not; W
 //!   in the cell itself or anywhere below it) and what of a DERIVED X counts as coming from a cell both depend on
@@ -58,11 +60,12 @@ pub const FORMS: &[&str] = &[
     "L NOT INSIDE L",
     "L OUTSIDE L",
     "L NOT OUTSIDE L",
-    "EXT L < n ABUT < 90 SINGULAR",
-    "EXT L L < n ABUT < 90 SINGULAR",
-    "INT L < n ABUT < 90 SINGULAR",
-    "L ENC L < n ABUT < 90 SINGULAR",
-    "ENC L L < n ABUT < 90 SINGULAR",
+    "EXT L < n ABUT < 90 SINGULAR [REGION]",
+    "EXT L L < n ABUT < 90 SINGULAR [REGION]",
+    "INT L < n ABUT < 90 SINGULAR [REGION]",
+    "L ENC L < n ABUT < 90 SINGULAR [REGION]",
+    "ENC L L < n ABUT < 90 SINGULAR [REGION]",
+    "(a REGION output) [NOT] INTERACT|INSIDE|OUTSIDE L (where every reading of the region agrees)",
     "AREA L < n",
     "NOT RECTANGLE L ORTHOGONAL ONLY",
     "L COIN EDGE L",
@@ -79,6 +82,148 @@ pub(crate) enum Value {
     Results(Rc<Vec<Marker>>),
     /// An edge layer: directed boundary edges (or parts of them), the solid on the left of each.
     Edges(Rc<Vec<Edge>>),
+    /// The regions of a check's measured pairs (`REGION`), each bounded by what every reading holds and a box
+    /// every reading lies within (see [`Region`]).
+    Regions(Rc<Vec<Region>>),
+}
+
+/// One measured pair's region (`EXT|INT|ENC ... REGION`). The region of a pair is the area between its two
+/// measured edge parts. Where the facing edges project onto each other, every reading holds the rectangle
+/// between them over the shared run (`lo`); a Euclidean measurement can also take in the ends of the longer
+/// edge past that run (up to `d` further), and a corner-to-corner pair is an angled quadrilateral, so `hi` is a
+/// box every reading lies within. Exact when `lo == Some(hi)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub lo: Option<Rect>,
+    pub hi: Rect,
+}
+
+impl Region {
+    fn exact(&self) -> bool {
+        self.lo == Some(self.hi)
+    }
+}
+
+/// The region of one measured pair (two edges `(x1, y1, x2, y2)` and their distance), for a check measured
+/// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
+fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64) -> Result<Region, String> {
+    let bb = |s: [i32; 4]| Rect { x0: s[0].min(s[2]), y0: s[1].min(s[3]), x1: s[0].max(s[2]), y1: s[1].max(s[3]) };
+    let (ra, rb) = (bb(a), bb(b));
+    if value == 0 {
+        return Err(if ra.x0 == ra.x1 && ra.y0 == ra.y1 {
+            "form not run: REGION of a corner point-touch (no settled output)".to_string()
+        } else {
+            "form not run: REGION of a shape crossing the enclosing layer (no settled output)".to_string()
+        });
+    }
+    let d = i32::try_from(d).unwrap_or(i32::MAX / 4);
+    let horiz = |r: &Rect| r.y0 == r.y1 && r.x1 > r.x0;
+    let vert = |r: &Rect| r.x0 == r.x1 && r.y1 > r.y0;
+    // facing parallel edges with a shared run: the rectangle between them over the run, widened in `hi` by at
+    // most d at an end where one edge goes on past the run
+    let span = |a0: i32, a1: i32, b0: i32, b1: i32| -> Option<(i32, i32, i32, i32)> {
+        let (lo, hi) = (a0.max(b0), a1.min(b1));
+        if hi <= lo {
+            return None;
+        }
+        let ext_lo = if a0.min(b0) < lo { a0.min(b0).max(lo - d) } else { lo };
+        let ext_hi = if a1.max(b1) > hi { a1.max(b1).min(hi + d) } else { hi };
+        Some((lo, hi, ext_lo, ext_hi))
+    };
+    if horiz(&ra) && horiz(&rb) {
+        if let Some((lo, hi, el, eh)) = span(ra.x0, ra.x1, rb.x0, rb.x1) {
+            let (y0, y1) = (ra.y0.min(rb.y0), ra.y0.max(rb.y0));
+            return Ok(Region { lo: Some(Rect { x0: lo, y0, x1: hi, y1 }), hi: Rect { x0: el, y0, x1: eh, y1 } });
+        }
+    }
+    if vert(&ra) && vert(&rb) {
+        if let Some((lo, hi, el, eh)) = span(ra.y0, ra.y1, rb.y0, rb.y1) {
+            let (x0, x1) = (ra.x0.min(rb.x0), ra.x0.max(rb.x0));
+            return Ok(Region { lo: Some(Rect { x0, y0: lo, x1, y1: hi }), hi: Rect { x0, y0: el, x1, y1: eh } });
+        }
+    }
+    // a corner-to-corner pair: within the two edges' box, near the two closest ends
+    let ends = |s: [i32; 4]| [(s[0], s[1]), (s[2], s[3])];
+    let mut best = (i64::MAX, (0, 0), (0, 0));
+    for p in ends(a) {
+        for q in ends(b) {
+            let dd = (i64::from(p.0) - i64::from(q.0)).pow(2) + (i64::from(p.1) - i64::from(q.1)).pow(2);
+            if dd < best.0 {
+                best = (dd, p, q);
+            }
+        }
+    }
+    let (p, q) = (best.1, best.2);
+    let near = Rect { x0: p.0.min(q.0) - d, y0: p.1.min(q.1) - d, x1: p.0.max(q.0) + d, y1: p.1.max(q.1) + d };
+    let both = Rect { x0: ra.x0.min(rb.x0), y0: ra.y0.min(rb.y0), x1: ra.x1.max(rb.x1), y1: ra.y1.max(rb.y1) };
+    let hi = Rect { x0: both.x0.max(near.x0), y0: both.y0.max(near.y0), x1: both.x1.min(near.x1), y1: both.y1.min(near.y1) };
+    Ok(Region { lo: None, hi })
+}
+
+/// Regions whose boxes overlap or touch, grouped (a derived layer's polygons are merged, so regions that meet
+/// form one polygon): indices per group, in first-seen order.
+fn region_groups(rs: &[Region]) -> Vec<Vec<usize>> {
+    let mut parent: Vec<usize> = (0..rs.len()).collect();
+    fn find(p: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while p[r] != r {
+            r = p[r];
+        }
+        p[i] = r;
+        r
+    }
+    for i in 0..rs.len() {
+        for j in i + 1..rs.len() {
+            let (a, b) = (rs[i].hi, rs[j].hi);
+            if a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
+                let (x, y) = (find(&mut parent, i), find(&mut parent, j));
+                parent[x] = y;
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..rs.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut v: Vec<Vec<usize>> = groups.into_values().collect();
+    v.sort_by_key(|g| g[0]);
+    v
+}
+
+/// A selection (INTERACT, INSIDE, OUTSIDE and their NOT forms) of regions, run only where every reading of
+/// every region gives the same answer: per region, `decide(lo, hi)` is Some(answer) when settled. Regions that
+/// meet are one polygon: when all are exact the polygons are the pieces of their union, each decided exactly;
+/// otherwise the regions of one group must all give the same answer.
+fn select_regions(rs: &[Region], decide: impl Fn(Option<&[Rect]>, &[Rect]) -> Option<bool>) -> Result<Vec<Region>, String> {
+    let unsettled = || "form not run: a REGION shape not settled by any public source decides this selection".to_string();
+    let mut out = Vec::new();
+    for g in region_groups(rs) {
+        if g.iter().all(|&i| rs[i].exact()) {
+            let tiles: Vec<Rect> = g.iter().map(|&i| rs[i].hi).collect();
+            let m = Merged::from_tiles(&tiles);
+            for c in components(&m) {
+                let ts: Vec<Rect> = c.iter().map(|&i| m.tiles[i]).collect();
+                if decide(Some(&ts), &ts).ok_or_else(unsettled)? {
+                    out.extend(ts.iter().map(|&t| Region { lo: Some(t), hi: t }));
+                }
+            }
+            continue;
+        }
+        let mut answer = None;
+        for &i in &g {
+            let lo: Option<Vec<Rect>> = rs[i].lo.map(|r| vec![r]);
+            let a = decide(lo.as_deref(), &[rs[i].hi]).ok_or_else(unsettled)?;
+            if answer.is_some_and(|x| x != a) {
+                return Err(unsettled());
+            }
+            answer = Some(a);
+        }
+        if answer == Some(true) {
+            out.extend(g.iter().map(|&i| rs[i]));
+        }
+    }
+    Ok(out)
 }
 
 /// One rule's outcome.
@@ -273,6 +418,24 @@ impl Ctx<'_> {
         Some(n)
     }
 
+    /// An operand's value as it is (a layer or a parenthesised expression).
+    fn value(&mut self, it: &Item) -> Result<Value, String> {
+        match it {
+            Item::Layer(n) => self.layer(n),
+            Item::Group(g) => self.expr(g),
+            _ => Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
+        }
+    }
+
+    /// The regions of the first operand when it is a REGION output whose shape is not settled (an exact one is
+    /// a plain polygon layer and takes the polygon path).
+    fn open_regions(&mut self, it: &Item) -> Result<Option<Rc<Vec<Region>>>, String> {
+        Ok(match self.value(it)? {
+            Value::Regions(r) if !r.iter().all(Region::exact) => Some(r),
+            _ => None,
+        })
+    }
+
     fn poly(&mut self, it: &Item) -> Result<Rc<Merged>, String> {
         let v = match it {
             Item::Layer(n) => self.layer(n)?,
@@ -283,6 +446,7 @@ impl Ctx<'_> {
             Value::Poly(m) => Ok(m),
             Value::Results(_) => Err("a check result used as a layer".into()),
             Value::Edges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
+            Value::Regions(r) => regions_poly(&r),
         }
     }
 
@@ -297,6 +461,7 @@ impl Ctx<'_> {
             Value::Poly(m) => Ok(Rc::new(m.edges())),
             Value::Edges(e) => Ok(e),
             Value::Results(_) => Err("a check result used as a layer".into()),
+            Value::Regions(r) => Ok(Rc::new(regions_poly(&r)?.edges())),
         }
     }
 
@@ -454,9 +619,19 @@ impl Ctx<'_> {
                 poly(Merged::from_tiles(&tiles))
             }
             "L INTERACT L" | "L INTERACT L SINGULAR ALSO" | "L NOT INTERACT L" | "L NOT INTERACT L SINGULAR ALSO" => {
-                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let singular = form.ends_with("SINGULAR ALSO");
                 let keep = !form.starts_with("L NOT");
+                if let Some(rs) = self.open_regions(ops[0])? {
+                    let b = self.poly(ops[1])?;
+                    let touches = |ts: &[Rect]| ts.iter().any(|t| contact(t, &b, singular));
+                    let r = select_regions(&rs, |lo, hi| match (lo.is_some_and(touches), touches(hi)) {
+                        (true, _) => Some(keep),
+                        (false, false) => Some(!keep),
+                        _ => None,
+                    })?;
+                    return Ok(Value::Regions(Rc::new(r)));
+                }
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
             }
             // Only a corner-point contact: some tile meets the other layer at a point, none by overlap or edge.
@@ -488,9 +663,26 @@ impl Ctx<'_> {
                 }
             }
             "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
-                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let inside = form.contains("INSIDE");
                 let neg = form.starts_with("L NOT");
+                if let Some(rs) = self.open_regions(ops[0])? {
+                    let b = self.poly(ops[1])?;
+                    // INSIDE: wholly covered; OUTSIDE: no area in common
+                    let holds = |ts: &[Rect]| {
+                        let sh: i64 = ts.iter().map(|t| shared(t, &b)).sum();
+                        if inside { sh == ts.iter().map(area).sum::<i64>() } else { sh == 0 }
+                    };
+                    let r = select_regions(&rs, |lo, hi| match (holds(hi), lo.map(holds)) {
+                        // inside: hi covered settles yes, lo not covered settles no; outside the same way round
+                        (true, _) if inside => Some(!neg),
+                        (_, Some(false)) if inside => Some(neg),
+                        (false, _) if !inside => Some(neg),
+                        (_, Some(true)) if !inside => Some(!neg),
+                        _ => None,
+                    })?;
+                    return Ok(Value::Regions(Rc::new(r)));
+                }
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| {
                     let sh: i64 = ts.iter().map(|t| shared(t, &b)).sum();
                     let ar: i64 = ts.iter().map(area).sum();
@@ -513,7 +705,9 @@ impl Ctx<'_> {
             _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
                 let (head, opts) = check_head(its).expect("matched above");
                 let want = ["ABUT < 90", "SINGULAR"];
-                let have = opts;
+                // REGION: the output is the area of each measured pair, not the pair
+                let region = opts.iter().any(|o| o == "REGION");
+                let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION").collect();
                 if have.len() != want.len() || !want.iter().all(|w| have.iter().any(|h| h == w)) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
@@ -540,6 +734,16 @@ impl Ctx<'_> {
                     r.extend(corner_touches(&a, &a));
                     r
                 };
+                if region {
+                    let rs = r
+                        .iter()
+                        .map(|m| match m {
+                            Marker::Edges { a, b, value } => region_of(*a, *b, *value, d),
+                            _ => Err("form not run: REGION of a result that is not an edge pair".to_string()),
+                        })
+                        .collect::<Result<Vec<Region>, String>>()?;
+                    return Ok(Value::Regions(Rc::new(rs)));
+                }
                 Ok(Value::Results(Rc::new(r)))
             }
             "SIZE L BY n" | "SIZE L BY - n" => {
@@ -890,6 +1094,15 @@ fn is_manhattan(pts: &[(i32, i32)]) -> bool {
     })
 }
 
+/// Regions as a polygon layer: only when every region is exact (the shape is settled).
+fn regions_poly(rs: &[Region]) -> Result<Rc<Merged>, String> {
+    if rs.iter().all(Region::exact) {
+        Ok(Rc::new(Merged::from_tiles(&rs.iter().map(|r| r.hi).collect::<Vec<_>>())))
+    } else {
+        Err("form not run: a REGION shape not settled by any public source is used as a layer".into())
+    }
+}
+
 /// `v cmp lim` for a deck comparison word.
 fn compare(v: i64, cmp: &str, lim: i64) -> bool {
     match cmp {
@@ -974,6 +1187,11 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
         match cx.expr(&its) {
             Ok(Value::Poly(m)) => markers.extend(every_polygon(&m)),
             Ok(Value::Results(r)) => markers.extend(r.iter().cloned()),
+            // one result per polygon: regions that meet are one polygon
+            Ok(Value::Regions(r)) => markers.extend(region_groups(&r).iter().map(|g| {
+                let b = g.iter().map(|&i| r[i].hi).reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) });
+                Marker::Shape { rect: b.expect("a group has a region"), value: 0 }
+            })),
             Ok(Value::Edges(e)) => markers.extend(e.iter().map(|e| {
                 let s = [e.a.0, e.a.1, e.b.0, e.b.1];
                 Marker::Edges { a: s, b: s, value: e.len() }
@@ -1083,6 +1301,44 @@ mod tests {
             drawn.entry(*k).or_default().push(p.clone());
         }
         run(&st, &drawn, 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
+    }
+
+    /// Rule (interpretation; the decks wrap REGION outputs in selections such as `NOT INSIDE NODRC`): with REGION
+    /// a spacing, width or enclosure check yields the area between each measured pair. Facing edges over the same
+    /// run give the rectangle between them, settled under every reading and usable as any layer. Where one edge
+    /// goes on past the other, a Euclidean reading may take in its end, so the region is only bounded: a
+    /// selection runs when every reading gives the same answer (an absent layer, or a layer meeting the part
+    /// every reading holds) and is NOT RUN otherwise. A SINGULAR corner point-touch has no settled region.
+    #[test]
+    fn region_outputs() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER N 3\n\
+                    R1 { EXT A < 0.1 ABUT < 90 SINGULAR REGION }\n\
+                    R2 { (EXT A < 0.1 ABUT < 90 SINGULAR REGION) INTERACT B }\n\
+                    R3 { (EXT A < 0.1 ABUT < 90 SINGULAR REGION) NOT INSIDE N }\n\
+                    R4 { (EXT A < 0.1 ABUT < 90 SINGULAR REGION) NOT INTERACT B }\n\
+                    R5 { INT A < 0.1 ABUT < 90 SINGULAR REGION }\n";
+        // equal facing edges 50 apart (x 0..1000); B covers part of the gap
+        let eq = vec![((1, 0), rect(0, 0, 1000, 500)), ((1, 0), rect(0, 550, 1000, 1000)), ((2, 0), rect(400, 510, 450, 540))];
+        let r = go(deck, &eq);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
+        assert_eq!(r[2], ("R3".into(), None, 1), "an absent N decides NOT INSIDE under every reading: {r:?}");
+        assert_eq!(r[3], ("R4".into(), None, 0), "{r:?}");
+        assert_eq!(r[4], ("R5".into(), None, 0), "no width below 0.1: {r:?}");
+        // the upper shape goes on 200 past the lower one; B sits in the gap only past the shared run
+        let uneq = vec![((1, 0), rect(0, 0, 1000, 500)), ((1, 0), rect(0, 550, 1200, 1000)), ((2, 0), rect(1050, 510, 1100, 540))];
+        let r = go(deck, &uneq);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert!(r[1].1.as_deref().is_some_and(|w| w.contains("not settled")), "B meets only the unsettled end: {r:?}");
+        assert_eq!(r[2], ("R3".into(), None, 1), "{r:?}");
+        // B over the shared run settles INTERACT whatever the ends
+        let uneq_mid = vec![((1, 0), rect(0, 0, 1000, 500)), ((1, 0), rect(0, 550, 1200, 1000)), ((2, 0), rect(400, 510, 450, 540))];
+        let r = go(deck, &uneq_mid);
+        assert_eq!((r[1].1.clone(), r[1].2, r[3].1.clone(), r[3].2), (None, 1, None, 0), "{r:?}");
+        // a corner point-touch with SINGULAR: no settled region
+        let touch = vec![((1, 0), rect(0, 0, 500, 500)), ((1, 0), rect(500, 500, 1000, 1000))];
+        let r = go(deck, &touch);
+        assert!(r[0].1.as_deref().is_some_and(|w| w.contains("corner point-touch")), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
