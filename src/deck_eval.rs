@@ -2010,8 +2010,10 @@ impl Ctx<'_> {
             // WITH TEXT: the polygons of L holding a label of the text layer whose string matches the pattern (`?`
             // any run of characters). A label on a polygon's boundary, or a match that depends on letter case (no
             // LAYOUT CASE setting read), is not run.
-            f if f.starts_with("WITH TEXT L ") || f.starts_with("L WITH TEXT ") => {
-                let infix = f.starts_with("L WITH");
+            f if f.starts_with("WITH TEXT L ") || f.starts_with("L WITH TEXT ") || f.starts_with("NOT WITH TEXT L ") || f.starts_with("L NOT WITH TEXT ") => {
+                // NOT WITH TEXT: the polygons WITH TEXT would not keep
+                let neg = f.starts_with("NOT ") || f.starts_with("L NOT ");
+                let infix = f.starts_with("L ");
                 let t_at = its.iter().position(|x| matches!(x, Item::Words(w) if w.iter().any(|y| y.eq_ignore_ascii_case("TEXT")))).expect("form has TEXT");
                 let tl = its.iter().rposition(|x| matches!(x, Item::Layer(_))).ok_or_else(|| format!("form not run: {form}"))?;
                 let target = if infix { &its[0] } else { its.get(t_at + 1).ok_or_else(|| format!("form not run: {form}"))? };
@@ -2070,7 +2072,7 @@ impl Ctx<'_> {
                     if hit[j].0 != hit[j].1 {
                         return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
                     }
-                    if hit[j].0 {
+                    if hit[j].0 != neg {
                         keep.extend(c.iter().map(|&i| a.tiles[i]));
                     }
                 }
@@ -3462,6 +3464,15 @@ mod tests {
         assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
         assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
         assert!(r[2].1.as_deref().is_some_and(|w| w.contains("boundary")), "{r:?}");
+    }
+
+    /// Rule: NOT WITH TEXT keeps the polygons WITH TEXT drops.
+    #[test]
+    fn not_with_text() {
+        let deck = "LAYER A 1\nLAYER MAP 1 TEXTTYPE 5 20\nLAYER AT 20\nR1 { A NOT WITH TEXT \"VSS\" AT }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(200, 0, 300, 100))];
+        let r = go_text(deck, &shapes, &[(1, 5, 250, 50, "VSS")]);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
     }
 
     /// Rule: INT A B < d flags an overlap of A and B narrower than d, measured between an edge of A and an edge
