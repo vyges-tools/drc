@@ -644,12 +644,14 @@ impl Ctx<'_> {
                 Some(Item::Group(g)) => self.expr(g),
                 _ => Err("empty expression".into()),
             },
-            // `NOT a b` is the prefix spelling of `a NOT b` (as `OR a b` is of `a OR b`).
-            "L AND L" | "L NOT L" | "L OR L" | "NOT L L" => {
+            // `NOT a b` is the prefix spelling of `a NOT b` (as `OR a b` is of `a OR b`, `AND a b` of `a AND b`,
+            // `XOR a b` of `a XOR b`). XOR: the area in exactly one of the two.
+            "L AND L" | "L NOT L" | "L OR L" | "NOT L L" | "AND L L" | "XOR L L" | "L XOR L" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let op = match form.as_str() {
-                    "L AND L" => Op::And,
+                    "L AND L" | "AND L L" => Op::And,
                     "L NOT L" | "NOT L L" => Op::Not,
+                    "XOR L L" | "L XOR L" => Op::Xor,
                     _ => Op::Or,
                 };
                 poly(Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, op)))
@@ -2067,6 +2069,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(1), Some(0)], "{r:?}");
+    }
+
+    /// Rule: the two-layer prefix spellings `AND a b` and `XOR a b` are `a AND b` and `a XOR b`; XOR is the area
+    /// in exactly one. A [0,200]x[0,100], B [100,300]x[0,100]: AND 100 x 100, XOR two 100 x 100 pieces.
+    #[test]
+    fn prefix_and_xor() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { AREA (AND A B) < 0.0101 }\nR2 { AREA (XOR A B) < 0.0101 }\nR3 { A XOR B }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 200, 100)), ((2, 0), rect(100, 0, 300, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(2)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
