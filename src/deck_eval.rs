@@ -2333,7 +2333,12 @@ impl Ctx<'_> {
                     return Err(format!("form not run: {form}"));
                 }
                 let lim = num(0)?;
-                let a = self.poly(ops[0])?;
+                // a layer with angled shapes: its area in a window from the exact AND with the window
+                let angled_a = match self.value(ops[0])? {
+                    Value::Angled(ps) => Some(ps),
+                    _ => None,
+                };
+                let a = if angled_a.is_some() { Rc::new(Merged::from_tiles(&[])) } else { self.poly(ops[0])? };
                 let bound = match inside {
                     Some(b) => {
                         let m = self.poly(b)?;
@@ -2399,6 +2404,16 @@ impl Ctx<'_> {
                 for &x in &xs {
                     for &y in &ys {
                         let win = Rect { x0: x, y0: y, x1: x + ww, y1: y + wh };
+                        if let Some(ps) = &angled_a {
+                            let wp = [Polygon { hull: vec![(win.x0, win.y0), (win.x1, win.y0), (win.x1, win.y1), (win.x0, win.y1), (win.x0, win.y0)], holes: Vec::new() }];
+                            let near: Vec<Polygon> = ps.iter().filter(|p| { let b = hull_box(p); b.x0 < win.x1 && win.x0 < b.x1 && b.y0 < win.y1 && win.y0 < b.y1 }).cloned().collect();
+                            let a2: i64 = ba::boolean_polygons(&near, &wp, Op::And).map_err(refused)?.iter().map(area2).sum();
+                            let d = a2 as f64 / (2.0 * ww as f64 * wh as f64);
+                            if compare_f((d * 1e9).round() / 1e9, &cmp_at, lim) {
+                                kept.push(win);
+                            }
+                            continue;
+                        }
                         let inside: i64 = a
                             .idx
                             .overlaps(&win)
@@ -4632,6 +4647,22 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         // R3: x starts 0.25 and 0.5 fail, merged per row into one region; R6: windows at 0.5 hold none of L
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(1), None, Some(1)], "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): DENSITY on a layer with angled shapes takes L's exact area in each window.
+    /// L is the triangle (0, 0) (600, 0) (0, 600) in a 1 x 1 boundary: share 0.18 overall; in 0.5 windows 0.68,
+    /// 0.02, 0.02 and 0 (the 0.02 windows hold exactly 5000 of 250000 units).
+    #[test]
+    fn density_on_angled_shapes() {
+        let deck = "LAYER L 1\nLAYER B 2\nR1 { DENSITY L < 0.181 }\nR2 { DENSITY L < 0.179 }\n\
+                    R3 { DENSITY L > 0.5 WINDOW 0.5 STEP 0.5 BACKUP INSIDE OF LAYER B }\nH = DENSITY L > 0.5 WINDOW 0.5 STEP 0.5 BACKUP INSIDE OF LAYER B\n\
+                    R4 { (DENSITY L >= 0.02 WINDOW 0.5 STEP 0.5 BACKUP INSIDE OF LAYER B) NOT H }\n\
+                    R5 { (DENSITY L > 0.02 WINDOW 0.5 STEP 0.5 BACKUP INSIDE OF LAYER B) NOT H }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 1000)), ((1, 0), vec![(0, 0), (600, 0), (0, 600)])];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R4: the two 0.02 windows (meeting at a point); R5: none
+        assert_eq!(c, [Some(1), Some(0), Some(1), Some(2), Some(0)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
