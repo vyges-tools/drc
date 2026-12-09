@@ -2610,9 +2610,28 @@ impl Ctx<'_> {
             {
                 // EMPTY (holes holding no shape of L) agrees with every hole run here: a hole holding an island is
                 // not run anyway
-                let a = self.poly(ops[0])?;
                 let lim = nums.first().map_or(0, |n| (n * self.per_um * self.per_um).round() as i64);
+                let lim2 = nums.first().map_or(0, |n| (2.0 * n * self.per_um * self.per_um).round() as i64);
                 let cmp = if nums.is_empty() { ">=" } else { form.split(' ').nth(2).expect("the form has a comparison") };
+                // angled shapes: each hole ring of the exact polygons, its area compared doubled (half units exact)
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    let mut kept: Vec<Polygon> = Vec::new();
+                    for p in v[0].iter() {
+                        for h in &p.holes {
+                            let mut hull = h.clone();
+                            hull.reverse();
+                            let hp = Polygon { hull, holes: Vec::new() };
+                            if !ba::boolean_polygons(std::slice::from_ref(&hp), &v[0], Op::And).map_err(refused)?.is_empty() {
+                                return Err(format!("form not run: {form} (a hole holds an island of the layer)"));
+                            }
+                            if compare(area2(&hp), cmp, lim2) {
+                                kept.push(hp);
+                            }
+                        }
+                    }
+                    return Ok(angled_value(kept));
+                }
+                let a = self.poly(ops[0])?;
                 let mut kept: Vec<Vec<(i32, i32)>> = Vec::new();
                 for ring in a.rings() {
                     let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
@@ -4035,7 +4054,7 @@ mod tests {
         assert_eq!(d.get(&(1, 0)).map(|v| v[0].clone()), Some(pts), "{d:?}");
         let dir = std::env::temp_dir().join(format!("deck-eval-angled-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { HOLES A }\n").unwrap();
+        std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { ENCLOSE RECTANGLE A 0.01 0.01 }\n").unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
         let r = run(&st, &d, &Texts::new(), 1000.0, &[]).0;
         assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
@@ -4665,6 +4684,26 @@ mod tests {
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(2), Some(0)], "{r:?}");
     }
 
+    /// Rule (as on orthogonal shapes): HOLES on angled polygons gives each hole filled, kept by its exact area. A
+    /// box with a diamond hole of area 20000 (0.02 um2) and a triangular hole of area 4595.5 units; a hole holding
+    /// an island of the layer is not run.
+    #[test]
+    fn holes_of_angled_polygons() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { HOLES A }\nR2 { HOLES A INNER }\nR3 { HOLES A >= 0.02 }\nR4 { HOLES A > 0.02 }\n\
+                    R5 { HOLES A < 0.0045955 }\nR6 { HOLES A <= 0.0045955 }\nR7 { HOLES B }\n";
+        // each box drawn with its hole through a zero-width cut from the corner (a keyhole)
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (1000, 0), (1000, 1000), (0, 1000), (0, 0), (300, 200), (200, 300), (300, 400), (400, 300), (300, 200)]),
+            ((1, 0), vec![(2000, 0), (3000, 0), (3000, 1000), (2000, 1000), (2000, 0), (2500, 500), (2550, 591), (2601, 500), (2500, 500)]),
+            ((2, 0), vec![(5000, 0), (6000, 0), (6000, 1000), (5000, 1000), (5000, 0), (5300, 200), (5200, 300), (5300, 400), (5400, 300), (5300, 200)]),
+            ((2, 0), vec![(5290, 290), (5310, 290), (5300, 310)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..6], [Some(2), Some(2), Some(1), Some(0), Some(0), Some(1)], "{r:?}");
+        assert!(r[6].1.as_deref().unwrap_or("").contains("island"), "{r:?}");
+    }
+
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
     /// a layout with one is not run. NOT ANGLE keeps what ANGLE drops (the two horizontal edges of a box).
     #[test]
@@ -5167,7 +5206,7 @@ mod tests {
     /// count and the point.
     #[test]
     fn angled_polygons_make_the_rule_not_run() {
-        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { HOLES A }\nRB { AREA B < 1 }\nRE { COPY E }\n";
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { ENCLOSE RECTANGLE A 0.01 0.01 }\nRB { AREA B < 1 }\nRE { COPY E }\n";
         let shapes = vec![
             ((1, 0), vec![(0, 0), (100, 0), (0, 100)]),
             ((2, 0), rect(0, 0, 10, 10)),
