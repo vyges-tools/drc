@@ -666,6 +666,57 @@ mod oracle {
             .collect()
     }
 
+    /// Rule (oracle): INT A B on orthogonal shapes, as the deck evaluator runs it at any angle (the overlap
+    /// measured as one layer, square across here, pairs with one edge on A's boundary and one on B's), fires
+    /// exactly where the orthogonal INT A B does (the overlap's narrow pairs filtered the same way), on layouts
+    /// where A and B do not touch without overlapping.
+    #[test]
+    fn int_two_layers_agrees_with_the_rectilinear_measurement() {
+        use crate::deck_eval::abutting;
+        use crate::mask_rules::corner_touches;
+        let on = |m: (i64, i64), ps: &[Polygon]| {
+            rings(ps).flat_map(|r| r.windows(2)).any(|w| {
+                let (a, b) = ((2 * i64::from(w[0].0), 2 * i64::from(w[0].1)), (2 * i64::from(w[1].0), 2 * i64::from(w[1].1)));
+                (b.0 - a.0) * (m.1 - a.1) - (b.1 - a.1) * (m.0 - a.0) == 0 && a.0.min(b.0) <= m.0 && m.0 <= a.0.max(b.0) && a.1.min(b.1) <= m.1 && m.1 <= a.1.max(b.1)
+            })
+        };
+        let mid = |e: (Pt, Pt)| (i64::from(e.0 .0) + i64::from(e.1 .0), i64::from(e.0 .1) + i64::from(e.1 .1));
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let (mut runs, mut fired) = (0, 0);
+        for _ in 0..3000 {
+            let (ka, kb) = (1 + rnd(&mut x, 3) as usize, 1 + rnd(&mut x, 3) as usize);
+            let (a, b) = (layout(&mut x, ka), layout(&mut x, kb));
+            let d = i64::from(10 + 10 * rnd(&mut x, 8));
+            let (pa, pb) = (ba::boolean_any(&a, &[], Op::Or).unwrap(), ba::boolean_any(&b, &[], Op::Or).unwrap());
+            let (ma, mb) = (Merged::from_tiles(&ba::tiles_of(&pa).unwrap()), Merged::from_tiles(&ba::tiles_of(&pb).unwrap()));
+            if !corner_touches(&ma, &mb).is_empty() || !abutting(&ma.edges(), &mb.edges()).is_empty() {
+                continue;
+            }
+            let po = ba::boolean_polygons(&pa, &pb, Op::And).unwrap();
+            let mo = Merged::from_tiles(&ba::tiles_of(&po).unwrap_or_default());
+            let rect: Vec<_> = narrow(&mo, d)
+                .into_iter()
+                .filter(|m| match m {
+                    crate::mask_rules::Marker::Edges { a: s, b: t, .. } => {
+                        let (ms, mt) = ((i64::from(s[0] + s[2]), i64::from(s[1] + s[3])), (i64::from(t[0] + t[2]), i64::from(t[1] + t[3])));
+                        (on(ms, &pa) && on(mt, &pb)) || (on(ms, &pb) && on(mt, &pa))
+                    }
+                    _ => false,
+                })
+                .collect();
+            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true }, &po, None)
+                .unwrap()
+                .into_iter()
+                .filter(|f| (on(mid(f.e1), &pa) && on(mid(f.e2), &pb)) || (on(mid(f.e1), &pb) && on(mid(f.e2), &pa)))
+                .collect();
+            assert_eq!(rect.is_empty(), any.is_empty(), "INT A B d {d} {a:?} {b:?}\nrect {rect:?}\nany {any:?}");
+            runs += 1;
+            fired += usize::from(!any.is_empty());
+        }
+        assert!(runs > 1000 && fired > 100, "{runs} {fired}");
+        eprintln!("INT A B oracle: {runs} layouts, {fired} firing");
+    }
+
     /// Rule (as the orthogonal ENC reports it): each connected piece where the inner layer meets the outside of
     /// the outer layer is one meeting: a crossing shape (its outside part and the points where it crosses), a
     /// shape lying on the outer layer's edge from inside, a shape touching it at a point from inside, a shape

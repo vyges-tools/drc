@@ -209,7 +209,7 @@ fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64, opposite: bool) -> Re
 
 /// Edges of `ea` lying on an edge of `eb` that faces it (two shapes abutting, each outside the other) over a run
 /// of positive length, as distance-0 pairs. `ABUT < 90` takes these in: abutting edges meet at an angle of 0.
-fn abutting(ea: &[Edge], eb: &[Edge]) -> Vec<Marker> {
+pub(crate) fn abutting(ea: &[Edge], eb: &[Edge]) -> Vec<Marker> {
     let line = |e: &Edge| if e.axis() == Axis::Horizontal { (0, e.a.1) } else { (1, e.a.0) };
     let span = |e: &Edge| if e.axis() == Axis::Horizontal { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
     let mut by_line: HashMap<(u8, i32), Vec<&Edge>> = HashMap::new();
@@ -2030,9 +2030,6 @@ impl Ctx<'_> {
                     if angled_opt {
                         return not_here("with ANGLED");
                     }
-                    if kind == any_measure::Kind::Int && vals.len() == 2 {
-                        return not_here("on two layers");
-                    }
                     let operands: Vec<AnyOperand> = vals
                         .into_iter()
                         .map(|v| match v {
@@ -2057,6 +2054,20 @@ impl Ctx<'_> {
                         }
                         None => None,
                     };
+                    // INT A B (as on orthogonal shapes): the overlap of A and B measured as one layer, keeping the
+                    // pairs with one edge on A's boundary and the other on B's; where A and B touch without
+                    // overlapping it is not run
+                    if kind == any_measure::Kind::Int && operands.len() == 2 {
+                        let (Some(pa), Some(pb)) = (operands[0].polys(), operands[1].polys()) else { return not_here("on two layers with an edge layer") };
+                        if conn.is_some() {
+                            return not_here("with CONNECTED on two layers");
+                        }
+                        if touch_without_overlap(pa, pb)? {
+                            return not_here("where the two layers touch without overlapping");
+                        }
+                        let o = Rc::new(ba::boolean_polygons(pa, pb, Op::And).map_err(refused)?);
+                        return any_angle_check_between(&form, &spec, &[AnyOperand::Polys(o)], region, None, Some((pa, pb)));
+                    }
                     return any_angle_check(&form, &spec, &operands, region, conn.as_ref());
                 }
                 let a = self.poly(ops[0])?;
@@ -3181,11 +3192,64 @@ impl AnyOperand {
 /// shape between the two edges; INT: a gap; ENC: anything but the band between the two layers) is left out, as
 /// the orthogonal measurement leaves such a pair out; an edge layer carries no material to check.
 fn any_angle_check(form: &str, spec: &any_measure::Spec, ops: &[AnyOperand], region: bool, conn: Option<&(bool, Vec<Vec<usize>>)>) -> Result<Value, String> {
+    any_angle_check_between(form, spec, ops, region, conn, None)
+}
+
+/// Whether polygons of `a` and `b` touch without sharing area there: a pair of polygons in contact with no area
+/// in common, or an edge of `a` lying on an edge of `b` with the two on opposite sides.
+fn touch_without_overlap(a: &[Polygon], b: &[Polygon]) -> Result<bool, String> {
+    use crate::layout::seg::{intersection, Crossing};
+    for p in a {
+        let pb = hull_box(p);
+        for q in b.iter().filter(|q| boxes_meet(&pb, &hull_box(q))) {
+            let (edge, point) = contact_angled(p, std::slice::from_ref(q));
+            if (edge || point) && ba::boolean_polygons(std::slice::from_ref(p), std::slice::from_ref(q), Op::And).map_err(refused)?.is_empty() {
+                return Ok(true);
+            }
+            for r in std::iter::once(&p.hull).chain(&p.holes) {
+                for s in r.windows(2) {
+                    for t in std::iter::once(&q.hull).chain(&q.holes).flat_map(|r| r.windows(2)) {
+                        if let Crossing::Overlap(..) = intersection((s[0], s[1]), (t[0], t[1])) {
+                            let (u, v) = ((s[1].0 - s[0].0, s[1].1 - s[0].1), (t[1].0 - t[0].0, t[1].1 - t[0].1));
+                            // opposite directions: the solids (on the left of each) lie on opposite sides
+                            if i64::from(u.0) * i64::from(v.0) + i64::from(u.1) * i64::from(v.1) < 0 {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The midpoint of `e` lies on the boundary of `ps` (exact, on doubled coordinates).
+fn on_boundary_of(e: ((i32, i32), (i32, i32)), ps: &[Polygon]) -> bool {
+    let m = (i64::from(e.0 .0) + i64::from(e.1 .0), i64::from(e.0 .1) + i64::from(e.1 .1));
+    ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)).flat_map(|r| r.windows(2)).any(|w| {
+        let (a, b) = ((2 * i64::from(w[0].0), 2 * i64::from(w[0].1)), (2 * i64::from(w[1].0), 2 * i64::from(w[1].1)));
+        (b.0 - a.0) * (m.1 - a.1) - (b.1 - a.1) * (m.0 - a.0) == 0 && a.0.min(b.0) <= m.0 && m.0 <= a.0.max(b.0) && a.1.min(b.1) <= m.1 && m.1 <= a.1.max(b.1)
+    })
+}
+
+/// [`any_angle_check`], with `between` (INT A B): only the pairs with one edge on A's boundary and the other on B's.
+fn any_angle_check_between(
+    form: &str,
+    spec: &any_measure::Spec,
+    ops: &[AnyOperand],
+    region: bool,
+    conn: Option<&(bool, Vec<Vec<usize>>)>,
+    between: Option<(&[Polygon], &[Polygon])>,
+) -> Result<Value, String> {
     let (a, b) = (&ops[0], ops.get(1));
     if spec.kind == any_measure::Kind::Enc && (a.polys().is_none() || b.and_then(AnyOperand::polys).is_none()) {
         return Err(format!("form not run: {form} on angled shapes needs two polygon layers"));
     }
     let mut found = any_measure::measure_ops(spec, a.view(), b.map(AnyOperand::view))?;
+    if let Some((pa, pb)) = between {
+        found.retain(|f| (on_boundary_of(f.e1, pa) && on_boundary_of(f.e2, pb)) || (on_boundary_of(f.e1, pb) && on_boundary_of(f.e2, pa)));
+    }
     // ENC with inner shapes not inside the outer layer (as the orthogonal ENC reads it): each piece where the
     // inner layer meets the outside of the outer layer is one result at distance 0, in place of the touching pairs
     let mut meetings: Vec<Marker> = Vec::new();
@@ -4866,6 +4930,20 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c[..2], [Some(1), Some(1)], "{r:?}");
         assert!(r[2].1.as_deref().unwrap_or("").contains("not decided"), "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): INT A B measures the overlap of A and B, keeping the pairs with one edge on
+    /// A's boundary and the other on B's. Two 45-degree bars overlapping over a strip 40 / sqrt(2) = 28.3 wide;
+    /// C abuts A from outside: touching without overlap is not run.
+    #[test]
+    fn int_on_two_angled_layers() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { INT A B < 0.029 }\nR2 { INT A B < 0.028 }\nR3 { INT A < 0.029 }\nR4 { INT A C < 0.029 }\n";
+        let bar = |x: i32| vec![(x, 0), (x + 100, 0), (x + 600, 500), (x + 500, 500)];
+        let shapes = vec![((1, 0), bar(0)), ((2, 0), bar(60)), ((3, 0), bar(100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..3], [Some(1), Some(0), Some(0)], "{r:?}");
+        assert!(r[3].1.as_deref().unwrap_or("").contains("touch without overlapping"), "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
