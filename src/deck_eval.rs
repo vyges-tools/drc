@@ -1412,20 +1412,6 @@ impl Ctx<'_> {
             }
             return self.expr(&v);
         }
-        // `EXT/INT ... <= n ... OPPOSITE`: an opposite pair's distance is a whole number of database units, so
-        // `<= n` is `< n + 1 unit` (a corner pair's Euclidean distance would not be; it is not rewritten)
-        if let Some((h, o)) = check_head(its) {
-            if (h.starts_with("EXT ") || h.starts_with("INT ")) && h.ends_with("<= n") && o.iter().any(|x| x == "OPPOSITE") {
-                if let Some(k) = its.iter().position(|i| matches!(i, Item::Cmp(c) if c == "<=")) {
-                    if let Some(v) = its.get(k + 1).and_then(|x| self.num(x)) {
-                        let mut w = its.to_vec();
-                        w[k] = Item::Cmp("<".into());
-                        w[k + 1] = Item::Num((self.um(v) + 1) as f64 / self.per_um);
-                        return self.expr(&w);
-                    }
-                }
-            }
-        }
         // `a INT b ...` is the infix spelling of `INT a b ...`
         if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
             if w.len() == 1 && w[0] == "INT" {
@@ -5285,6 +5271,21 @@ mod tests {
         assert_eq!(ran, [("R1", 0)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R2").contains("DFM PROPERTY"), "{got:?}");
+    }
+
+    /// Rule (`<= d` with OPPOSITE at an angle): an opposite pair of 45-degree edges is not a whole number of units
+    /// apart (here 200 / sqrt 2 = 141.42), so `<= d` is not `< d + 1 unit`: at 0.141 the pair is out, at 0.142 in.
+    /// (The rewrite to `< d + 1` held only on orthogonal shapes; the inclusive limit holds at any angle.)
+    #[test]
+    fn at_most_with_opposite_at_an_angle() {
+        let deck = "LAYER A 1\nR1 { EXT A <= 0.141 OPPOSITE SINGULAR }\nR2 { EXT A <= 0.142 OPPOSITE SINGULAR }\n";
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (1000, 1000), (900, 1100), (-100, 100)]),
+            ((1, 0), vec![(-200, 200), (800, 1200), (700, 1300), (-300, 300)]),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0), ("R2", 1)], "{got:?}");
     }
 
     #[test]
