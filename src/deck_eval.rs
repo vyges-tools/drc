@@ -378,6 +378,24 @@ pub(crate) struct Ctx<'a> {
     /// the definitions of the rule being evaluated, and their values (cleared per rule)
     pub locals: HashMap<String, Vec<Tok>>,
     pub local_memo: HashMap<String, Result<Value, String>>,
+    /// CONNECT statements in deck order (their words), and how many of them the current evaluation sees:
+    /// with DRC INCREMENTAL CONNECT YES those before the statement evaluated, otherwise all
+    pub connects: Vec<Vec<String>>,
+    pub conn: usize,
+    /// per deck-level definition, the CONNECTs before it
+    pub def_conn: HashMap<String, usize>,
+    /// nets per CONNECT prefix length
+    pub nets: HashMap<usize, Rc<Nets>>,
+    /// values carried by ACCUMULATE outputs: per gate polygon (its bounding box), the value of its net
+    pub acc: HashMap<String, Rc<Vec<(Rect, f64)>>>,
+    /// the values an ACCUMULATE statement just produced, kept under the name it is assigned to
+    pub last_acc: Option<Rc<Vec<(Rect, f64)>>>,
+}
+
+/// Connectivity from a prefix of the CONNECT statements: per layer, its polygons and each polygon's net.
+pub(crate) struct Nets {
+    /// layer name -> (layer, its polygons' tiles, the net of each polygon)
+    layers: HashMap<String, (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>)>,
 }
 
 impl Ctx<'_> {
@@ -401,15 +419,208 @@ impl Ctx<'_> {
             }
             self.local_memo.insert(name.to_string(), Err(format!("{name} reads itself")));
             let its = items(&toks, self.sy);
+            self.last_acc = None;
             let v = self.expr(&its);
+            if let Some(a) = self.last_acc.take() {
+                self.acc.insert(name.to_string(), a);
+            }
             self.local_memo.insert(name.to_string(), v.clone());
             return v;
         }
-        // a deck-level layer is the same for every rule: it never sees a rule's local names
+        // a deck-level layer is the same for every rule: it never sees a rule's local names, and it sees the
+        // connectivity at its own place in the deck
         let locals = std::mem::take(&mut self.locals);
+        let conn = self.conn;
+        if let Some(&c) = self.def_conn.get(name) {
+            self.conn = c;
+        }
         let v = self.deck_layer(name);
         self.locals = locals;
+        self.conn = conn;
         v
+    }
+
+    /// `NET AREA RATIO`: see the form's comment in `expr`.
+    fn net_area_ratio(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let mut layers: Vec<String> = Vec::new();
+        let (mut cmp, mut lim, mut accumulate, mut prior, mut expr) = (None, None, false, None, None);
+        let mut i = 0;
+        while i < its.len() {
+            match &its[i] {
+                Item::Words(w) if w.iter().all(|x| ["NET", "AREA", "RATIO"].contains(&x.as_str())) => {}
+                Item::Words(w) if w.len() == 1 && w[0] == "ACCUMULATE" => {
+                    accumulate = true;
+                    if let Some(Item::Layer(n)) = its.get(i + 1) {
+                        prior = Some(n.clone());
+                        i += 1;
+                    }
+                }
+                Item::Layer(n) if cmp.is_none() => layers.push(n.clone()),
+                Item::Cmp(c) if cmp.is_none() => {
+                    cmp = Some(c.clone());
+                    lim = its.get(i + 1).and_then(|x| self.num(x));
+                    i += 1;
+                }
+                Item::Bracket(b) => expr = Some(b.clone()),
+                _ => return Err(format!("form not run: {form}")),
+            }
+            i += 1;
+        }
+        let (Some(cmp), Some(lim)) = (cmp, lim) else { return Err(format!("form not run: {form}")) };
+        if layers.len() < 2 || (expr.is_none() && layers.len() != 2) {
+            return Err(format!("form not run: {form}"));
+        }
+        let gate = layers.last().expect("two layers or more").clone();
+        let nets = self.nets()?;
+        let pu = self.per_um;
+        // per net: area and perimeter per listed layer
+        let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
+        for l in &layers {
+            let Some((_, ts, net)) = nets.layers.get(l) else {
+                return Err(format!("form not run: {form} with {l} not in the connectivity"));
+            };
+            for (j, t) in ts.iter().enumerate() {
+                let m = Merged::from_tiles(t);
+                let per: i64 = m.edges().iter().map(|e| e.len()).sum();
+                let e = stats.entry(net[j]).or_default().entry(l.clone()).or_default();
+                e.0 += t.iter().map(area).sum::<i64>() as f64 / (pu * pu);
+                e.1 += per as f64 / pu;
+            }
+        }
+        let (_, gts, gnet) = &nets.layers[&gate];
+        let gbox: Vec<Rect> = gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect();
+        let prior_vals: Option<Rc<Vec<(Rect, f64)>>> = match &prior {
+            Some(p) => {
+                // the prior output evaluates (and keeps its values) at its own place
+                self.layer(p)?;
+                Some(self.acc.get(p).cloned().ok_or_else(|| format!("form not run: {form} with {p} not an ACCUMULATE output"))?)
+            }
+            None => None,
+        };
+        let mut kept_nets: Vec<usize> = Vec::new();
+        let mut keep_vals: Vec<(Rect, f64)> = Vec::new();
+        for (net, st) in &stats {
+            let g = st.get(&gate).map_or(0.0, |x| x.0);
+            if g <= 0.0 {
+                continue;
+            }
+            let get = |f: &str, l: &str| -> Result<f64, String> {
+                if !layers.iter().any(|x| x == l) {
+                    return Err(format!("form not run: {form} reading {l}, not a listed layer"));
+                }
+                Ok(st.get(l).map_or(0.0, |x| if f == "AREA" { x.0 } else { x.1 }))
+            };
+            let mut v = match &expr {
+                Some(e) => ratio_expr(e, &get).map_err(|w| format!("form not run: {form} ({w})"))?,
+                None => get("AREA", &layers[0])? / g,
+            };
+            let gates: Vec<usize> = (0..gbox.len()).filter(|&j| gnet[j] == *net).collect();
+            if let Some(pv) = &prior_vals {
+                let mut seen: Vec<f64> = Vec::new();
+                for &j in &gates {
+                    match pv.iter().find(|(r, _)| *r == gbox[j]) {
+                        Some((_, x)) if !seen.iter().any(|y| (y - x).abs() < 1e-9) => seen.push(*x),
+                        Some(_) => {}
+                        None => return Err(format!("form not run: {form} with a gate the prior output did not see")),
+                    }
+                }
+                if seen.len() > 1 {
+                    return Err(format!(
+                        "form not run: {form} with gates of different prior values on one net (how they combine is not settled)"
+                    ));
+                }
+                v += seen.first().copied().unwrap_or(0.0);
+            }
+            if accumulate {
+                keep_vals.extend(gates.iter().map(|&j| (gbox[j], v)));
+            }
+            if compare_f(v, &cmp, lim) {
+                kept_nets.push(*net);
+            }
+        }
+        if accumulate {
+            self.last_acc = Some(Rc::new(keep_vals));
+        }
+        let (_, fts, fnet) = &nets.layers[&layers[0]];
+        let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
+        Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+    }
+
+    /// The nets of the CONNECT statements this evaluation sees. CONNECT a b: polygons of a and b that overlap
+    /// are one net; CONNECT a b ... BY v: each of a, b, ... joins the polygons of v it overlaps. Overlap is a
+    /// shared area.
+    fn nets(&mut self) -> Result<Rc<Nets>, String> {
+        let k = self.conn;
+        if let Some(n) = self.nets.get(&k) {
+            return Ok(n.clone());
+        }
+        let mut names: Vec<String> = Vec::new();
+        for c in &self.connects[..k] {
+            for w in c {
+                if w != "BY" && !names.contains(w) {
+                    names.push(w.clone());
+                }
+            }
+        }
+        let mut layers: HashMap<String, (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>)> = HashMap::new();
+        let mut base: HashMap<String, usize> = HashMap::new();
+        let mut comp_of: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut n = 0;
+        for name in &names {
+            let m = self.poly(&Item::Layer(name.clone()))?;
+            let cs = components(&m);
+            let mut of = vec![0usize; m.tiles.len()];
+            for (j, c) in cs.iter().enumerate() {
+                for &i in c {
+                    of[i] = j;
+                }
+            }
+            let tiles: Vec<Vec<Rect>> = cs.iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect();
+            base.insert(name.clone(), n);
+            n += tiles.len();
+            comp_of.insert(name.clone(), of);
+            layers.insert(name.clone(), (m, tiles, Vec::new()));
+        }
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        let join = |a: &str, b: &str, parent: &mut Vec<usize>| {
+            let (la, lb) = (&layers[a], &layers[b]);
+            for (j, ts) in la.1.iter().enumerate() {
+                for t in ts {
+                    for i in lb.0.idx.overlaps(t) {
+                        let u = lb.0.tiles[i as usize];
+                        if t.x0.max(u.x0) < t.x1.min(u.x1) && t.y0.max(u.y0) < t.y1.min(u.y1) {
+                            let (x, y) = (find(parent, base[a] + j), find(parent, base[b] + comp_of[b][i as usize]));
+                            parent[x] = y;
+                        }
+                    }
+                }
+            }
+        };
+        for c in &self.connects[..k] {
+            if let Some(p) = c.iter().position(|w| w == "BY") {
+                let v = &c[p + 1];
+                for a in &c[..p] {
+                    join(a, v, &mut parent);
+                }
+            } else {
+                for w in c.windows(2) {
+                    join(&w[0], &w[1], &mut parent);
+                }
+            }
+        }
+        for (name, l) in layers.iter_mut() {
+            l.2 = (0..l.1.len()).map(|j| find(&mut parent, base[name] + j)).collect();
+        }
+        let r = Rc::new(Nets { layers });
+        self.nets.insert(k, r.clone());
+        Ok(r)
     }
 
     fn deck_layer(&mut self, name: &str) -> Result<Value, String> {
@@ -420,7 +631,12 @@ impl Ctx<'_> {
         self.memo.insert(name.to_string(), Err(format!("{name} reads itself")));
         let v = if let Some(toks) = self.defs.get(name) {
             let its = items(toks, self.sy);
-            self.expr(&its)
+            self.last_acc = None;
+            let v = self.expr(&its);
+            if let Some(a) = self.last_acc.take() {
+                self.acc.insert(name.to_string(), a);
+            }
+            v
         } else if let Some(src) = self.map.get(name) {
             let mut polys: Vec<Vec<(i32, i32)>> = Vec::new();
             for (l, d) in src {
@@ -679,6 +895,37 @@ impl Ctx<'_> {
                 }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
+            }
+            // NET AREA RATIO a ... g cmp v [ACCUMULATE [prior]] [[ expr ]]: per net (CONNECT as this statement sees
+            // it) holding g, the expression over the areas and perimeters of the listed layers' polygons on the
+            // net (default AREA(a) / AREA(g) for two layers), plus, with ACCUMULATE prior, the value the prior
+            // output gave the net's gates; the first layer's polygons of each net meeting the constraint are the
+            // output. With ACCUMULATE the value is kept per gate polygon for a later ACCUMULATE to add.
+            f if f.starts_with("NET AREA RATIO") && !f.starts_with("NET AREA RATIO PRINT") => self.net_area_ratio(its, &form),
+            // NET AREA a cmp v: the polygons of a whose net holds an area of a meeting the constraint
+            "NET AREA L > n" | "NET AREA L >= n" | "NET AREA L < n" | "NET AREA L <= n" | "NET AREA L == n" => {
+                let name = match ops[0] {
+                    Item::Layer(n) => n.clone(),
+                    _ => return Err(format!("form not run: {form} on an expression")),
+                };
+                let nets = self.nets()?;
+                let Some((m, ts, net)) = nets.layers.get(&name) else {
+                    return Err(format!("form not run: {form} on {name}, not connected"));
+                };
+                let _ = m;
+                let mut tot: HashMap<usize, i64> = HashMap::new();
+                for (j, t) in ts.iter().enumerate() {
+                    *tot.entry(net[j]).or_default() += t.iter().map(area).sum::<i64>();
+                }
+                let cmp = form.split(' ').nth(3).expect("the form has a comparison");
+                let pu2 = self.per_um * self.per_um;
+                let keep: Vec<Rect> = ts
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| compare_f(tot[&net[*j]] as f64 / pu2, cmp, nums[0]))
+                    .flat_map(|(_, t)| t.iter().copied())
+                    .collect();
+                poly(Merged::from_tiles(&keep))
             }
             // EXTENT DRAWN ORIGINAL | layers [IGNORE layers]: the bounding box of the drawn shapes, of every layer
             // (ORIGINAL) or of the layers named, less those after IGNORE. Whether ORIGINAL takes in layers the deck
@@ -1644,6 +1891,78 @@ fn holds_rect(ts: &[Rect], w: i64, h: i64) -> bool {
     !boolean::boolean(&[corners], &blocked, Op::Not).is_empty()
 }
 
+/// A NET AREA RATIO expression: numbers, AREA(l), PERIMETER(l), + - * /, unary - and ! (1 for zero, else 0),
+/// parentheses; usual precedence.
+fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
+    fn sum(e: &[Item], i: &mut usize, get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
+        let mut v = prod(e, i, get)?;
+        while let Some(Item::Sym(op)) = e.get(*i) {
+            if op != "+" && op != "-" {
+                break;
+            }
+            *i += 1;
+            let r = prod(e, i, get)?;
+            v = if op == "+" { v + r } else { v - r };
+        }
+        Ok(v)
+    }
+    fn prod(e: &[Item], i: &mut usize, get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
+        let mut v = unary(e, i, get)?;
+        while let Some(Item::Sym(op)) = e.get(*i) {
+            if op != "*" && op != "/" {
+                break;
+            }
+            *i += 1;
+            let r = unary(e, i, get)?;
+            v = if op == "*" { v * r } else if r == 0.0 { return Err("division by zero".into()) } else { v / r };
+        }
+        Ok(v)
+    }
+    fn unary(e: &[Item], i: &mut usize, get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
+        match e.get(*i) {
+            Some(Item::Sym(s)) if s == "!" => {
+                *i += 1;
+                Ok(if unary(e, i, get)? == 0.0 { 1.0 } else { 0.0 })
+            }
+            Some(Item::Sym(s)) if s == "-" => {
+                *i += 1;
+                Ok(-unary(e, i, get)?)
+            }
+            Some(Item::Num(n)) => {
+                *i += 1;
+                Ok(*n)
+            }
+            Some(Item::Group(g)) => {
+                *i += 1;
+                let mut j = 0;
+                let v = sum(g, &mut j, get)?;
+                if j != g.len() {
+                    return Err("unread words in a group".into());
+                }
+                Ok(v)
+            }
+            Some(Item::Words(w)) if w.len() == 1 && (w[0] == "AREA" || w[0] == "PERIMETER") => {
+                let f = w[0].clone();
+                match e.get(*i + 1) {
+                    Some(Item::Group(g)) if g.len() == 1 => {
+                        let Item::Layer(l) = &g[0] else { return Err("AREA of an expression".into()) };
+                        *i += 2;
+                        get(&f, l)
+                    }
+                    _ => Err(format!("{f} without a layer")),
+                }
+            }
+            other => Err(format!("unexpected {other:?}")),
+        }
+    }
+    let mut i = 0;
+    let v = sum(e, &mut i, get)?;
+    if i != e.len() {
+        return Err(format!("unread {:?}", &e[i..]));
+    }
+    Ok(v)
+}
+
 /// The polygons of `m` for which `keep` holds (given the polygon's tiles).
 fn select(m: &Merged, keep: impl Fn(&[Rect]) -> bool) -> Merged {
     let mut out: Vec<Rect> = Vec::new();
@@ -1663,6 +1982,11 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
     let mut markers = Vec::new();
     for toks in body {
         if assignment(toks).is_some() {
+            continue;
+        }
+        // a report statement (RDB, NET AREA RATIO PRINT) writes results the rule already has: not an output
+        let words: Vec<&str> = toks.iter().take(4).filter_map(|t| if let Tok::Word(w) = t { Some(w.as_str()) } else { None }).collect();
+        if words.first() == Some(&"RDB") || words == ["NET", "AREA", "RATIO", "PRINT"] {
             continue;
         }
         let its = items(toks, cx.sy);
@@ -1753,10 +2077,56 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<
             }
         }
     }
-    let mut cx = Ctx { sy: &sy, defs: &defs, map: &map, drawn, vars: &vars, per_um, memo: HashMap::new(), locals: HashMap::new(), local_memo: HashMap::new() };
+    // CONNECT statements in deck order; with incremental connect, each definition and rule sees those before it
+    let word = |t: &Tok| if let Tok::Word(w) = t { Some(w.to_ascii_uppercase()) } else { None };
+    let incremental = stmts.iter().any(|st| {
+        matches!(st, Stmt::Plain { toks, .. } if toks.iter().filter_map(word).collect::<Vec<_>>() == ["DRC", "INCREMENTAL", "CONNECT", "YES"])
+    });
+    let mut connects: Vec<Vec<String>> = Vec::new();
+    let mut def_conn = HashMap::new();
+    let mut at: Vec<usize> = Vec::new();
+    for st in stmts {
+        match st {
+            Stmt::Plain { toks, .. } if toks.first().and_then(word).as_deref() == Some("CONNECT") => {
+                connects.push(toks[1..].iter().filter_map(|t| if let Tok::Word(w) = t { Some(w.clone()) } else { None }).collect());
+            }
+            Stmt::Plain { toks, .. } => {
+                if let Some((n, _)) = assignment(toks) {
+                    def_conn.insert(n.clone(), connects.len());
+                }
+            }
+            Stmt::Rule { .. } => at.push(connects.len()),
+            _ => {}
+        }
+    }
+    let total = connects.len();
+    if !incremental {
+        def_conn.values_mut().for_each(|v| *v = total);
+        at.iter_mut().for_each(|v| *v = total);
+    }
+    let mut cx = Ctx {
+        sy: &sy,
+        defs: &defs,
+        map: &map,
+        drawn,
+        vars: &vars,
+        per_um,
+        memo: HashMap::new(),
+        locals: HashMap::new(),
+        local_memo: HashMap::new(),
+        connects,
+        conn: total,
+        def_conn,
+        nets: HashMap::new(),
+        acc: HashMap::new(),
+        last_acc: None,
+    };
     let mut out = Vec::new();
+    let mut k = 0;
     for st in stmts {
         if let Stmt::Rule { name, body, .. } = st {
+            cx.conn = at[k];
+            k += 1;
             if only.is_empty() || only.iter().any(|o| o == name) {
                 out.push(eval_rule(&mut cx, name, body));
             }
@@ -2150,6 +2520,41 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(2), Some(2)], "{r:?}");
+    }
+
+    /// Rule (antenna decks; interpretation where noted): with DRC INCREMENTAL CONNECT YES a statement sees only
+    /// the CONNECTs before it. NET AREA RATIO a g > v is, per net holding g, AREA(a) / AREA(g) (or the bracket
+    /// expression over AREA and PERIMETER of the listed layers, `!` giving 1 for zero), the first layer's
+    /// polygons of each net over the limit being the output; ACCUMULATE keeps the value per gate polygon and
+    /// ACCUMULATE prior adds the prior output's value for the net's gate (interpretation: one value per net, a
+    /// net whose gates carry different priors is not run); RDB and PRINT statements are reports, not outputs.
+    /// NET AREA a > v keeps the polygons of a on nets holding more than v of a.
+    #[test]
+    fn net_area_ratio_with_incremental_connect() {
+        let deck = "DRC INCREMENTAL CONNECT YES\nLAYER P 1\nLAYER G 2\nLAYER M 3\nLAYER C 4\nLAYER D 5\nCONNECT P G\n\
+                    AC = NET AREA RATIO P G >= 0 ACCUMULATE\n\
+                    R1 { NET AREA RATIO P G > 2 }\nR2 { NET AREA RATIO P M G > 0 [ AREA ( M ) / AREA ( G ) ] }\n\
+                    CONNECT M P BY C\nCONNECT M D\n\
+                    R3 { X = NET AREA RATIO P M G > 10 [ AREA ( M ) / AREA ( G ) ]\nX\nRDB r3.rep P M G\n}\n\
+                    R4 { NET AREA RATIO P M G > 12 ACCUMULATE AC [ AREA ( M ) / AREA ( G ) ] }\n\
+                    R5 { NET AREA RATIO P M D G > 10 [ AREA ( M ) / AREA ( G ) - ! ! AREA ( D ) * 100 ] }\n\
+                    R6 { NET AREA M > 0.2 }\nR7 { NET AREA RATIO P G > 2 [ PERIMETER ( P ) / AREA ( G ) ] }\n";
+        // gate 1: G 100 x 100 under P 300 x 100 (ratio 3); M 0.11 over a C on P (ratio 11); a diode D on M
+        // gate 2: G 100 x 100 under P 150 x 100 (ratio 1.5), no M
+        let shapes = vec![
+            ((2, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(0, 0, 300, 100)),
+            ((4, 0), rect(250, 20, 280, 80)),
+            ((3, 0), rect(200, 0, 1300, 100)),
+            ((5, 0), rect(1200, 0, 1300, 100)),
+            ((2, 0), rect(5000, 0, 5100, 100)),
+            ((1, 0), rect(5000, 0, 5150, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R2 does not run: M is not connected before it; R3: 11 > 10; R4: 11 + 3 > 12 (11 alone is not);
+        // R5: the diode takes 100 off; R6: M (0.11 um2) is not over 0.2; R7: P's perimeter 0.8 / 0.01 = 80
+        assert_eq!(c, [Some(1), None, Some(1), Some(1), Some(0), Some(0), Some(2)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
