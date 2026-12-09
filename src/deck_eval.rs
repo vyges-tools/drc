@@ -2769,6 +2769,28 @@ impl Ctx<'_> {
             // an island of L has no settled output (filled or not), so that layer does not run.
             // No constraint: every hole. INNER: the innermost holes, read either as holes holding no island of L or as
             // holes holding no hole of L; the readings agree on a hole without an island, the only kind run.
+            // DONUT L (NOT DONUT L): the polygons with at least one hole (with none)
+            "DONUT L" | "NOT DONUT L" => {
+                let want = form == "DONUT L";
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    return keep_angled(&v[0], |p| Ok(!p.holes.is_empty() == want));
+                }
+                let a = self.poly(ops[0])?;
+                poly(select(&a, |ts| {
+                    let m = Merged::from_tiles(ts);
+                    let holed = m.rings().iter().any(|ring| {
+                        let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
+                        let twice: i64 = (0..pts.len())
+                            .map(|k| {
+                                let (p, q) = (pts[k], pts[(k + 1) % pts.len()]);
+                                i64::from(p.0) * i64::from(q.1) - i64::from(q.0) * i64::from(p.1)
+                            })
+                            .sum();
+                        twice < 0
+                    });
+                    holed == want
+                }))
+            }
             "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" | "HOLES L INNER EMPTY" | "HOLES L INNER L"
                 if form != "HOLES L INNER L" || matches!(ops.get(1), Some(Item::Layer(w)) if w == "EMPTY") =>
             {
@@ -5174,6 +5196,20 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: DONUT L keeps the polygons with a hole (a ring), NOT DONUT the others, on orthogonal and angled shapes.
+    #[test]
+    fn donut() {
+        let deck = "LAYER A 1\nR1 { DONUT A }\nR2 { NOT DONUT A }\n";
+        let ring = vec![(0, 0), (300, 0), (300, 300), (0, 300), (0, 0), (100, 100), (100, 200), (200, 200), (200, 100), (100, 100)];
+        let shapes = vec![((1, 0), ring), ((1, 0), rect(1000, 0, 1100, 100)), ((1, 0), vec![(2000, 0), (2100, 100), (2000, 200), (1900, 100)])];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2)], "{r:?}");
+        let r = go(deck, &shapes[..2]);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1)], "orthogonal only: {r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
