@@ -821,18 +821,27 @@ impl Ctx<'_> {
             }
             "NOT RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" | "RECTANGLE L == n BY == n"
             | "RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
-                // Which side each constraint names is not settled by any public source; with both equal it does
-                // not matter, so only that case runs.
-                if nums[0] != nums[1] {
-                    return Err(format!("form not run: {form} with two different sides"));
-                }
+                // Which side each constraint names is not settled by any public source: the first the short side,
+                // or the first across x, or either orientation. They agree unless a rectangle of the two sizes lies
+                // with the first size along y (a rotated one), so a layout holding one is not run.
                 let a = self.poly(ops[0])?;
-                let s = self.um(nums[0]);
-                let want = !form.starts_with("NOT");
-                poly(select(&a, |ts| {
+                let (s, t) = (self.um(nums[0]), self.um(nums[1]));
+                let size = |ts: &[Rect]| {
                     let bb = bbox_of(ts).expect("a polygon has a tile");
-                    (is_rectangle(ts) && i64::from(bb.x1 - bb.x0) == s && i64::from(bb.y1 - bb.y0) == s) == want
-                }))
+                    (i64::from(bb.x1 - bb.x0), i64::from(bb.y1 - bb.y0))
+                };
+                let rotated = components(&a).iter().any(|c| {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    is_rectangle(&ts) && size(&ts) == (t, s)
+                });
+                if s != t && rotated {
+                    return Err(format!(
+                        "form not run: {form} with two different sides and a rectangle of those sides lying with the \
+                         first along y (which side the first constraint names is not settled)"
+                    ));
+                }
+                let want = !form.starts_with("NOT");
+                poly(select(&a, |ts| (is_rectangle(ts) && size(ts) == (s, t)) == want))
             }
             // WITH WIDTH (reading D3, mp-signoff-scope): `> w` is the wide PART of the union, an opening by a w
             // square (a strip exactly w wide is not wider); in whole DB units `>= w` is the opening by w - 1. The
@@ -1593,14 +1602,16 @@ mod tests {
     }
 
     /// Rule: RECTANGLE keeps the polygons that fill their bounding box, NOT RECTANGLE the rest; NOT RECTANGLE
-    /// == s BY == s keeps all but the s x s squares (two different sides: not run); EXTENTS is each polygon's
+    /// == s BY == s keeps all but the s x s squares; with two different sides it runs where every reading of
+    /// which side the first names agrees (short side, x side, either orientation), so not with a rotated
+    /// rectangle in the layout (NR2); EXTENTS is each polygon's
     /// bounding box (an L of 100 x 100 becomes the 100 x 100 square: AREA pinned either side of 0.01).
     #[test]
     fn rectangles_and_extents() {
         let deck = "LAYER A 1\n\
                     RX { RECTANGLE A }\nNR { NOT RECTANGLE A }\nNS { NOT RECTANGLE A == 0.05 BY == 0.05 }\n\
                     ND { NOT RECTANGLE A == 0.05 BY == 0.1 }\nE1 { AREA (EXTENTS A) < 0.01 }\nE2 { AREA (EXTENTS A) < 0.01001 }\n\
-                    EX { EXTENTS A }\n";
+                    EX { EXTENTS A }\nNR2 { NOT RECTANGLE A == 0.1 BY == 0.05 }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 50)),
             ((1, 0), rect(200, 0, 250, 100)),
@@ -1611,7 +1622,7 @@ mod tests {
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(
             simple,
-            [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", None), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3))],
+            [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", Some(2)), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3)), ("NR2", None)],
             "E1: the 50 square and 50 x 100 are under 0.01, the L's extent (0.01) is not; {got:?}"
         );
     }
