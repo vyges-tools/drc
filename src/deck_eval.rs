@@ -740,17 +740,28 @@ impl Ctx<'_> {
                 // REGION: the output is the area of each measured pair, not the pair
                 let region = opts.iter().any(|o| o == "REGION");
                 let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION").collect();
-                if have.len() != want.len() || !want.iter().all(|w| have.iter().any(|h| h == w)) {
+                // EXT and INT: SINGULAR and ABUT < 90 each add their own part (corner point-touches, abutting
+                // edges), so either may be absent; ENC runs only with both, the set its measurement was proven with
+                let enc = head.contains("ENC");
+                let known = have.iter().all(|h| want.contains(&h.as_str())) && have.len() == {
+                    let mut u = have.clone();
+                    u.dedup();
+                    u.len()
+                };
+                if !known || (enc && have.len() != want.len()) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
+                let singular = have.iter().any(|h| h == "SINGULAR");
+                let abut = have.iter().any(|h| h == "ABUT < 90");
                 let form = head;
                 let d = self.um(nums[0]);
                 let a = self.poly(ops[0])?;
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
                 // edge-pair measurement never reports. ENC's `within` already counts a corner point.
+                let touches = |x: &Merged, y: &Merged| if singular { corner_touches(x, y) } else { Vec::new() };
                 let r = if form.starts_with("INT") {
                     let mut r = narrow(&a, d);
-                    r.extend(corner_touches(&a, &a));
+                    r.extend(touches(&a, &a));
                     r
                 } else if form.contains("ENC") {
                     // ENC A B: how far B extends past A, i.e. A within B by d
@@ -759,13 +770,15 @@ impl Ctx<'_> {
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
                     let mut r = ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None);
-                    r.extend(corner_touches(&a, &b));
-                    r.extend(abutting(&a.edges(), &b.edges()));
+                    r.extend(touches(&a, &b));
+                    if abut {
+                        r.extend(abutting(&a.edges(), &b.edges()));
+                    }
                     r
                 } else {
                     let e = a.edges();
                     let mut r = ext_pairs(&e, &e, d, &a, &a, None);
-                    r.extend(corner_touches(&a, &a));
+                    r.extend(touches(&a, &a));
                     r
                 };
                 if region {
@@ -1476,6 +1489,27 @@ mod tests {
         // inside: the top edge over 300..600 (B on both sides); the bottom edge has B above only
         // not inside: top 0..300 and 600..1000, bottom whole; outside: top two runs, bottom 0..300 and 600..1000
         assert_eq!(c, [1, 3, 4, 2, 1], "{r:?}");
+    }
+
+    /// Rule (interpretation): for EXT and INT, SINGULAR adds the corner point-touches and ABUT < 90 the abutting
+    /// edges, each on its own: without SINGULAR a corner touch gives nothing, without ABUT < 90 two layers
+    /// touching along an edge give nothing; the measured pairs are the same either way. ENC runs only with both.
+    #[test]
+    fn singular_and_abut_each_optional() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { EXT A B < 0.1 }\nR2 { EXT A B < 0.1 SINGULAR }\nR3 { EXT A B < 0.1 ABUT < 90 }\n\
+                    R4 { EXT A B < 0.1 ABUT < 90 SINGULAR }\nR5 { ENC A B < 0.1 ABUT < 90 }\n";
+        // A1 meets B1 at a corner; A2 abuts B2 along an edge; A3 is 50 from B3
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(100, 100, 200, 200)),
+            ((1, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(1100, 0, 1200, 100)),
+            ((1, 0), rect(2000, 0, 2100, 100)),
+            ((2, 0), rect(2150, 0, 2250, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), None], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
