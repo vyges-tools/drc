@@ -70,7 +70,7 @@ pub const FORMS: &[&str] = &[
     "L NOT INSIDE L",
     "L OUTSIDE L",
     "L NOT OUTSIDE L",
-    "EXT L < n ABUT < 90 SINGULAR [REGION]",
+    "EXT L < n ABUT < 90 SINGULAR [REGION] (ABUT < a, 0 < a <= 90, the same on orthogonal shapes)",
     "EXT L L < n ABUT < 90 SINGULAR [REGION]",
     "INT L < n ABUT < 90 SINGULAR [REGION]",
     "L ENC L < n ABUT < 90 SINGULAR [REGION]",
@@ -1676,6 +1676,14 @@ impl Ctx<'_> {
                 } else {
                     (head, nums.to_vec())
                 };
+                // ABUT < a with 0 < a <= 90: on orthogonal shapes two touching edges meet at 0 or 90 degrees only,
+                // so every such limit keeps the pairs ABUT < 90 keeps (the decks write ABUT < 89 to waive the 89 to
+                // 90 degree pairs of angled shapes)
+                for o in opts.iter_mut() {
+                    if o.strip_prefix("ABUT < ").and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v > 0.0 && v <= 90.0) {
+                        *o = "ABUT < 90".into();
+                    }
+                }
                 let want = ["ABUT < 90", "SINGULAR"];
                 // ABUT < 90 (every option set run here) takes in abutting edges, angle 0: two layers touching
                 // along an edge (EXT); a shape on the boundary of the one around it (ENC) `within` reports
@@ -4552,7 +4560,8 @@ mod tests {
     }
 
     /// Rule (interpretation): EXT/INT/ENC compare strictly in microns (0.1 = 100 units); a form or option set
-    /// not proven yet makes the rule NOT RUN with the form named.
+    /// not proven yet makes the rule NOT RUN with the form named. ABUT < a for 0 < a <= 90 is ABUT < 90 on
+    /// orthogonal shapes (their touching edges meet at 0 or 90 degrees only).
     #[test]
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
@@ -4571,7 +4580,8 @@ mod tests {
         assert_eq!((r[1].1.clone(), r[1].2), (None, 3), "all three are 50 wide, 50 < 60");
         assert_eq!((r[2].1.clone(), r[2].2), (None, 0), "50 is not < 50");
         assert!(r[3].1.is_none() && r[3].2 >= 1, "the 10 enclosure: {:?}", r[3]);
-        assert!(r[4].1.as_deref().is_some_and(|w| w.contains("ABUT")), "{:?}", r[4].1);
+        // ABUT < 80 on orthogonal shapes keeps what ABUT < 90 keeps: touching edges meet at 0 or 90 degrees
+        assert_eq!((r[4].1.clone(), r[4].2), (None, 1), "as E");
         assert!(r[5].1.as_deref().is_some_and(|w| w.contains("HOLES L")), "{:?}", r[5].1);
         // Shielding (decided 2026-12-06): the plain EXT path skips a pair with a shape between them, the
         // reference measures through it. For `< d` the nearer pair is flagged anyway, so zero/nonzero holds; for a
