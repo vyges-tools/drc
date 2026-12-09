@@ -1388,8 +1388,37 @@ impl Ctx<'_> {
             {
                 self.opposite(its)
             }
-            _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
-                let (head, opts) = check_head(its).expect("matched above");
+            _ if check_head(its).is_some_and(|(h, _)| {
+                ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())
+                    || ["EXT L > n < n", "EXT L L > n < n", "INT L > n < n", "ENC L L > n < n", "EXT L >= n < n", "EXT L L >= n < n", "INT L >= n < n", "ENC L L >= n < n"]
+                        .contains(&h.as_str())
+            }) =>
+            {
+                let (head, mut opts) = check_head(its).expect("matched above");
+                // a range `> a < b` (or `>= a < b`): the pairs under b whose distance is over a (at least a).
+                // ABUT > 0 < 90 on orthogonal shapes admits abutting edges at angle 0 only through... none: it
+                // excludes angle 0, so it reads as ABUT < 90 less the distance-0 pairs, which a lower bound of 0 or
+                // more drops anyway (a corner point-touch is distance 0 too, under either reading of SINGULAR).
+                let range = head.contains(" > n < n") || head.contains(" >= n < n");
+                let (lo, lo_incl) = if range { (nums[0], head.contains(">= n")) } else { (0.0, true) };
+                // Shielding: this path skips a pair with a shape between them, which the reference measures
+                // through. Under `> 0` a shielded pair in range has a nearer pair in range too, flagged anyway, so
+                // zero/nonzero holds as for `< b`, unless the nearer pair touches (distance 0, dropped): that case
+                // is not run below. A lower bound over 0 is not run (the nearer pair may fall under it).
+                if range && (lo_incl || lo != 0.0) {
+                    return Err(format!("form not run: {head} with a lower bound over 0 (a pair the measurement shields may be in range)"));
+                }
+                let (head, nums): (String, Vec<f64>) = if range {
+                    if let Some(p) = opts.iter().position(|o| o == "ABUT > 0 < 90") {
+                        if lo_incl && lo == 0.0 {
+                            return Err(format!("form not run: {head} with ABUT > 0 < 90 and a lower bound admitting 0"));
+                        }
+                        opts[p] = "ABUT < 90".into();
+                    }
+                    (head.replace(" >= n < n", " < n").replace(" > n < n", " < n"), nums[1..].to_vec())
+                } else {
+                    (head, nums.to_vec())
+                };
                 let want = ["ABUT < 90", "SINGULAR"];
                 // ABUT < 90 (every option set run here) takes in abutting edges, angle 0: two layers touching
                 // along an edge (EXT); a shape on the boundary of the one around it (ENC) `within` reports
@@ -1475,6 +1504,20 @@ impl Ctx<'_> {
                 let mut r = r;
                 if enc && !singular {
                     r.retain(|m| !matches!(m, Marker::Edges { a, value: 0, .. } if a[0] == a[2] && a[1] == a[3]));
+                }
+                if range && r.iter().any(|m| matches!(m, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. })) {
+                    return Err(format!("form not run: {form} with a range and touching shapes (a pair behind them is not measured here)"));
+                }
+                if range {
+                    let l = self.um(lo);
+                    r.retain(|m| {
+                        match m {
+                            Marker::Edges { value, .. } | Marker::Shape { value, .. } => {
+                                if lo_incl { *value >= l } else { *value > l }
+                            }
+                            _ => true,
+                        }
+                    });
                 }
                 if opposite {
                     r.retain(|m| match m {
@@ -3050,6 +3093,25 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: a range `> 0 < b` keeps the pairs under b over 0, ABUT > 0 < 90 adding no pair. Run only where
+    /// shielding cannot change zero/nonzero: no lower bound over 0, no touching shapes. Bars 50 and 150 apart; a
+    /// third pair abutting makes R4 not run.
+    #[test]
+    fn check_ranges() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { EXT A B > 0 < 0.2 ABUT > 0 < 90 SINGULAR REGION }\nR2 { EXT A B < 0.2 ABUT < 90 SINGULAR }\n\
+                    R3 { EXT A B > 0.1 < 0.2 ABUT > 0 < 90 SINGULAR }\nR4 { EXT A C > 0 < 0.2 ABUT > 0 < 90 SINGULAR }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(150, 0, 250, 100)),
+            ((1, 0), rect(0, 1000, 100, 1100)),
+            ((2, 0), rect(250, 1000, 350, 1100)),
+            ((3, 0), rect(100, 0, 120, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(2), None, None], "{r:?}");
     }
 
     /// Rule: CMACRO runs the macro's body with its parameters replaced by the arguments; CORNER FILL adds
