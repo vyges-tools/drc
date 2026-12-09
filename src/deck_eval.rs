@@ -2834,6 +2834,8 @@ impl Ctx<'_> {
             // DFM COPY of an edge layer with EDGE: the same edges
             "DFM COPY L EDGE" => match self.value(ops[0])? {
                 Value::Edges(e) => Ok(Value::Edges(e)),
+                // a check or DFM result with nothing in it: no edge to copy
+                Value::Results(r) if r.is_empty() => Ok(Value::Edges(Rc::new(Vec::new()))),
                 _ => Err(format!("form not run: {form} of a layer other than an edge layer")),
             },
             // NOT ANGLE: the edges ANGLE would not keep
@@ -3053,6 +3055,21 @@ impl Ctx<'_> {
             }) =>
             {
                 poly(Merged::from_tiles(&[]))
+            }
+            // forms not read here whose every result is made from the shapes of their first layer (RECTANGLE ENC A B:
+            // A's rectangles; DFM SPACE A BY INT and INT/EXT A [B] ... INTERSECTING ONLY: pairs with an edge of A):
+            // with A empty there is nothing under every reading of the form
+            f if (f.starts_with("RECTANGLE ENC L L ") || f.starts_with("DFM SPACE L ") || ((f.starts_with("INT L ") || f.starts_with("EXT L ")) && f.ends_with("INTERSECTING ONLY")))
+                && !ops.is_empty()
+                && self.value(ops[0]).is_ok_and(|v| match v {
+                    Value::Poly(m) => m.tiles.is_empty(),
+                    Value::Angled(ps) => ps.is_empty(),
+                    Value::Edges(e) | Value::AngledEdges(e) => e.is_empty(),
+                    Value::Results(r) => r.is_empty(),
+                    Value::Regions(r) => r.is_empty(),
+                }) =>
+            {
+                Ok(Value::Results(Rc::new(Vec::new())))
             }
             _ => Err(format!("form not run: {form}")),
         }
@@ -5230,6 +5247,24 @@ mod tests {
         assert_eq!(ran, [("R1", 0), ("R2", 0), ("R5", 0)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R3").contains("OUTSIDE") && why("R4").contains("SINGULAR"), "{got:?}");
+    }
+
+    /// Rule (V1_EN_2a_2b_2c `X = RECTANGLE ENC V1 M1 ABUT<90 OUTSIDE ALSO ...`, MET1_S_2 `DFM COPY (DFM SPACE M1 <
+    /// 0.1 BY INT) EDGE`, PO_S_9 `INT LINE_SIDE [PO] < 0.09 ABUT == 90 INTERSECTING ONLY`): each result of these
+    /// forms is made from shapes or edges of their first layer, so with that layer empty there is none, under
+    /// every reading of the form (each stays not run where the layer holds shapes; questions 1-3).
+    #[test]
+    fn unread_forms_on_an_empty_first_layer() {
+        let deck = "LAYER V 1\nLAYER M 2\nLAYER P 3\nLS = V COIN EDGE M\n\
+                    R1 { RECTANGLE ENC V M ABUT<90 OUTSIDE ALSO GOOD 0.04 0.06 OPPOSITE 0.04 0.06 OPPOSITE }\n\
+                    R2 { DFM COPY (DFM SPACE V < 0.1 BY INT) EDGE }\nR3 { INT LS [P] < 0.09 ABUT == 90 INTERSECTING ONLY }\n\
+                    R4 { RECTANGLE ENC M V ABUT<90 OUTSIDE ALSO GOOD 0.04 0.06 OPPOSITE 0.04 0.06 OPPOSITE }\nR5 { DFM SPACE M < 0.1 BY INT }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 100)), ((3, 0), rect(0, 0, 90, 1000))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0), ("R2", 0), ("R3", 0)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R4").contains("RECTANGLE ENC") && why("R5").contains("DFM SPACE"), "{got:?}");
     }
 
     #[test]
