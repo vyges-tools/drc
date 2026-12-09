@@ -678,6 +678,36 @@ impl Ctx<'_> {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
             }
+            // ENCLOSE RECTANGLE A w l: the polygons of A that hold a w x l rectangle. Held orthogonally (either way
+            // round) is a yes under every reading; ORTHOGONAL ONLY admits only that. Otherwise a rotated rectangle
+            // may or may not count: a polygon that cannot hold one at any angle (narrower than w across x or y,
+            // or a bounding-box diagonal shorter than l) is a no; any other is not settled and is not run.
+            "ENCLOSE RECTANGLE L n n" | "ENCLOSE RECTANGLE L n n ORTHOGONAL ONLY" | "NOT ENCLOSE RECTANGLE L n n"
+            | "NOT ENCLOSE RECTANGLE L n n ORTHOGONAL ONLY" => {
+                let a = self.poly(ops[0])?;
+                let (w, l) = (self.um(nums[0]), self.um(nums[1]));
+                let orth = form.ends_with("ORTHOGONAL ONLY");
+                let want = !form.starts_with("NOT");
+                let mut keep: Vec<Rect> = Vec::new();
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    let fits = holds_rect(&ts, w, l) || holds_rect(&ts, l, w);
+                    if !fits && !orth {
+                        let bb = bbox_of(&ts).expect("a polygon has a tile");
+                        let (bw, bh) = (i64::from(bb.x1 - bb.x0), i64::from(bb.y1 - bb.y0));
+                        let (s, g) = (w.min(l), w.max(l));
+                        if bw.min(bh) >= s && bw * bw + bh * bh >= g * g {
+                            return Err(format!(
+                                "form not run: {form} with a polygon holding the rectangle only if rotated (not settled)"
+                            ));
+                        }
+                    }
+                    if fits == want {
+                        keep.extend(ts);
+                    }
+                }
+                poly(Merged::from_tiles(&keep))
+            }
             // TOUCH: polygons of A sharing part of an edge with B from outside, `== n` counting the B polygons so
             // touched. Whether a polygon that also overlaps B touches, and whether a corner point is a touch, is not
             // settled; a layout holding such a polygon is not run.
@@ -1372,6 +1402,24 @@ fn contact(t: &Rect, l: &Merged, singular: bool) -> bool {
     })
 }
 
+/// Does the polygon (its tiles) hold an axis-parallel rectangle `w` across x by `h` across y? The lower-left
+/// corners that would overlap the outside, per outside tile, are removed from the corners the bounding box
+/// allows; any left is a fit. Exact on the integer grid.
+fn holds_rect(ts: &[Rect], w: i64, h: i64) -> bool {
+    let Some(bb) = bbox_of(ts) else { return false };
+    let (w, h) = (i32::try_from(w).unwrap_or(i32::MAX / 4), i32::try_from(h).unwrap_or(i32::MAX / 4));
+    if w <= 0 || h <= 0 || bb.x1 - bb.x0 < w || bb.y1 - bb.y0 < h {
+        return false;
+    }
+    let corners = Rect { x0: bb.x0, y0: bb.y0, x1: bb.x1 - w + 1, y1: bb.y1 - h + 1 };
+    let outside = boolean::boolean(&[grown(&bb, 1)], ts, Op::Not);
+    let blocked: Vec<Rect> = outside
+        .iter()
+        .map(|o| Rect { x0: o.x0 - w + 1, y0: o.y0 - h + 1, x1: o.x1, y1: o.y1 })
+        .collect();
+    !boolean::boolean(&[corners], &blocked, Op::Not).is_empty()
+}
+
 /// The polygons of `m` for which `keep` holds (given the polygon's tiles).
 fn select(m: &Merged, keep: impl Fn(&[Rect]) -> bool) -> Merged {
     let mut out: Vec<Rect> = Vec::new();
@@ -1720,6 +1768,26 @@ mod tests {
         let r = go(deck, &shapes);
         assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
         assert!(r[1].1.is_some(), "{r:?}");
+    }
+
+    /// Rule (interpretation): ENCLOSE RECTANGLE A w l keeps the polygons holding a w x l rectangle, either way
+    /// round; NOT the rest. A 100 x 300 bar holds 100 x 300 and 300 x 100 read either way; a 100 x 100 square
+    /// cannot hold a 100 x 300 one at any angle; an L whose arms are 100 x 250 cannot hold 100 x 300
+    /// orthogonally but its bounding-box diagonal could take one rotated, so without ORTHOGONAL ONLY it is not
+    /// run.
+    #[test]
+    fn enclose_rectangle() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { ENCLOSE RECTANGLE A 0.1 0.3 }\nR2 { ENCLOSE RECTANGLE A 0.3 0.1 }\n\
+                    R3 { NOT ENCLOSE RECTANGLE A 0.1 0.3 }\nR4 { ENCLOSE RECTANGLE B 0.1 0.3 }\nR5 { ENCLOSE RECTANGLE B 0.1 0.3 ORTHOGONAL ONLY }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 300)),
+            ((1, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(0, 0, 100, 250)),
+            ((2, 0), rect(0, 0, 250, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), None, Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
