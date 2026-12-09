@@ -513,6 +513,13 @@ impl Nets {
     }
 }
 
+/// The nets of a layer selecting whole polygons of a connected layer: as tiles, or as exact polygons (angled
+/// shapes on either side) with the net of each.
+enum SelNet {
+    Tiles(NetLayer),
+    Exact(Rc<Vec<Polygon>>, Vec<usize>),
+}
+
 /// The pairs (piece of `a`, piece of `b`) sharing area, where `a` or `b` holds angled shapes (exact). A piece is
 /// the polygons of one connected part of a layer.
 fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize, usize)>, String> {
@@ -653,26 +660,44 @@ impl Ctx<'_> {
         let nets = self.nets()?;
         // a listed layer that selects whole polygons of a connected layer (`X NOT INTERACT Y`) keeps their nets
         let mut extra: HashMap<String, NetLayer> = HashMap::new();
+        let mut extra_angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         for l in &layers {
-            if !nets.layers.contains_key(l) {
-                if let Some(x) = self.selected_net_layer(l, &nets)? {
-                    extra.insert(l.clone(), x);
+            if !nets.layers.contains_key(l) && !nets.angled.contains_key(l) {
+                match self.selected_net_layer(l, &nets)? {
+                    Some(SelNet::Tiles(x)) => {
+                        extra.insert(l.clone(), x);
+                    }
+                    Some(SelNet::Exact(ps, net)) => {
+                        extra_angled.insert(l.clone(), (ps, net));
+                    }
+                    None => {}
                 }
             }
         }
         let nets = Rc::new(Nets {
             layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect(),
-            angled: nets.angled.clone(),
+            angled: nets.angled.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra_angled).collect(),
         });
         let pu = self.per_um;
         // per net: area and perimeter per listed layer
         let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
         for l in &layers {
             // a listed layer no CONNECT names yet shares no net with the gate: it adds nothing
-            let Some((_, ts, net, _)) = nets.layers.get(l) else {
-                if nets.angled.contains_key(l) {
-                    return Err(nets.absent(form, l));
+            // a layer with angled shapes: exact area; the perimeter is a sum of square roots, in floating point
+            if let Some((ps, net)) = nets.angled.get(l) {
+                for (j, p) in ps.iter().enumerate() {
+                    let per: f64 = std::iter::once(&p.hull)
+                        .chain(&p.holes)
+                        .flat_map(|r| r.windows(2))
+                        .map(|w| (f64::from(w[1].0 - w[0].0)).hypot(f64::from(w[1].1 - w[0].1)))
+                        .sum();
+                    let e = stats.entry(net[j]).or_default().entry(l.clone()).or_default();
+                    e.0 += area2(p) as f64 / 2.0 / (pu * pu);
+                    e.1 += per / pu;
                 }
+                continue;
+            }
+            let Some((_, ts, net, _)) = nets.layers.get(l) else {
                 self.poly(&Item::Layer(l.clone()))?;
                 continue;
             };
@@ -684,10 +709,11 @@ impl Ctx<'_> {
                 e.1 += per as f64 / pu;
             }
         }
-        let Some((_, gts, gnet, _)) = nets.layers.get(&gate) else {
-            return Err(nets.absent(form, &gate));
+        let (gbox, gnet): (Vec<Rect>, Vec<usize>) = match (nets.layers.get(&gate), nets.angled.get(&gate)) {
+            (Some((_, gts, gnet, _)), _) => (gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect(), gnet.clone()),
+            (None, Some((ps, gnet))) => (ps.iter().map(hull_box).collect(), gnet.clone()),
+            _ => return Err(nets.absent(form, &gate)),
         };
-        let gbox: Vec<Rect> = gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect();
         let prior_vals: Option<Rc<Vec<(Rect, f64)>>> = match &prior {
             Some(p) => {
                 // the prior output evaluates (and keeps its values) at its own place
@@ -754,6 +780,10 @@ impl Ctx<'_> {
         if accumulate {
             self.last_acc = Some(Rc::new(keep_vals));
         }
+        if let Some((ps, fnet)) = nets.angled.get(&layers[0]) {
+            let keep: Vec<Polygon> = ps.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).map(|(_, p)| p.clone()).collect();
+            return Ok(angled_value(keep));
+        }
         let Some((_, fts, fnet, _)) = nets.layers.get(&layers[0]) else {
             return Err(nets.absent(form, &layers[0]));
         };
@@ -764,7 +794,7 @@ impl Ctx<'_> {
     /// A layer defined as whole polygons selected from a connected layer (`X INTERACT ...`, `X NOT INSIDE ...`
     /// and the other selections): each polygon keeps the net of the polygon of X it is. None when the layer is
     /// not such a selection.
-    fn selected_net_layer(&mut self, name: &str, nets: &Nets) -> Result<Option<NetLayer>, String> {
+    fn selected_net_layer(&mut self, name: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
         let toks = match self.locals.get(name).or_else(|| self.defs.get(name)) {
             Some(t) => t.clone(),
             None => return Ok(None),
@@ -783,8 +813,27 @@ impl Ctx<'_> {
         if !op_ok && !nar {
             return Ok(None);
         }
+        // angled shapes on either side: each polygon takes the one net of the pieces of X it shares area with
+        let v = self.layer(name)?;
+        if nets.angled.contains_key(&x) || matches!(v, Value::Angled(_)) {
+            let (xs, xnet): (Vec<Vec<Polygon>>, &[usize]) = match (nets.angled.get(&x), nets.layers.get(&x)) {
+                (Some((ps, net)), _) => (ps.iter().map(|p| vec![p.clone()]).collect(), net),
+                (None, Some((_, ts, net, _))) => (ts.iter().map(|t| ba::polygons_of_rects(t)).collect(), net),
+                _ => return Ok(None),
+            };
+            let sel = as_polygons(v)?;
+            let groups: Vec<Vec<Polygon>> = sel.iter().map(|p| vec![p.clone()]).collect();
+            let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); sel.len()];
+            for (i, j) in angled_overlaps(&groups, &xs)? {
+                seen[i].insert(xnet[j]);
+            }
+            if seen.iter().any(|n| n.len() != 1) {
+                return Ok(None);
+            }
+            return Ok(Some(SelNet::Exact(sel, seen.iter().map(|n| *n.iter().next().expect("one net")).collect())));
+        }
         let Some((xm, _, xnet, xof)) = nets.layers.get(&x) else { return Ok(None) };
-        let m = self.poly(&Item::Layer(name.to_string()))?;
+        let m = as_poly(v)?;
         let cs = components(&m);
         let mut of = vec![0usize; m.tiles.len()];
         let mut netv = Vec::new();
@@ -806,7 +855,7 @@ impl Ctx<'_> {
             netv.push(*seen.iter().next().expect("one net"));
         }
         let tiles: Vec<Vec<Rect>> = cs.iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect();
-        Ok(Some((m, tiles, netv, of)))
+        Ok(Some(SelNet::Tiles((m, tiles, netv, of))))
     }
 
     /// The nets of the CONNECT statements this evaluation sees. CONNECT a b: polygons of a and b that overlap
@@ -4278,6 +4327,26 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), None], "{r:?}");
         assert!(r[2].1.as_deref().unwrap_or("").contains("C holding angled shapes in the connectivity"), "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): NET AREA RATIO reads a layer with angled shapes by its exact area. P holds
+    /// two diamonds (areas 20000 and 5000 units, 0.02 and 0.005 um2), each over one 20 x 20 gate of G: ratios 50
+    /// and 12.5; with P as the gate layer, 0.02 and 0.08. S, the angled polygons a NET AREA RATIO keeps, keeps
+    /// their nets (a listed layer).
+    #[test]
+    fn net_area_ratio_on_angled_layers() {
+        let deck = "LAYER P 1\nLAYER G 2\nCONNECT P G\nR1 { NET AREA RATIO P G > 20 }\nR2 { NET AREA RATIO P G > 12.5 }\n\
+                    R3 { NET AREA RATIO G P > 0.05 }\nR4 { NET AREA RATIO P G >= 12.5 }\nS = NET AREA RATIO P G > 20\n\
+                    R5 { NET AREA RATIO S G > 0 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((1, 0), vec![(1050, 0), (1100, 50), (1050, 100), (1000, 50)]),
+            ((2, 0), rect(90, 90, 110, 110)),
+            ((2, 0), rect(1040, 40, 1060, 60)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), Some(2), Some(1)], "{r:?}");
     }
 
     /// Rule (as on orthogonal shapes): STAMP S = STAMP P BY M gives each polygon of P the net of the polygons of
