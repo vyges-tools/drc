@@ -476,8 +476,10 @@ impl Ctx<'_> {
         // per net: area and perimeter per listed layer
         let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
         for l in &layers {
+            // a listed layer no CONNECT names yet shares no net with the gate: it adds nothing
             let Some((_, ts, net)) = nets.layers.get(l) else {
-                return Err(format!("form not run: {form} with {l} not in the connectivity"));
+                self.poly(&Item::Layer(l.clone()))?;
+                continue;
             };
             for (j, t) in ts.iter().enumerate() {
                 let m = Merged::from_tiles(t);
@@ -487,7 +489,9 @@ impl Ctx<'_> {
                 e.1 += per as f64 / pu;
             }
         }
-        let (_, gts, gnet) = &nets.layers[&gate];
+        let Some((_, gts, gnet)) = nets.layers.get(&gate) else {
+            return Err(format!("form not run: {form} with {gate} not in the connectivity"));
+        };
         let gbox: Vec<Rect> = gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect();
         let prior_vals: Option<Rc<Vec<(Rect, f64)>>> = match &prior {
             Some(p) => {
@@ -534,14 +538,19 @@ impl Ctx<'_> {
             if accumulate {
                 keep_vals.extend(gates.iter().map(|&j| (gbox[j], v)));
             }
-            if compare_f(v, &cmp, lim) {
+            // the value to a part in 1e9, so a limit met exactly (0.1 / 0.01 against 10) is met, not missed by
+            // the last bit of a binary fraction
+            let snapped = (v * 1e9).round() / 1e9;
+            if compare_f(snapped, &cmp, lim) {
                 kept_nets.push(*net);
             }
         }
         if accumulate {
             self.last_acc = Some(Rc::new(keep_vals));
         }
-        let (_, fts, fnet) = &nets.layers[&layers[0]];
+        let Some((_, fts, fnet)) = nets.layers.get(&layers[0]) else {
+            return Err(format!("form not run: {form} with {} not in the connectivity", layers[0]));
+        };
         let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
         Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
     }
@@ -2555,6 +2564,23 @@ mod tests {
         // R2 does not run: M is not connected before it; R3: 11 > 10; R4: 11 + 3 > 12 (11 alone is not);
         // R5: the diode takes 100 off; R6: M (0.11 um2) is not over 0.2; R7: P's perimeter 0.8 / 0.01 = 80
         assert_eq!(c, [Some(1), None, Some(1), Some(1), Some(0), Some(0), Some(2)], "{r:?}");
+    }
+
+    /// Rule: a ratio exactly at the limit is not over it (ten 0.1 x 0.1 contacts on a 0.1 x 0.1 gate: 10, not
+    /// > 10, though 0.1 / 0.01 is not exactly 10 in binary); a listed layer no CONNECT names adds nothing.
+    #[test]
+    fn net_area_ratio_at_the_limit() {
+        let deck = "LAYER P 1\nLAYER G 2\nLAYER C 3\nLAYER D 4\nCONNECT P G\nCONNECT C P\n\
+                    R1 { NET AREA RATIO C G > 10 [ AREA ( C ) / AREA ( G ) ] }\nR2 { NET AREA RATIO C G > 9.99 }\n\
+                    R3 { NET AREA RATIO C D G > 9 [ AREA ( C ) / AREA ( G ) - AREA ( D ) ] }\n";
+        let mut shapes = vec![((2, 0), rect(0, 0, 100, 100)), ((1, 0), rect(0, 0, 2000, 100))];
+        for k in 0..10 {
+            shapes.push(((3, 0), rect(k * 200, 0, k * 200 + 100, 100)));
+        }
+        shapes.push(((4, 0), rect(5000, 0, 9000, 4000)));
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(0), Some(10), Some(10)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
