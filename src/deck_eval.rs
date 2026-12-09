@@ -398,8 +398,9 @@ pub(crate) struct Nets {
     layers: HashMap<String, NetLayer>,
 }
 
-/// One layer in the connectivity: the layer, its polygons' tiles, the net of each polygon.
-type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>);
+/// One layer in the connectivity: the layer, its polygons' tiles, the net of each polygon, the polygon of each
+/// tile of the layer.
+type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
 
 impl Ctx<'_> {
     fn um(&self, v: f64) -> i64 {
@@ -520,7 +521,7 @@ impl Ctx<'_> {
         let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
         for l in &layers {
             // a listed layer no CONNECT names yet shares no net with the gate: it adds nothing
-            let Some((_, ts, net)) = nets.layers.get(l) else {
+            let Some((_, ts, net, _)) = nets.layers.get(l) else {
                 self.poly(&Item::Layer(l.clone()))?;
                 continue;
             };
@@ -532,7 +533,7 @@ impl Ctx<'_> {
                 e.1 += per as f64 / pu;
             }
         }
-        let Some((_, gts, gnet)) = nets.layers.get(&gate) else {
+        let Some((_, gts, gnet, _)) = nets.layers.get(&gate) else {
             return Err(format!("form not run: {form} with {gate} not in the connectivity"));
         };
         let gbox: Vec<Rect> = gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect();
@@ -602,7 +603,7 @@ impl Ctx<'_> {
         if accumulate {
             self.last_acc = Some(Rc::new(keep_vals));
         }
-        let Some((_, fts, fnet)) = nets.layers.get(&layers[0]) else {
+        let Some((_, fts, fnet, _)) = nets.layers.get(&layers[0]) else {
             return Err(format!("form not run: {form} with {} not in the connectivity", layers[0]));
         };
         let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
@@ -641,8 +642,8 @@ impl Ctx<'_> {
             let tiles: Vec<Vec<Rect>> = cs.iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect();
             base.insert(name.clone(), n);
             n += tiles.len();
-            comp_of.insert(name.clone(), of);
-            layers.insert(name.clone(), (m, tiles, Vec::new()));
+            comp_of.insert(name.clone(), of.clone());
+            layers.insert(name.clone(), (m, tiles, Vec::new(), of));
         }
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -1009,7 +1010,7 @@ impl Ctx<'_> {
                     _ => return Err(format!("form not run: {form} on an expression")),
                 };
                 let nets = self.nets()?;
-                let Some((m, ts, net)) = nets.layers.get(&name) else {
+                let Some((m, ts, net, _)) = nets.layers.get(&name) else {
                     return Err(format!("form not run: {form} on {name}, not connected"));
                 };
                 let _ = m;
@@ -1387,6 +1388,15 @@ impl Ctx<'_> {
                 // constraint for angled pairs). Shapes here are orthogonal (a layer with an angled shape does not
                 // run), so every pair qualifies under both readings and the option changes nothing.
                 let mut have: Vec<String> = opts.into_iter().filter(|o| o != "REGION" && o != "ANGLED < 1").collect();
+                // CONNECTED / NOT CONNECTED: only pairs whose two shapes are on one net / on different nets
+                let mut conn_opt: Option<bool> = None;
+                if let Some(p) = have.windows(2).position(|w| w[0] == "NOT" && w[1] == "CONNECTED") {
+                    have.drain(p..p + 2);
+                    conn_opt = Some(false);
+                } else if let Some(p) = have.iter().position(|h| h == "CONNECTED") {
+                    have.remove(p);
+                    conn_opt = Some(true);
+                }
                 // PARA ONLY: only parallel pairs. With OPPOSITE every pair kept projects, so is parallel already.
                 if have.iter().any(|h| h == "OPPOSITE") {
                     if let Some(p) = have.windows(2).position(|w| w[0] == "PARA" && w[1] == "ONLY") {
@@ -1461,6 +1471,53 @@ impl Ctx<'_> {
                         Marker::Edges { a, b, value } => (*value == 0 && a == b && (a[0] != a[2] || a[1] != a[3])) || projecting(*a, *b),
                         _ => true,
                     });
+                }
+                if let Some(same) = conn_opt {
+                    let names: Vec<String> = ops
+                        .iter()
+                        .map(|o| match o {
+                            Item::Layer(n) => Ok(n.clone()),
+                            _ => Err(format!("form not run: {form} CONNECTED on an expression, not a connected layer")),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let (na, nb) = (names[0].clone(), names.last().expect("one operand or two").clone());
+                    let nets = self.nets()?;
+                    let net_at = |name: &str, s: [i32; 4]| -> Result<usize, String> {
+                        let (_, _, net, of) = nets.layers.get(name).ok_or_else(|| format!("form not run: {form} with {name} not in the connectivity"))?;
+                        if s[0] == s[2] && s[1] == s[3] {
+                            return Err(format!("form not run: {form} CONNECTED on a corner point-touch"));
+                        }
+                        // the point one unit inside the shape from the edge's middle
+                        let e = Edge { a: (s[0], s[1]), b: (s[2], s[3]) };
+                        let (ox, oy) = crate::drc::outward_edge(&e);
+                        let (mx, my) = ((s[0] + s[2]) / 2 - ox as i32, (s[1] + s[3]) / 2 - oy as i32);
+                        let m = &nets.layers[name].0;
+                        let q = Rect { x0: mx, y0: my, x1: mx + 1, y1: my + 1 };
+                        let j = m
+                            .idx
+                            .overlaps(&q)
+                            .into_iter()
+                            .find(|&j| {
+                                let t = m.tiles[j as usize];
+                                t.x0 <= mx && mx < t.x1 && t.y0 <= my && my < t.y1
+                            })
+                            .ok_or_else(|| format!("form not run: {form} with an edge not found on its layer"))?;
+                        Ok(net[of[j as usize]])
+                    };
+                    let mut kept = Vec::new();
+                    for m in r {
+                        if let Marker::Edges { a, b, value } = m {
+                            if value == 0 && a == b {
+                                return Err(format!("form not run: {form} CONNECTED on abutting or crossing shapes"));
+                            }
+                            if (net_at(&na, a)? == net_at(&nb, b)?) == same {
+                                kept.push(m);
+                            }
+                        } else {
+                            kept.push(m);
+                        }
+                    }
+                    r = kept;
                 }
                 if region {
                     let rs = r
@@ -2764,6 +2821,22 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1)], "{r:?}");
+    }
+
+    /// Rule: NOT CONNECTED keeps the pairs whose two shapes are on different nets, CONNECTED those on one net
+    /// (connectivity from the CONNECT statements). Three A bars 50 apart; the first two joined through C.
+    #[test]
+    fn connected_and_not_connected() {
+        let deck = "LAYER A 1\nLAYER C 2\nCONNECT A C\nR1 { EXT A < 0.06 OPPOSITE NOT CONNECTED }\nR2 { EXT A < 0.06 OPPOSITE CONNECTED }\nR3 { EXT A < 0.06 OPPOSITE }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 500)),
+            ((1, 0), rect(150, 0, 250, 500)),
+            ((1, 0), rect(300, 0, 400, 500)),
+            ((2, 0), rect(50, 400, 200, 450)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
     }
 
     /// Rule: a parenthesised constant is its value: EXPAND EDGE ... OUTSIDE BY ( 0.01 + 0.01 ) is BY 0.02.
