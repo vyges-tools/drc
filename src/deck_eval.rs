@@ -678,6 +678,66 @@ impl Ctx<'_> {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
             }
+            // EXTENT DRAWN ORIGINAL | layers [IGNORE layers]: the bounding box of the drawn shapes, of every layer
+            // (ORIGINAL) or of the layers named, less those after IGNORE. Whether ORIGINAL takes in layers the deck
+            // never declares is not settled: run when the box is the same either way.
+            f if f.starts_with("EXTENT DRAWN") => {
+                let (mut named, mut ignore, mut original, mut after) = (Vec::new(), Vec::new(), false, false);
+                for it in its {
+                    match it {
+                        Item::Words(w) => {
+                            for x in w {
+                                match x.as_str() {
+                                    "EXTENT" | "DRAWN" => {}
+                                    "ORIGINAL" => original = true,
+                                    "IGNORE" => after = true,
+                                    n if after => ignore.push(n.to_string()),
+                                    n => named.push(n.to_string()),
+                                }
+                            }
+                        }
+                        Item::Layer(n) if after => ignore.push(n.clone()),
+                        Item::Layer(n) => named.push(n.clone()),
+                        _ => return Err(format!("form not run: {form}")),
+                    }
+                }
+                let srcs = |names: &[String]| -> Result<Vec<(i16, Option<i16>)>, String> {
+                    names.iter().try_fold(Vec::new(), |mut v, n| {
+                        v.extend(self.map.get(n).ok_or_else(|| format!("form not run: {form} naming {n}, not a drawn layer"))?);
+                        Ok(v)
+                    })
+                };
+                let ign = srcs(&ignore)?;
+                let hit = |k: &(i16, i16), v: &[(i16, Option<i16>)]| v.iter().any(|(l, d)| *l == k.0 && d.is_none_or(|d| d == k.1));
+                let declared: Vec<(i16, Option<i16>)> = self.map.values().flatten().copied().collect();
+                let boxes = |pick: &dyn Fn(&(i16, i16)) -> bool| -> Option<Rect> {
+                    let mut bb: Option<Rect> = None;
+                    for (_, ps) in self.drawn.iter().filter(|(k, _)| pick(k) && !hit(k, &ign)) {
+                        for p in ps {
+                            for &(x, y) in p {
+                                bb = Some(bb.map_or(Rect { x0: x, y0: y, x1: x, y1: y }, |b| Rect {
+                                    x0: b.x0.min(x),
+                                    y0: b.y0.min(y),
+                                    x1: b.x1.max(x),
+                                    y1: b.y1.max(y),
+                                }));
+                            }
+                        }
+                    }
+                    bb
+                };
+                let bb = if original {
+                    let (all, decl) = (boxes(&|_| true), boxes(&|k| hit(k, &declared)));
+                    if all != decl {
+                        return Err(format!("form not run: {form} with shapes on undeclared layers widening the extent"));
+                    }
+                    all
+                } else {
+                    let v = srcs(&named)?;
+                    boxes(&|k| hit(k, &v))
+                };
+                poly(Merged::from_tiles(&bb.filter(|b| b.x1 > b.x0 && b.y1 > b.y0).into_iter().collect::<Vec<_>>()))
+            }
             // EXPAND EDGE E [INSIDE BY i] [OUTSIDE BY o] [EXTEND BY x]: each edge made a rectangle reaching i into
             // the shape it bounds and o out of it, lengthened by x at both ends; the union is a polygon layer.
             // CORNER FILL (the corner squares between neighbouring edges) is not run.
@@ -1949,6 +2009,22 @@ mod tests {
         let r = go(deck, &shapes);
         assert_eq!((&r[0].1, r[0].2), (&None, 1), "{r:?}");
         assert_eq!((&r[1].1, r[1].2), (&None, 1), "{r:?}");
+    }
+
+    /// Rule (interpretation): EXTENT DRAWN gives the bounding box of the drawn shapes, ORIGINAL of every layer,
+    /// a list of the layers named, IGNORE leaving some out. ORIGINAL runs when shapes on layers the deck never
+    /// declares do not widen the box.
+    #[test]
+    fn extent_drawn() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { AREA (EXTENT DRAWN ORIGINAL) < 0.0901 }\nR2 { AREA (EXTENT DRAWN ORIGINAL) < 0.09 }\n\
+                    R3 { AREA (EXTENT DRAWN ORIGINAL IGNORE B) < 0.0101 }\nR4 { AREA (EXTENT DRAWN A) < 0.0101 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(200, 200, 300, 300)), ((9, 0), rect(50, 50, 60, 60))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0), Some(1), Some(1)], "{r:?}");
+        // a shape on an undeclared layer outside the box: ORIGINAL not run
+        let wide = vec![((1, 0), rect(0, 0, 100, 100)), ((9, 0), rect(500, 500, 600, 600))];
+        assert!(go(deck, &wide)[0].1.as_deref().is_some_and(|w| w.contains("undeclared")));
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
