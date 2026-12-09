@@ -1208,9 +1208,14 @@ impl Ctx<'_> {
         if opts.iter().any(|o| o == "MEASURE") != opts.iter().any(|o| o == "ALL") {
             return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
         }
+        // REGION: the area of each pair, the rectangle between its two parts over their shared run (an opposite
+        // pair has no other reading)
+        let mut region = false;
         for o in &opts {
             if o == "OPPOSITE" {
                 opposite = true;
+            } else if o == "REGION" && !extended {
+                region = true;
             } else if o == "EXTENDED" || o == "SYMMETRIC" || o == "ABUT < 90" || o == "MEASURE" || o == "ALL" {
             } else if let (true, None, Ok(v)) = (extended, ext_value, o.parse::<f64>()) {
                 ext_value = Some(v);
@@ -1254,6 +1259,17 @@ impl Ctx<'_> {
         let ea = self.edges(ops[0])?;
         let eb = if ops.len() > 1 { Some(self.edges(ops[1])?) } else { None };
         let pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
+        if bracketed && region {
+            return Err(format!("form not run: {head} REGION with an operand in brackets"));
+        }
+        if region {
+            let eb = eb.as_deref().unwrap_or(&ea);
+            let rs = pairs
+                .iter()
+                .map(|p| region_of(seg_of(&ea[p.a], p.lo, p.hi), seg_of(&eb[p.b], p.lo, p.hi), p.dist, p.dist, true))
+                .collect::<Result<Vec<Region>, String>>()?;
+            return Ok(Value::Regions(Rc::new(rs)));
+        }
         if bracketed {
             Ok(Value::Edges(Rc::new(measured_parts(&ea, &pairs, eb.is_none()))))
         } else {
@@ -1928,6 +1944,8 @@ impl Ctx<'_> {
                     (h.starts_with("EXT ") || h.starts_with("INT "))
                         && o.iter().all(|x| {
                             ["OPPOSITE", "EXTENDED", "SYMMETRIC", "ABUT < 90", "MEASURE", "ALL"].contains(&x.as_str())
+                                // REGION with `== d`: no other path measures exactly d
+                                || (x == "REGION" && h.ends_with("== n"))
                                 || x.starts_with("PROJ >= ")
                                 || x.parse::<f64>().is_ok()
                         })
@@ -5009,6 +5027,26 @@ mod tests {
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 0), ("R4", 1), ("R5", 0), ("R6", 0)], "{got:?}");
+    }
+
+    /// Rule (SAB_S_4: `ESD_REGION = INT GATE_W SAB == 0.06 OPPOSITE REGION` with `GATE_W = GATE COIN EDGE PO`, then
+    /// `SAB NOT INTERACT ESD_REGION`): REGION on an opposite pair is the rectangle between its two parts over their
+    /// shared run, also where one operand is an edge layer (its edges directed, the solid on the left). Here the
+    /// gate's poly-side edge lies 100 inside SAB's edge: one region, 100 x 500, which the SAB it meets interacts with.
+    #[test]
+    fn opposite_region_on_an_edge_layer() {
+        let deck = "LAYER G 1\nLAYER P 2\nLAYER S 3\nGW = G COIN EDGE P\n\
+                    R1 { INT GW S == 0.1 OPPOSITE REGION }\nR2 { INT GW S == 0.09 OPPOSITE REGION }\n\
+                    R3 { S NOT INTERACT (INT GW S == 0.1 OPPOSITE REGION) }\nR4 { AREA (INT GW S == 0.1 OPPOSITE REGION) == 0.05 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 300, 500)),
+            ((2, 0), rect(0, -200, 300, 700)),
+            ((3, 0), rect(200, -100, 600, 600)),
+            ((3, 0), rect(2000, 0, 2400, 400)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1)], "{got:?}");
     }
 
     #[test]
