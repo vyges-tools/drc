@@ -3057,9 +3057,13 @@ impl Ctx<'_> {
                 poly(Merged::from_tiles(&[]))
             }
             // forms not read here whose every result is made from the shapes of their first layer (RECTANGLE ENC A B:
-            // A's rectangles; DFM SPACE A BY INT and INT/EXT A [B] ... INTERSECTING ONLY: pairs with an edge of A):
-            // with A empty there is nothing under every reading of the form
-            f if (f.starts_with("RECTANGLE ENC L L ") || f.starts_with("DFM SPACE L ") || ((f.starts_with("INT L ") || f.starts_with("EXT L ")) && f.ends_with("INTERSECTING ONLY")))
+            // A's rectangles; DFM SPACE A BY INT and INT/EXT A [B] ... INTERSECTING ONLY: pairs with an edge of A;
+            // DFM PROPERTY A B ...: A's polygons carrying the properties): with A empty there is nothing under every
+            // reading of the form
+            f if (f.starts_with("RECTANGLE ENC L L ")
+                || f.starts_with("DFM SPACE L ")
+                || f.starts_with("DFM PROPERTY L ")
+                || ((f.starts_with("INT L ") || f.starts_with("EXT L ")) && f.ends_with("INTERSECTING ONLY")))
                 && !ops.is_empty()
                 && self.value(ops[0]).is_ok_and(|v| match v {
                     Value::Poly(m) => m.tiles.is_empty(),
@@ -5265,6 +5269,22 @@ mod tests {
         assert_eq!(ran, [("R1", 0), ("R2", 0), ("R3", 0)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R4").contains("RECTANGLE ENC") && why("R5").contains("DFM SPACE"), "{got:?}");
+    }
+
+    /// Rule (POLYres_W_1 `(DFM PROPERTY Y1 L1 W1 OVERLAP ABUT ALSO [SQUARES = LENGTH(L1)/LENGTH(W1)] < 1) NOT INSIDE
+    /// NODRC`): DFM PROPERTY's output is polygons of its first layer carrying the computed properties, so with
+    /// that layer empty there is none whatever the property; with a polygon it stays not run (question 17).
+    #[test]
+    fn dfm_property_on_an_empty_first_layer() {
+        let deck = "LAYER Y 1\nLAYER L 2\nLAYER W 3\nLAYER N 4\n\
+                    R1 { (DFM PROPERTY Y L W OVERLAP ABUT ALSO [SQUARES = LENGTH(L)/LENGTH(W)] < 1) NOT INSIDE N }\n\
+                    R2 { DFM PROPERTY L Y W OVERLAP ABUT ALSO [SQUARES = LENGTH(Y)/LENGTH(W)] < 1 }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 100)), ((3, 0), rect(0, 0, 90, 1000))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R2").contains("DFM PROPERTY"), "{got:?}");
     }
 
     #[test]
