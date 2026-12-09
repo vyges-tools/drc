@@ -1403,7 +1403,7 @@ impl Ctx<'_> {
                 self.opposite(its)
             }
             _ if check_head(its).is_some_and(|(h, _)| {
-                ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())
+                ["EXT L < n", "EXT L L < n", "INT L < n", "INT L L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())
                     || ["EXT L > n < n", "EXT L L > n < n", "INT L > n < n", "ENC L L > n < n", "EXT L >= n < n", "EXT L L >= n < n", "INT L >= n < n", "ENC L L >= n < n"]
                         .contains(&h.as_str())
             }) =>
@@ -1493,7 +1493,33 @@ impl Ctx<'_> {
                 // SINGULAR (in every option set run here) adds the corner point-touches, distance 0, which the
                 // edge-pair measurement never reports. ENC's `within` already counts a corner point.
                 let touches = |x: &Merged, y: &Merged| if singular { corner_touches(x, y) } else { Vec::new() };
-                let r = if form.starts_with("INT") {
+                let r = if form.starts_with("INT") && ops.len() == 2 {
+                    // INT A B: the overlap of A and B narrower than d, between an edge of A and an edge of B (the
+                    // overlap's width pairs whose two sides come from the two layers). Touching without overlap
+                    // (ABUT, SINGULAR) is not settled for two layers: not run where A and B touch outside each
+                    // other.
+                    let b = self.poly(ops[1])?;
+                    if !corner_touches(&a, &b).is_empty() || !abutting(&a.edges(), &b.edges()).is_empty() {
+                        return Err(format!("form not run: {form} where the two layers touch without overlapping"));
+                    }
+                    let o = Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, Op::And));
+                    let (ea, eb) = (a.edges(), b.edges());
+                    let on = |s: [i32; 4], es: &[Edge]| {
+                        let (mx2, my2) = (s[0] + s[2], s[1] + s[3]);
+                        es.iter().any(|e| {
+                            let (x0, x1) = (e.a.0.min(e.b.0) * 2, e.a.0.max(e.b.0) * 2);
+                            let (y0, y1) = (e.a.1.min(e.b.1) * 2, e.a.1.max(e.b.1) * 2);
+                            x0 <= mx2 && mx2 <= x1 && y0 <= my2 && my2 <= y1
+                        })
+                    };
+                    narrow(&o, d)
+                        .into_iter()
+                        .filter(|m| match m {
+                            Marker::Edges { a: sa, b: sb, .. } => (on(*sa, &ea) && on(*sb, &eb)) || (on(*sa, &eb) && on(*sb, &ea)),
+                            _ => false,
+                        })
+                        .collect()
+                } else if form.starts_with("INT") {
                     let mut r = narrow(&a, d);
                     r.extend(touches(&a, &a));
                     r
@@ -3114,6 +3140,28 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: INT A B < d flags an overlap of A and B narrower than d, measured between an edge of A and an edge
+    /// of B; an overlap narrow only between two edges of one layer is not flagged. Layers that touch without
+    /// overlapping are not run.
+    #[test]
+    fn int_two_layers() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { INT A B < 0.1 ABUT < 90 SINGULAR REGION }\nR2 { INT A B < 0.04 ABUT < 90 SINGULAR }\n\
+                    R3 { INT C D < 0.1 ABUT < 90 SINGULAR }\nR4 { INT A D < 0.1 }\n";
+        let shapes = vec![
+            // A and B overlap 50 wide (x 150..200): flagged under 0.1, not under 0.04
+            ((1, 0), rect(0, 0, 200, 300)),
+            ((2, 0), rect(150, 0, 400, 300)),
+            // C a 50-wide bar wholly inside D: its width is between two C edges, not flagged
+            ((3, 0), rect(1000, 0, 1050, 300)),
+            ((4, 0), rect(900, -100, 1200, 400)),
+            // A touches D along an edge
+            ((1, 0), rect(800, 0, 900, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0), Some(0), None], "{r:?}");
     }
 
     /// Rule: with OPPOSITE, `<= n` takes in a pair exactly n apart (opposite distances are whole units). Bars
