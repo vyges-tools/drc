@@ -1314,6 +1314,14 @@ impl Ctx<'_> {
     }
 
     fn expr_forms(&mut self, its: &[Item]) -> Result<Value, String> {
+        // `NOT INTERACT A B ...` / `INTERACT A B ...`: the operation written first, the same as `A NOT INTERACT B ...`
+        if let [Item::Words(w), a @ (Item::Layer(_) | Item::Group(_)), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
+            if w.len() <= 2 && w.last().is_some_and(|x| x == "INTERACT") && (w.len() == 1 || w[0] == "NOT") {
+                let mut v = vec![a.clone(), Item::Words(w.clone()), b.clone()];
+                v.extend(rest.iter().cloned());
+                return self.expr_forms(&v);
+            }
+        }
         // a parenthesised constant (`BY ( 1.5 + 0.01 )`) is its value
         if its.iter().any(|i| matches!(i, Item::Group(g) if self.constant(g).is_some())) {
             let v: Vec<Item> = its
@@ -5284,6 +5292,17 @@ mod tests {
         let ring = vec![(0, 0), (300, 0), (300, 300), (0, 300), (0, 0), (100, 100), (100, 200), (200, 200), (200, 100), (100, 100)];
         let r = go(deck, &[((1, 0), ring)]);
         assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "{r:?}");
+    }
+
+    /// Rule: `NOT INTERACT A B` (the operation first, as AAR_NS writes it) is `A NOT INTERACT B`; `INTERACT A B`
+    /// likewise.
+    #[test]
+    fn interact_with_the_operation_first() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { NOT INTERACT A B }\nR2 { INTERACT A B }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(500, 0, 600, 100)), ((2, 0), rect(50, 50, 150, 150))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
