@@ -1512,7 +1512,11 @@ impl Ctx<'_> {
             // an island of L has no settled output (filled or not), so that layer does not run.
             // No constraint: every hole. INNER: the innermost holes, read either as holes holding no island of L or as
             // holes holding no hole of L; the readings agree on a hole without an island, the only kind run.
-            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" => {
+            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" | "HOLES L INNER EMPTY" | "HOLES L INNER L"
+                if form != "HOLES L INNER L" || matches!(ops.get(1), Some(Item::Layer(w)) if w == "EMPTY") =>
+            {
+                // EMPTY (holes holding no shape of L) agrees with every hole run here: a hole holding an island is
+                // not run anyway
                 let a = self.poly(ops[0])?;
                 let lim = nums.first().map_or(0, |n| (n * self.per_um * self.per_um).round() as i64);
                 let cmp = if nums.is_empty() { ">=" } else { form.split(' ').nth(2).expect("the form has a comparison") };
@@ -2689,6 +2693,22 @@ mod tests {
         assert_eq!(c, [Some(0), Some(1), Some(1), Some(1)], "{r:?}");
     }
 
+    /// Rule (interpretation): HOLES L INNER EMPTY is HOLES L INNER on holes holding no shape of L, the only kind
+    /// run. A ring around a 100 x 100 hole.
+    #[test]
+    fn holes_inner_empty() {
+        let deck = "LAYER A 1\nR1 { HOLES A INNER EMPTY }\nR2 { AREA (HOLES A INNER EMPTY) < 0.0101 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 200, 50)),
+            ((1, 0), rect(0, 150, 200, 200)),
+            ((1, 0), rect(0, 0, 50, 200)),
+            ((1, 0), rect(150, 0, 200, 200)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1)], "{r:?}");
+    }
+
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
     /// ALSO; NOT INTERACT is the rest; INSIDE counts a shared edge as inside; LAYER MAP picks one datatype.
     #[test]
@@ -3178,7 +3198,7 @@ mod tests {
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
                     E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
-                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A INNER EMPTY }\n\
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A EMPTY }\n\
                     RG { EXT A > 0.0437 < 0.0911 ABUT < 90 SINGULAR }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
