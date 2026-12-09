@@ -2085,9 +2085,12 @@ impl Ctx<'_> {
                 // point-touches are dropped below
                 let _ = core;
                 // EXT or INT with an option not read here, on an operand with no shapes: no pair exists to keep or
-                // drop, so the result is empty under every reading of the option
-                if !known && !enc {
-                    for o in &ops {
+                // drop, so the result is empty under every reading of the option. ENC the same where its first
+                // (inner) operand has no shapes: every enclosure pair needs an edge of it (an inner shape outside
+                // the outer layer, OUTSIDE ALSO included, is still a shape of it).
+                let enc_unread = enc && (!known || !have.iter().any(|h| h == "ABUT < 90"));
+                if (!known && !enc) || enc_unread {
+                    for o in if enc { &ops[..1] } else { &ops[..] } {
                         let empty = match self.value(o)? {
                             Value::Poly(m) => m.tiles.is_empty(),
                             Value::Angled(ps) => ps.is_empty(),
@@ -5210,6 +5213,23 @@ mod tests {
         assert_eq!(ran, [("R1", 0), ("R2", 1)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R3").contains("BEVEL"), "{got:?}");
+    }
+
+    /// Rule (V1_EN_1 and the other `ENC A B < d ABUT<90 SINGULAR OVERLAP OUTSIDE ALSO` rules, NWresSTI_EN_3 `ENC ...
+    /// SINGULAR` without ABUT): every enclosure pair needs an edge of the inner layer A, so with A empty the result
+    /// is empty under any reading of the options; with A holding a shape they stay not run. The outer layer empty
+    /// is not enough (an inner shape outside it is measured).
+    #[test]
+    fn enc_with_unread_options_on_an_empty_inner_layer() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\n\
+                    R1 { ENC A B < 0.04 ABUT<90 SINGULAR OVERLAP OUTSIDE ALSO REGION }\nR2 { ENC A B < 0.04 SINGULAR }\n\
+                    R3 { ENC C B < 0.04 ABUT<90 SINGULAR OVERLAP OUTSIDE ALSO }\nR4 { ENC C A < 0.04 SINGULAR }\nR5 { (ENC A B < 0.04 OPPOSITE) NOT INSIDE C }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 1000, 1000)), ((3, 0), rect(100, 100, 200, 200))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0), ("R2", 0), ("R5", 0)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R3").contains("OUTSIDE") && why("R4").contains("SINGULAR"), "{got:?}");
     }
 
     #[test]
