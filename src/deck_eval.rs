@@ -1335,7 +1335,13 @@ impl Ctx<'_> {
                 // ANGLED < 1: pairs with no angled edge (read as a count of angled edges in the pair, or as a separate
                 // constraint for angled pairs). Shapes here are orthogonal (a layer with an angled shape does not
                 // run), so every pair qualifies under both readings and the option changes nothing.
-                let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION" && o != "ANGLED < 1").collect();
+                let mut have: Vec<String> = opts.into_iter().filter(|o| o != "REGION" && o != "ANGLED < 1").collect();
+                // PARA ONLY: only parallel pairs. With OPPOSITE every pair kept projects, so is parallel already.
+                if have.iter().any(|h| h == "OPPOSITE") {
+                    if let Some(p) = have.windows(2).position(|w| w[0] == "PARA" && w[1] == "ONLY") {
+                        have.drain(p..p + 2);
+                    }
+                }
                 // EXT and INT: SINGULAR and ABUT < 90 each add their own part (corner point-touches, abutting
                 // edges), so either may be absent; ENC runs only with both, the set its measurement was proven with
                 let enc = head.contains("ENC");
@@ -2707,6 +2713,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1)], "{r:?}");
+    }
+
+    /// Rule: PARA ONLY (parallel pairs only) adds nothing to OPPOSITE, whose pairs project and so are parallel;
+    /// without OPPOSITE it is not run.
+    #[test]
+    fn para_only_with_opposite() {
+        let deck = "LAYER A 1\nR1 { EXT A < 0.1 OPPOSITE PARA ONLY }\nR2 { EXT A < 0.1 OPPOSITE }\nR3 { EXT A < 0.1 PARA ONLY }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(150, 0, 250, 100)), ((1, 0), rect(300, 150, 400, 250))];
+        let r = go(deck, &shapes);
+        assert_eq!((&r[0].1, r[0].2), (&None, r[1].2), "{r:?}");
+        assert!(r[2].1.is_some(), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
