@@ -1639,7 +1639,10 @@ mod tests {
     type Shape = ((i16, i16), Vec<(i32, i32)>);
 
     fn go(deck: &str, shapes: &[Shape]) -> Vec<(String, Option<String>, usize)> {
-        let dir = std::env::temp_dir().join(format!("deck-eval-{}-{}", std::process::id(), deck.len()));
+        // one directory per call: tests run in parallel, and two decks of the same length once shared one
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("deck-eval-{}-{k}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("d.cal"), deck).unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
