@@ -1236,6 +1236,11 @@ impl Ctx<'_> {
                 "<=" => range.hi = Some((v, true)),
                 ">" => range.lo = Some((v, false)),
                 ">=" => range.lo = Some((v, true)),
+                // `== d`: `<= d` less `< d`; an opposite pair's distance is a whole number of units, so exactly d
+                "==" => {
+                    range.lo = Some((v, true));
+                    range.hi = Some((v, true));
+                }
                 _ => return Err(format!("form not run: {head} comparison {c}")),
             }
             i += 2;
@@ -4984,6 +4989,26 @@ mod tests {
             ],
             "{got:?}"
         );
+    }
+
+    /// Rule (`== d` with OPPOSITE, SAB_S_4 `ESD_REGION = INT GATE_W SAB == 0.06 OPPOSITE REGION`): exactly d, read
+    /// as `<= d` less `< d`. Opposite pairs are measured square across, a whole number of units, so a pair 100
+    /// apart is in at 0.1 and out at 0.099 and 0.101, for EXT and for INT of two layers.
+    #[test]
+    fn exactly_with_opposite() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\n\
+                    R1 { EXT A == 0.1 OPPOSITE }\nR2 { EXT A == 0.099 OPPOSITE }\nR3 { EXT A == 0.101 OPPOSITE }\n\
+                    R4 { INT B C == 0.1 OPPOSITE }\nR5 { INT B C == 0.099 OPPOSITE }\nR6 { INT B C == 0.15 OPPOSITE }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(200, 0, 300, 100)),
+            ((1, 0), rect(450, 0, 550, 100)),
+            ((2, 0), rect(1000, 0, 1200, 500)),
+            ((3, 0), rect(1100, 0, 1300, 500)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 0), ("R4", 1), ("R5", 0), ("R6", 0)], "{got:?}");
     }
 
     #[test]
