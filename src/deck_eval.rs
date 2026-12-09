@@ -37,7 +37,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
@@ -70,6 +70,8 @@ pub const FORMS: &[&str] = &[
     "NOT RECTANGLE L ORTHOGONAL ONLY",
     "L COIN EDGE L",
     "L [NOT] INSIDE EDGE L",
+    "L [NOT] TOUCH L [cmp n]",
+    "TOUCH L L",
     "L [NOT] OUTSIDE EDGE L",
     "L INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
@@ -675,6 +677,58 @@ impl Ctx<'_> {
                 }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
+            }
+            // TOUCH: polygons of A sharing part of an edge with B from outside, `== n` counting the B polygons so
+            // touched. Whether a polygon that also overlaps B touches, and whether a corner point is a touch, is not
+            // settled; a layout holding such a polygon is not run.
+            "L TOUCH L" | "L NOT TOUCH L" | "TOUCH L L" | "L TOUCH L == n" | "L TOUCH L > n" | "L TOUCH L < n"
+            | "L TOUCH L >= n" | "L TOUCH L <= n" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let bc = components(&b);
+                let mut comp_of = vec![0usize; b.tiles.len()];
+                for (k, c) in bc.iter().enumerate() {
+                    for &i in c {
+                        comp_of[i] = k;
+                    }
+                }
+                let mut keep_tiles: Vec<Rect> = Vec::new();
+                let want = !form.starts_with("L NOT");
+                let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    let (mut ov, mut pt) = (false, false);
+                    let mut touched: BTreeSet<usize> = BTreeSet::new();
+                    for t in &ts {
+                        for j in b.idx.within(t, 1, None) {
+                            let u = b.tiles[j as usize];
+                            let ox = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+                            let oy = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+                            match (ox, oy) {
+                                (x, y) if x > 0 && y > 0 => ov = true,
+                                (0, 0) => pt = true,
+                                (x, y) if x >= 0 && y >= 0 => {
+                                    touched.insert(comp_of[j as usize]);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if ov && !touched.is_empty() {
+                        return Err(format!("form not run: {form} with a polygon both overlapping and touching the other layer"));
+                    }
+                    if touched.is_empty() && pt {
+                        return Err(format!("form not run: {form} with a polygon meeting the other layer at a corner point only"));
+                    }
+                    let n = touched.len() as i64;
+                    let sel = match cmp {
+                        Some(c) => compare(n, c, nums[0].round() as i64),
+                        None => n > 0,
+                    };
+                    if sel == want {
+                        keep_tiles.extend(ts);
+                    }
+                }
+                poly(Merged::from_tiles(&keep_tiles))
             }
             // Only a corner-point contact: some tile meets the other layer at a point, none by overlap or edge.
             "L INTERACT L SINGULAR ONLY" => {
@@ -1627,6 +1681,31 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(1), None], "{r:?}");
+    }
+
+    /// Rule (interpretation; the decks use TOUCH for butted taps and active pieces): TOUCH keeps the polygons of A
+    /// sharing part of an edge with B from outside, `== n` those touching n polygons of B; NOT TOUCH the rest. A
+    /// polygon inside B (overlap, no shared outside edge) does not touch under any reading; one both overlapping
+    /// and touching, or meeting B at a corner point only, is not settled and the layout is not run.
+    #[test]
+    fn touch_and_touch_counts() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { A TOUCH B }\nR2 { A NOT TOUCH B }\nR3 { A TOUCH B == 2 }\nR4 { TOUCH A B }\nR5 { C TOUCH B }\n";
+        let shapes = vec![
+            // a1 butts one B on its right; a2 butts B on both sides; a3 lies inside a B; a4 is apart
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(100, 0, 200, 100)),
+            ((1, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(900, 0, 1000, 100)),
+            ((2, 0), rect(1100, 0, 1200, 100)),
+            ((2, 0), rect(2000, 0, 2300, 300)),
+            ((1, 0), rect(2100, 100, 2200, 200)),
+            ((1, 0), rect(3000, 0, 3100, 100)),
+            // C meets B at a corner point only
+            ((3, 0), rect(200, 100, 300, 200)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(2), Some(1), Some(2), None], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
