@@ -776,6 +776,7 @@ fn deck_scan(args: &[String]) {
     // the problems read_deck reports: the script runs', the statements', and undefined names
     // (with encrypted blocks, a name the readable text never defines may be defined in one: counted apart)
     let undefined = vyges_drc::deck::undefined(&stmts, &vyges_drc::deck::symbols(&stmts));
+    let (by_options, undefined) = vyges_drc::deck::split_option_names(undefined, &un.inactive_defs);
     let (undefined, hidden) = if un.encrypted.is_empty() { (undefined, Vec::new()) } else { (Vec::new(), undefined) };
     let problems = [un.script_problems.clone(), problems, undefined].concat();
     let mut macros = 0;
@@ -820,6 +821,9 @@ fn deck_scan(args: &[String]) {
     }
     for f in &un.scripts {
         println!("script file (read by running it): {f}");
+    }
+    if !by_options.is_empty() {
+        println!("uses of names defined only on lines the options leave out: {}", by_options.len());
     }
     if !un.encrypted.is_empty() {
         println!("encrypted blocks (not readable, not read): {}", un.encrypted.len());
