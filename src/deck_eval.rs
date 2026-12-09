@@ -888,6 +888,36 @@ impl Ctx<'_> {
                     )),
                 }
             }
+            // WITH EDGE: the polygons of A with an edge of E lying on their boundary (over a run of positive
+            // length); `cmp n` counts those edges of E; NOT WITH EDGE the rest of A.
+            "L WITH EDGE L" | "L NOT WITH EDGE L" | "L WITH EDGE L == n" | "L WITH EDGE L > n" | "L WITH EDGE L < n"
+            | "L WITH EDGE L >= n" | "L WITH EDGE L <= n" => {
+                let (a, e) = (self.poly(ops[0])?, self.edges(ops[1])?);
+                let want = !form.starts_with("L NOT");
+                let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                let mut keep: Vec<Rect> = Vec::new();
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    let bb = grown(&bbox_of(&ts).expect("a polygon has a tile"), 1);
+                    let bnd = Merged::from_tiles(&ts).edges();
+                    let n = e
+                        .iter()
+                        .filter(|x| {
+                            let q = crate::drc::bbox_edge(x);
+                            q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1
+                                && !edges_and(std::slice::from_ref(*x), &bnd).is_empty()
+                        })
+                        .count() as i64;
+                    let sel = match cmp {
+                        Some(k) => compare(n, k, nums[0].round() as i64),
+                        None => n > 0,
+                    };
+                    if sel == want {
+                        keep.extend(ts);
+                    }
+                }
+                poly(Merged::from_tiles(&keep))
+            }
             // ENCLOSE: the polygons of A wholly covering a polygon of B (B INSIDE A, read as INSIDE is); `cmp n`
             // counts the B polygons so held; NOT ENCLOSE the rest of A.
             "L ENCLOSE L" | "L NOT ENCLOSE L" | "L ENCLOSE L == n" | "L ENCLOSE L > n" | "L ENCLOSE L < n" | "L ENCLOSE L >= n"
@@ -2025,6 +2055,18 @@ mod tests {
         // a shape on an undeclared layer outside the box: ORIGINAL not run
         let wide = vec![((1, 0), rect(0, 0, 100, 100)), ((9, 0), rect(500, 500, 600, 600))];
         assert!(go(deck, &wide)[0].1.as_deref().is_some_and(|w| w.contains("undeclared")));
+    }
+
+    /// Rule (interpretation): WITH EDGE keeps the polygons of A having edges of E on their boundary, `== n`
+    /// counting those edges; NOT WITH EDGE the rest. E = the vertical sides of A (LENGTH-selected): a1 has two,
+    /// a2 (wider than tall, its vertical sides short) none.
+    #[test]
+    fn with_edge() {
+        let deck = "LAYER A 1\nE = LENGTH A > 0.15\nV = ANGLE E == 90\nR1 { A WITH EDGE V }\nR2 { A WITH EDGE V == 2 }\nR3 { A NOT WITH EDGE V }\nR4 { A WITH EDGE V == 1 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 200)), ((1, 0), rect(1000, 0, 1200, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
