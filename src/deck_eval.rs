@@ -5131,6 +5131,18 @@ mod tests {
         assert_eq!(c, [Some(2), Some(2), Some(4)], "{r:?}");
     }
 
+    /// Rule: INT A B measures the overlap of A and B (edges of the two layers with their insides facing), not how
+    /// far A reaches past B. NP_O_1 `INT SDN AA < 0.12 ABUT>0<90 SINGULAR REGION` on an AA wholly inside NP by
+    /// 0.11 has an overlap the AA's full width: no pair. An NP crossing the AA with 0.1 of overlap is one.
+    #[test]
+    fn int_two_layers_is_the_overlap_not_the_enclosure() {
+        let deck = "LAYER SDN 52\nLAYER AA 2\nR1 { INT SDN AA < 0.12 ABUT>0<90 SINGULAR REGION }\n";
+        let r = go(deck, &[((2, 0), rect(0, 0, 300, 300)), ((52, 0), rect(-110, -110, 410, 410))]);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 0), "{r:?}");
+        let r = go(deck, &[((2, 0), rect(0, 0, 300, 300)), ((52, 0), rect(200, -110, 600, 410))]);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "{r:?}");
+    }
+
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
     /// a layout with one is not run. NOT ANGLE keeps what ANGLE drops (the two horizontal edges of a box).
     #[test]
