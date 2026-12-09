@@ -498,6 +498,39 @@ pub(crate) struct Ctx<'a> {
 pub(crate) struct Nets {
     /// layer name -> (layer, its polygons' tiles, the net of each polygon)
     layers: HashMap<String, NetLayer>,
+    /// a layer holding angled shapes -> its exact polygons and the net of each
+    angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)>,
+}
+
+impl Nets {
+    /// Why a layer has no tiles in the connectivity: it holds angled shapes, or no CONNECT names it.
+    fn absent(&self, form: &str, name: &str) -> String {
+        if self.angled.contains_key(name) {
+            format!("form not run: {form} with {name} holding angled shapes in the connectivity")
+        } else {
+            format!("form not run: {form} with {name} not in the connectivity")
+        }
+    }
+}
+
+/// The pairs (piece of `a`, piece of `b`) sharing area, where `a` or `b` holds angled shapes (exact). A piece is
+/// the polygons of one connected part of a layer.
+fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize, usize)>, String> {
+    let bx = |ps: &[Polygon]| ps.iter().map(hull_box).reduce(|u, v| Rect { x0: u.x0.min(v.x0), y0: u.y0.min(v.y0), x1: u.x1.max(v.x1), y1: u.y1.max(v.y1) });
+    let bb: Vec<Option<Rect>> = b.iter().map(|q| bx(q)).collect();
+    let mut out = Vec::new();
+    for (i, p) in a.iter().enumerate() {
+        let Some(pb) = bx(p) else { continue };
+        for (j, q) in b.iter().enumerate() {
+            let Some(qb) = bb[j] else { continue };
+            if pb.x0.max(qb.x0) < pb.x1.min(qb.x1) && pb.y0.max(qb.y0) < pb.y1.min(qb.y1)
+                && !ba::boolean_polygons(p, q, Op::And).map_err(refused)?.is_empty()
+            {
+                out.push((i, j));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// One layer in the connectivity: the layer, its polygons' tiles, the net of each polygon, the polygon of each
@@ -627,13 +660,19 @@ impl Ctx<'_> {
                 }
             }
         }
-        let nets = Rc::new(Nets { layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect() });
+        let nets = Rc::new(Nets {
+            layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect(),
+            angled: nets.angled.clone(),
+        });
         let pu = self.per_um;
         // per net: area and perimeter per listed layer
         let mut stats: BTreeMap<usize, HashMap<String, (f64, f64)>> = BTreeMap::new();
         for l in &layers {
             // a listed layer no CONNECT names yet shares no net with the gate: it adds nothing
             let Some((_, ts, net, _)) = nets.layers.get(l) else {
+                if nets.angled.contains_key(l) {
+                    return Err(nets.absent(form, l));
+                }
                 self.poly(&Item::Layer(l.clone()))?;
                 continue;
             };
@@ -646,7 +685,7 @@ impl Ctx<'_> {
             }
         }
         let Some((_, gts, gnet, _)) = nets.layers.get(&gate) else {
-            return Err(format!("form not run: {form} with {gate} not in the connectivity"));
+            return Err(nets.absent(form, &gate));
         };
         let gbox: Vec<Rect> = gts.iter().map(|t| bbox_of(t).expect("a polygon has a tile")).collect();
         let prior_vals: Option<Rc<Vec<(Rect, f64)>>> = match &prior {
@@ -716,7 +755,7 @@ impl Ctx<'_> {
             self.last_acc = Some(Rc::new(keep_vals));
         }
         let Some((_, fts, fnet, _)) = nets.layers.get(&layers[0]) else {
-            return Err(format!("form not run: {form} with {} not in the connectivity", layers[0]));
+            return Err(nets.absent(form, &layers[0]));
         };
         let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
         Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
@@ -803,10 +842,21 @@ impl Ctx<'_> {
             names.push(sname.clone());
         }
         let mut layers: HashMap<String, NetLayer> = HashMap::new();
+        let mut angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         let mut base: HashMap<String, usize> = HashMap::new();
         let mut comp_of: HashMap<String, Vec<usize>> = HashMap::new();
         let mut n = 0;
         for name in &names {
+            // a layer with angled shapes joins as exact polygons (each polygon one piece of a net)
+            if let Value::Angled(ps) = self.layer(name)? {
+                if stamps.iter().any(|(sn, b)| sn == name || b == name) {
+                    return Err(format!("form not run: STAMP with {name} holding angled shapes"));
+                }
+                base.insert(name.clone(), n);
+                n += ps.len();
+                angled.insert(name.clone(), (ps, Vec::new()));
+                continue;
+            }
             let m = self.poly(&Item::Layer(name.clone()))?;
             let cs = components(&m);
             let mut of = vec![0usize; m.tiles.len()];
@@ -829,7 +879,37 @@ impl Ctx<'_> {
             }
             x
         }
+        // per rectilinear polygon, its exact polygons (for a join with an angled layer), made when first needed
+        let mut exact: HashMap<String, Rc<Vec<Vec<Polygon>>>> = HashMap::new();
+        let mut as_exact = |name: &str| -> Rc<Vec<Vec<Polygon>>> {
+            exact
+                .entry(name.to_string())
+                .or_insert_with(|| match angled.get(name) {
+                    Some((ps, _)) => Rc::new(ps.iter().map(|p| vec![p.clone()]).collect()),
+                    // per piece of the layer, in piece order, its polygons
+                    None => Rc::new(layers[name].1.iter().map(|ts| ba::polygons_of_rects(ts)).collect()),
+                })
+                .clone()
+        };
+        for c in &connects {
+            let pairs: Vec<(&String, &String)> = match c.iter().position(|w| w == "BY") {
+                Some(p) => c[..p].iter().map(|a| (a, &c[p + 1])).collect(),
+                None => c.windows(2).map(|w| (&w[0], &w[1])).collect(),
+            };
+            for (a, b) in pairs {
+                if angled.contains_key(a) || angled.contains_key(b) {
+                    let (pa, pb) = (as_exact(a), as_exact(b));
+                    for (i, j) in angled_overlaps(&pa, &pb)? {
+                        let (x, y) = (find(&mut parent, base[a] + i), find(&mut parent, base[b] + j));
+                        parent[x] = y;
+                    }
+                }
+            }
+        }
         let join = |a: &str, b: &str, parent: &mut Vec<usize>| {
+            if angled.contains_key(a) || angled.contains_key(b) {
+                return;
+            }
             let (la, lb) = (&layers[a], &layers[b]);
             for (j, ts) in la.1.iter().enumerate() {
                 for t in ts {
@@ -881,7 +961,10 @@ impl Ctx<'_> {
         for (name, l) in layers.iter_mut() {
             l.2 = (0..l.1.len()).map(|j| find(&mut parent, base[name] + j)).collect();
         }
-        let r = Rc::new(Nets { layers });
+        for (name, l) in angled.iter_mut() {
+            l.1 = (0..l.0.len()).map(|j| find(&mut parent, base[name] + j)).collect();
+        }
+        let r = Rc::new(Nets { layers, angled });
         self.nets.insert(k, r.clone());
         Ok(r)
     }
@@ -1269,6 +1352,9 @@ impl Ctx<'_> {
                 };
                 let nets = self.nets()?;
                 let Some((m, ts, net, _)) = nets.layers.get(&name) else {
+                    if nets.angled.contains_key(&name) {
+                        return Err(nets.absent(&form, &name));
+                    }
                     return Err(format!("form not run: {form} on {name}, not connected"));
                 };
                 let _ = m;
@@ -1925,7 +2011,7 @@ impl Ctx<'_> {
                     let (na, nb) = (names[0].clone(), names.last().expect("one operand or two").clone());
                     let nets = self.nets()?;
                     let net_at = |name: &str, s: [i32; 4]| -> Result<usize, String> {
-                        let (_, _, net, of) = nets.layers.get(name).ok_or_else(|| format!("form not run: {form} with {name} not in the connectivity"))?;
+                        let (_, _, net, of) = nets.layers.get(name).ok_or_else(|| nets.absent(&form, name))?;
                         if s[0] == s[2] && s[1] == s[3] {
                             return Err(format!("form not run: {form} CONNECTED on a corner point-touch"));
                         }
@@ -4105,6 +4191,27 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): a layer with angled shapes joins the connectivity, its polygons joining
+    /// those of the other layer they share area with (exact). C is a 45-degree strap over the first two A bars
+    /// (and only touching the third at a point): bars 1-2 are one net, bar 3 another. A form reading the tiles of
+    /// the angled layer itself (NET AREA on C) is not run by name.
+    #[test]
+    fn angled_layer_in_the_connectivity() {
+        let deck = "LAYER A 1\nLAYER C 2\nCONNECT A C\nR1 { EXT A < 0.06 OPPOSITE NOT CONNECTED }\nR2 { EXT A < 0.06 OPPOSITE CONNECTED }\n\
+                    R3 { NET AREA C > 0 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 500)),
+            ((1, 0), rect(150, 0, 250, 500)),
+            ((1, 0), rect(300, 0, 400, 500)),
+            ((2, 0), vec![(50, 300), (100, 300), (250, 450), (200, 450)]),
+            ((2, 0), vec![(260, 450), (300, 490), (260, 490)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), None], "{r:?}");
+        assert!(r[2].1.as_deref().unwrap_or("").contains("C holding angled shapes in the connectivity"), "{r:?}");
     }
 
     /// Rule: a layer selecting whole polygons of a connected layer (`X NOT INTERACT Y`, or NET AREA RATIO X ...,
