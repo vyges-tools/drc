@@ -2245,7 +2245,8 @@ impl Ctx<'_> {
                 }
                 Ok(Value::Results(Rc::new(r)))
             }
-            "SIZE L BY n" | "SIZE L BY - n" => {
+            // `L SIZE BY n`: the layer written first, the same SIZE
+            "SIZE L BY n" | "SIZE L BY - n" | "L SIZE BY n" | "L SIZE BY - n" => {
                 let d = self.um(nums[0]) as i32;
                 if let Some(v) = self.angled_operands(&ops[..1])? {
                     return Ok(angled_value(size_angled(&v[0], if form.ends_with("- n") { -d } else { d })?));
@@ -5052,6 +5053,16 @@ mod tests {
         let r = go(deck, &shapes);
         assert_eq!((r[0].1.clone(), r[0].2), (None, 0), "{r:?}");
         assert!(r[1].1.as_deref().unwrap_or("").contains("CORNER, TO, EDGE"), "{r:?}");
+    }
+
+    /// Rule: `L SIZE BY n` (the layer first, as ACT_D_2 writes it) is SIZE L BY n.
+    #[test]
+    fn size_with_the_layer_first() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { (A SIZE BY 0.01) XOR B }\nR2 { A SIZE BY 0.01 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(-10, -10, 110, 110))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(0), Some(1)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
