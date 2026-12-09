@@ -926,7 +926,10 @@ impl Ctx<'_> {
                 u.dedup();
                 let known = have.iter().all(|h| want.contains(&h.as_str()) || h == "OPPOSITE") && have.len() == u.len();
                 let core = have.iter().filter(|h| *h != "OPPOSITE").count();
-                if !known || (enc && !opposite && core != want.len()) || (enc && opposite && !have.iter().any(|h| h == "ABUT < 90")) {
+                // ENC needs ABUT < 90 (its measurement takes in a shape on the boundary); without SINGULAR its corner
+                // point-touches are dropped below
+                let _ = core;
+                if !known || (enc && !have.iter().any(|h| h == "ABUT < 90")) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
                 let singular = have.iter().any(|h| h == "SINGULAR");
@@ -971,6 +974,9 @@ impl Ctx<'_> {
                     r
                 };
                 let mut r = r;
+                if enc && !singular {
+                    r.retain(|m| !matches!(m, Marker::Edges { a, value: 0, .. } if a[0] == a[2] && a[1] == a[3]));
+                }
                 if opposite {
                     r.retain(|m| match m {
                         // a stitch or abutting edges (value 0, one box) stay as they are
@@ -1735,7 +1741,7 @@ mod tests {
 
     /// Rule (interpretation): for EXT and INT, SINGULAR adds the corner point-touches and ABUT < 90 the abutting
     /// edges, each on its own: without SINGULAR a corner touch gives nothing, without ABUT < 90 two layers
-    /// touching along an edge give nothing; the measured pairs are the same either way. ENC runs only with both.
+    /// touching along an edge give nothing; the measured pairs are the same either way. ENC needs ABUT < 90.
     #[test]
     fn singular_and_abut_each_optional() {
         let deck = "LAYER A 1\nLAYER B 2\nR1 { EXT A B < 0.1 }\nR2 { EXT A B < 0.1 SINGULAR }\nR3 { EXT A B < 0.1 ABUT < 90 }\n\
@@ -1751,7 +1757,7 @@ mod tests {
         ];
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
-        assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), None], "{r:?}");
+        assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), Some(3)], "{r:?}");
     }
 
     /// Rule: a measurement pairs edges of its operands, so an edge-layer operand with no edges (ANGLE == 45 of
@@ -1931,6 +1937,18 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(1), Some(0)], "{r:?}");
+    }
+
+    /// Rule (interpretation): ENC with ABUT < 90 and no SINGULAR measures as with SINGULAR, leaving out only
+    /// the corner point-touches (a point stitch). A1 inside B1 by 50 on all sides but 20 on the right: one
+    /// result either way.
+    #[test]
+    fn enc_without_singular() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { ENC A B < 0.03 ABUT < 90 }\nR2 { ENC A B < 0.03 ABUT < 90 SINGULAR }\n";
+        let shapes = vec![((1, 0), rect(50, 50, 180, 150)), ((2, 0), rect(0, 0, 200, 200))];
+        let r = go(deck, &shapes);
+        assert_eq!((&r[0].1, r[0].2), (&None, 1), "{r:?}");
+        assert_eq!((&r[1].1, r[1].2), (&None, 1), "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
