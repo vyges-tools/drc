@@ -2297,11 +2297,14 @@ impl Ctx<'_> {
             // LENGTH selects edges by their own length, and its result is an edge layer (so it can feed EXT, COIN
             // EDGE and the rest): on a polygon layer its boundary edges (maximal, a straight side is one edge), on an
             // edge layer each edge as that layer holds it. As a rule's output, one result per edge.
-            "LENGTH L < n" | "LENGTH L <= n" | "LENGTH L > n" | "LENGTH L >= n" | "LENGTH L == n" => {
+            // LENGTH with one comparison or a range (both bounds must hold)
+            "LENGTH L < n" | "LENGTH L <= n" | "LENGTH L > n" | "LENGTH L >= n" | "LENGTH L == n" | "LENGTH L > n < n"
+            | "LENGTH L >= n < n" | "LENGTH L > n <= n" | "LENGTH L >= n <= n" => {
                 let a = self.edges(ops[0])?;
-                let lim = self.um(nums[0]);
-                let cmp = form.split(' ').nth(2).expect("the form has a comparison");
-                let kept: Vec<Edge> = a.iter().filter(|e| compare(e.len(), cmp, lim)).cloned().collect();
+                let cmps: Vec<&str> = form.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
+                let lims: Vec<i64> = nums.iter().map(|&n| self.um(n)).collect();
+                let kept: Vec<Edge> =
+                    a.iter().filter(|e| cmps.iter().zip(&lims).all(|(c, l)| compare(e.len(), c, *l))).cloned().collect();
                 Ok(Value::Edges(Rc::new(kept)))
             }
             // AREA: the polygons whose area meets the constraint (one or two), compared in whole square database
@@ -5116,6 +5119,16 @@ mod tests {
         // SIZE by 0.1 jumps the 45 gap between the arms (R3 one)
         assert_eq!(c[..3], [Some(0), Some(0), Some(1)], "{r:?}");
         assert!(r[3].1.as_deref().unwrap_or("").contains("outside the INSIDE OF layer"), "{r:?}");
+    }
+
+    /// Rule: LENGTH L >= a <= b keeps the edges whose length meets both bounds. A 100 x 300 rectangle: two edges
+    /// 100 long, two 300 long.
+    #[test]
+    fn length_range() {
+        let deck = "LAYER A 1\nR1 { LENGTH A >= 0.1 <= 0.2 }\nR2 { LENGTH A > 0.1 < 0.4 }\nR3 { LENGTH A >= 0.05 <= 0.4 }\n";
+        let r = go(deck, &[((1, 0), rect(0, 0, 100, 300))]);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(2), Some(4)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
