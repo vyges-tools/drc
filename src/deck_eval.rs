@@ -98,6 +98,7 @@ pub const FORMS: &[&str] = &[
     "ANGLE L cmp n [cmp n] with n 0, 45 or 90 (any angle; exact)",
     "L [NOT] TOUCH L [cmp n], TOUCH L L, L [NOT] ENCLOSE L [cmp n], L [NOT] WITH EDGE L [cmp n] (any angle)",
     "L WITH WIDTH cmp n, WITH WIDTH L cmp n (any angle: an angled polygon only where its box is no wider than n)",
+    "SIZE L BY [-] n [UNDEROVER|OVERUNDER] (any angle: edges of whole-unit length, corners of 90 degrees or more, every moved vertex on the grid)",
     "EXT L [L] < n, INT L < n, [L] ENC L [L] < n [ABUT < a] [SINGULAR] [OPPOSITE] [REGION] (any angle; Euclidean, exact; REGION where exact and on the grid; ENC with every inner shape inside)",
 ];
 
@@ -1973,15 +1974,22 @@ impl Ctx<'_> {
                 Ok(Value::Results(Rc::new(r)))
             }
             "SIZE L BY n" | "SIZE L BY - n" => {
-                let a = self.poly(ops[0])?;
                 let d = self.um(nums[0]) as i32;
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    return Ok(angled_value(size_angled(&v[0], if form.ends_with("- n") { -d } else { d })?));
+                }
+                let a = self.poly(ops[0])?;
                 poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
             }
             // UNDEROVER: sized under by n, then over by n (a part narrower than 2n goes); OVERUNDER the other way
             // round (a gap narrower than 2n fills). Each step is the plain SIZE above.
             "SIZE L BY n UNDEROVER" | "SIZE L BY n OVERUNDER" => {
-                let a = self.poly(ops[0])?;
                 let d = self.um(nums[0]) as i32;
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    let s = if form.ends_with("UNDEROVER") { -d } else { d };
+                    return Ok(angled_value(size_angled(&size_angled(&v[0], s)?, -s)?));
+                }
+                let a = self.poly(ops[0])?;
                 poly(if form.ends_with("UNDEROVER") { grow(&shrink(&a, d), d) } else { shrink(&grow(&a, d), d) })
             }
             // LENGTH selects edges by their own length, and its result is an edge layer (so it can feed EXT, COIN
@@ -2958,6 +2966,82 @@ fn hull_box(p: &Polygon) -> Rect {
 /// The closed boxes meet (a point in common is enough).
 fn boxes_meet(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// A moved edge line: a point on it over a common denominator `(x, y) / l`, `l`, and the edge's direction.
+type MovedLine = ((i128, i128), i128, (i128, i128));
+
+/// SIZE BY `d` (negative: inward) on polygons holding angled edges: every edge moved square across by `d` and
+/// its neighbours' moved lines met, then the rings merged (interpretation: the reference sizes an edge square
+/// across; how it puts an off-grid result on the grid is not public). Exact or not run by name: an edge whose
+/// length is not a whole number of units moves to an irrational line (every 45-degree edge does), a corner under
+/// 90 degrees on the side it moves from has no settled treatment (extended or cut), a moved vertex off the grid,
+/// and a moved ring crossing itself (a part narrower than 2d) are each not run. Orthogonal polygons give the
+/// square-cornered result of the orthogonal SIZE.
+fn size_angled(ps: &[Polygon], d: i32) -> Result<Vec<Polygon>, String> {
+    if d == 0 {
+        return Ok(ps.to_vec());
+    }
+    // within 2^24 units every product below fits 128 bits
+    if ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)).flatten().any(|q| q.0.abs() > 1 << 24 || q.1.abs() > 1 << 24) {
+        return Err("form not run: SIZE of angled shapes past 2^24 units (outside the exact range)".into());
+    }
+    let d = i128::from(d);
+    let mut out: Vec<Polygon> = Vec::new();
+    for p in ps {
+        let mut rings: Vec<Vec<(i32, i32)>> = Vec::new();
+        for r in std::iter::once(&p.hull).chain(&p.holes) {
+            let pts = &r[..r.len() - 1];
+            let n = pts.len();
+            // each edge's moved line: a point on it (x/den, y/den) and its direction; outward is the right side
+            let mut lines: Vec<MovedLine> = Vec::with_capacity(n);
+            for i in 0..n {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                let (dx, dy) = (i128::from(b.0) - i128::from(a.0), i128::from(b.1) - i128::from(a.1));
+                let l2 = dx * dx + dy * dy;
+                let l = (l2 as f64).sqrt().round() as i128;
+                if l * l != l2 {
+                    return Err(format!(
+                        "form not run: SIZE of an angled edge ({}, {})-({}, {}): moved square across, it lands on an irrational line (off the grid)",
+                        a.0, a.1, b.0, b.1
+                    ));
+                }
+                // a + d (dy, -dx) / l, kept over the common denominator l
+                lines.push(((i128::from(a.0) * l + d * dy, i128::from(a.1) * l - d * dx), l, (dx, dy)));
+            }
+            let mut ring: Vec<(i32, i32)> = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                let (p0, l0, u) = lines[(i + n - 1) % n];
+                let (p1, l1, v) = lines[i];
+                // the corner's turn: an inside angle under 90 degrees on the moving side has no settled treatment
+                let cross = u.0 * v.1 - u.1 * v.0;
+                let dot = u.0 * v.0 + u.1 * v.1;
+                if dot < 0 && ((d > 0 && cross > 0) || (d < 0 && cross < 0)) {
+                    return Err(format!("form not run: SIZE at a corner under 90 degrees at ({}, {}) (corner treatment not settled)", pts[i].0, pts[i].1));
+                }
+                // meet: p0/l0 + s u = p1/l1 + t v; s = cross(p1/l1 - p0/l0, v) / cross(u, v)
+                let (wx, wy) = (p1.0 * l0 - p0.0 * l1, p1.1 * l0 - p0.1 * l1); // over l0 l1
+                let sn = wx * v.1 - wy * v.0; // s = sn / (l0 l1 cross)
+                let den = l0 * l1 * cross;
+                let (xn, yn) = (p0.0 * l1 * cross + sn * u.0, p0.1 * l1 * cross + sn * u.1); // over l0 l1 cross
+                if den == 0 || xn % den != 0 || yn % den != 0 {
+                    return Err(format!("form not run: SIZE moves the vertex at ({}, {}) off the grid", pts[i].0, pts[i].1));
+                }
+                let (x, y) = (xn / den, yn / den);
+                ring.push((i32::try_from(x).map_err(|_| "form not run: SIZE out of range".to_string())?, i32::try_from(y).map_err(|_| "form not run: SIZE out of range".to_string())?));
+            }
+            ring.push(ring[0]);
+            rings.push(ring);
+        }
+        let hull = rings.remove(0);
+        // a ring that turned over (its signed area changed sign) is a part narrower than 2d: not settled here
+        let a2 = |r: &[(i32, i32)]| -> i128 { r.windows(2).map(|w| i128::from(w[0].0) * i128::from(w[1].1) - i128::from(w[1].0) * i128::from(w[0].1)).sum() };
+        if a2(&hull) <= 0 || rings.iter().any(|h| a2(h) >= 0) {
+            return Err("form not run: SIZE turns a ring over (a part narrower than twice the size)".into());
+        }
+        out.push(Polygon { hull, holes: rings });
+    }
+    ba::boolean_polygons(&out, &[], Op::Or).map_err(refused)
 }
 
 /// The polygons of `a` that `keep` accepts.
@@ -4849,6 +4933,30 @@ mod tests {
         assert!(why("R11").contains("width at an angle not settled"), "{got:?}");
         assert!(why("R12").contains("both overlapping and touching"), "{got:?}");
         assert!(why("R13").contains("at a point only"), "{got:?}");
+    }
+
+    /// Rule (interpretation): SIZE moves every edge square across. On a pentagon whose slanted edge is (-40, 30)
+    /// (length 50) growing by 30 moves that edge by (18, 24) and every corner lands on the grid: the result is the
+    /// pentagon B exactly. A 45-degree edge moves to an irrational line, and a corner under 90 degrees has no
+    /// settled treatment: each is not run by name.
+    #[test]
+    fn angled_size() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER D 3\nLAYER T 4\nR1 { (SIZE A BY 0.03) XOR B }\nR2 { SIZE A BY 0.03 }\n\
+                    R3 { SIZE D BY 0.01 }\nR4 { SIZE T BY 0.01 }\nR5 { SIZE A BY 0.03 UNDEROVER }\n";
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (80, 0), (80, 30), (40, 60), (0, 60)]),
+            ((2, 0), vec![(-30, -30), (110, -30), (110, 45), (50, 90), (-30, 90)]),
+            ((3, 0), vec![(1100, 0), (1200, 100), (1100, 200), (1000, 100)]),
+            ((4, 0), vec![(2000, 0), (2040, 0), (2040, 30)]),
+        ];
+        let got = go(deck, &shapes);
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert_eq!((&got[0].1, got[0].2), (&None, 0), "{got:?}");
+        assert_eq!((&got[1].1, got[1].2), (&None, 1), "{got:?}");
+        assert!(why("R3").contains("irrational line"), "{got:?}");
+        assert!(why("R4").contains("corner under 90 degrees"), "{got:?}");
+        // shrinking the pentagon by 30 turns it over (60 tall): not run by name
+        assert!(why("R5").contains("turns a ring over") || why("R5").contains("off the grid"), "{got:?}");
     }
 
     /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)
