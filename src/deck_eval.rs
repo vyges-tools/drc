@@ -108,7 +108,17 @@ impl Region {
 
 /// The region of one measured pair (two edges `(x1, y1, x2, y2)` and their distance), for a check measured
 /// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
-fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64) -> Result<Region, String> {
+/// Two parallel segments that project onto each other over a run of positive length.
+fn projecting(a: [i32; 4], b: [i32; 4]) -> bool {
+    let (ah, bh) = (a[1] == a[3] && a[0] != a[2], b[1] == b[3] && b[0] != b[2]);
+    let (av, bv) = (a[0] == a[2] && a[1] != a[3], b[0] == b[2] && b[1] != b[3]);
+    let over = |p0: i32, p1: i32, q0: i32, q1: i32| p0.min(p1).max(q0.min(q1)) < p0.max(p1).min(q0.max(q1));
+    (ah && bh && over(a[0], a[2], b[0], b[2])) || (av && bv && over(a[1], a[3], b[1], b[3]))
+}
+
+/// The region of one measured pair; `opposite`: measured square across, so a projecting pair's region is the
+/// rectangle over the shared run, exact.
+fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64, opposite: bool) -> Result<Region, String> {
     let bb = |s: [i32; 4]| Rect { x0: s[0].min(s[2]), y0: s[1].min(s[3]), x1: s[0].max(s[2]), y1: s[1].max(s[3]) };
     let (ra, rb) = (bb(a), bb(b));
     if value == 0 {
@@ -137,12 +147,14 @@ fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64) -> Result<Region, Str
     if horiz(&ra) && horiz(&rb) {
         if let Some((lo, hi, el, eh)) = span(ra.x0, ra.x1, rb.x0, rb.x1) {
             let (y0, y1) = (ra.y0.min(rb.y0), ra.y0.max(rb.y0));
+            let (el, eh) = if opposite { (lo, hi) } else { (el, eh) };
             return Ok(Region { lo: Some(Rect { x0: lo, y0, x1: hi, y1 }), hi: Rect { x0: el, y0, x1: eh, y1 } });
         }
     }
     if vert(&ra) && vert(&rb) {
         if let Some((lo, hi, el, eh)) = span(ra.y0, ra.y1, rb.y0, rb.y1) {
             let (x0, x1) = (ra.x0.min(rb.x0), ra.x0.max(rb.x0));
+            let (el, eh) = if opposite { (lo, hi) } else { (el, eh) };
             return Ok(Region { lo: Some(Rect { x0, y0: lo, x1, y1: hi }), hi: Rect { x0, y0: el, x1, y1: eh } });
         }
     }
@@ -743,12 +755,15 @@ impl Ctx<'_> {
                 // EXT and INT: SINGULAR and ABUT < 90 each add their own part (corner point-touches, abutting
                 // edges), so either may be absent; ENC runs only with both, the set its measurement was proven with
                 let enc = head.contains("ENC");
-                let known = have.iter().all(|h| want.contains(&h.as_str())) && have.len() == {
-                    let mut u = have.clone();
-                    u.dedup();
-                    u.len()
-                };
-                if !known || (enc && have.len() != want.len()) {
+                // OPPOSITE: only pairs whose edges project onto each other, measured square across (a corner pair,
+                // a corner point-touch among them, is not opposite)
+                let opposite = have.iter().any(|h| h == "OPPOSITE");
+                let mut u = have.clone();
+                u.sort();
+                u.dedup();
+                let known = have.iter().all(|h| want.contains(&h.as_str()) || h == "OPPOSITE") && have.len() == u.len();
+                let core = have.iter().filter(|h| *h != "OPPOSITE").count();
+                if !known || (enc && !opposite && core != want.len()) || (enc && opposite && !have.iter().any(|h| h == "ABUT < 90")) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
                 let singular = have.iter().any(|h| h == "SINGULAR");
@@ -792,11 +807,19 @@ impl Ctx<'_> {
                     r.extend(touches(&a, &a));
                     r
                 };
+                let mut r = r;
+                if opposite {
+                    r.retain(|m| match m {
+                        // a stitch or abutting edges (value 0, one box) stay as they are
+                        Marker::Edges { a, b, value } => (*value == 0 && a == b && (a[0] != a[2] || a[1] != a[3])) || projecting(*a, *b),
+                        _ => true,
+                    });
+                }
                 if region {
                     let rs = r
                         .iter()
                         .map(|m| match m {
-                            Marker::Edges { a, b, value } => region_of(*a, *b, *value, d),
+                            Marker::Edges { a, b, value } => region_of(*a, *b, *value, d, opposite),
                             _ => Err("form not run: REGION of a result that is not an edge pair".to_string()),
                         })
                         .collect::<Result<Vec<Region>, String>>()?;
@@ -1562,6 +1585,28 @@ mod tests {
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
         let r = run(&st, &d, 1000.0, &[]).0;
         assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
+    }
+
+    /// Rule (interpretation): OPPOSITE keeps only pairs whose edges project onto each other, measured square
+    /// across: a corner-to-corner pair is not one; with REGION a projecting pair's region is the rectangle over
+    /// the shared run, exact even where one edge goes on past it. A1 and B1 face each other 50 apart over half
+    /// their length (B1 shifted); A2 and B2 are diagonal, 30 apart at the corners.
+    #[test]
+    fn opposite_keeps_projecting_pairs() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { EXT A B < 0.1 ABUT < 90 OPPOSITE }\nR2 { EXT A B < 0.1 ABUT < 90 }\n\
+                    R3 { AREA (EXT A B < 0.1 ABUT < 90 OPPOSITE REGION) < 0.0026 }\nR4 { ENC A B < 0.1 ABUT < 90 OPPOSITE }\n\
+                    R5 { AREA (EXT A B < 0.1 ABUT < 90 OPPOSITE REGION) < 0.0024 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(150, 50, 250, 150)),
+            ((1, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(1120, 120, 1220, 220)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R1: A1-B1 only; R2 adds the A2-B2 corner pair; R3/R5: the region is the 50 x 50 rectangle between A1
+        // and B1 (area 0.0025), not widened past the shared run; R4 runs
+        assert_eq!(c, [Some(1), Some(2), Some(1), Some(2), Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
