@@ -849,9 +849,6 @@ impl Ctx<'_> {
         for name in &names {
             // a layer with angled shapes joins as exact polygons (each polygon one piece of a net)
             if let Value::Angled(ps) = self.layer(name)? {
-                if stamps.iter().any(|(sn, b)| sn == name || b == name) {
-                    return Err(format!("form not run: STAMP with {name} holding angled shapes"));
-                }
                 base.insert(name.clone(), n);
                 n += ps.len();
                 angled.insert(name.clone(), (ps, Vec::new()));
@@ -938,6 +935,24 @@ impl Ctx<'_> {
         // each stamped polygon takes the one net of the stamping-layer polygons it overlaps (over none: its own;
         // over two or more nets: not settled, not run)
         for (sname, b) in &stamps {
+            // with angled shapes on either side, the pieces sharing area (exact)
+            if angled.contains_key(sname) || angled.contains_key(b) {
+                let (ps, pb) = (as_exact(sname), as_exact(b));
+                let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ps.len()];
+                for (i, j) in angled_overlaps(&ps, &pb)? {
+                    seen[i].insert(find(&mut parent, base[b] + j));
+                }
+                for (i, nets) in seen.iter().enumerate() {
+                    if nets.len() > 1 {
+                        return Err(format!("form not run: STAMP {sname} with a polygon over two nets of {b}"));
+                    }
+                    if let Some(&n) = nets.iter().next() {
+                        let x = find(&mut parent, base[sname] + i);
+                        parent[x] = n;
+                    }
+                }
+                continue;
+            }
             let (ls, lb) = (&layers[sname], &layers[b]);
             for (j, ts) in ls.1.iter().enumerate() {
                 let mut seen: BTreeSet<usize> = BTreeSet::new();
@@ -2388,7 +2403,10 @@ impl Ctx<'_> {
                 poly(Merged::from_tiles(&keep))
             }
             // STAMP A BY B: A's polygons, each with the net of the B polygons it overlaps (see `nets`)
-            "STAMP L BY L" => Ok(Value::Poly(self.poly(ops[0])?)),
+            "STAMP L BY L" => match self.value(ops[0])? {
+                v @ Value::Angled(_) => Ok(v),
+                v => Ok(Value::Poly(as_poly(v)?)),
+            },
             // DRAWN SKEW: the drawn edges that are neither orthogonal nor at 45 degrees. Run only where the layout
             // has none (an empty edge layer); a skew edge is not read here.
             "DRAWN SKEW" => {
@@ -4212,6 +4230,29 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), None], "{r:?}");
         assert!(r[2].1.as_deref().unwrap_or("").contains("C holding angled shapes in the connectivity"), "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): STAMP S = STAMP P BY M gives each polygon of P the net of the polygons of
+    /// M it shares area with, also where M holds angled shapes (exact). Bars 1 and 2 sit on one 45-degree strap,
+    /// bar 3 on another; a polygon over two nets of M is not run.
+    #[test]
+    fn stamp_by_an_angled_layer() {
+        let deck = "LAYER M 1\nLAYER P 2\nLAYER Q 3\nCONNECT M Q\nS = STAMP P BY M\n\
+                    R1 { EXT S < 0.06 OPPOSITE CONNECTED }\nR2 { EXT S < 0.06 OPPOSITE NOT CONNECTED }\n";
+        let shapes = vec![
+            ((1, 0), vec![(50, 300), (100, 300), (250, 450), (200, 450)]),
+            ((1, 0), vec![(320, 300), (380, 300), (380, 360)]),
+            ((2, 0), rect(0, 0, 100, 500)),
+            ((2, 0), rect(150, 0, 250, 500)),
+            ((2, 0), rect(300, 0, 400, 500)),
+            ((4, 0), rect(0, 1000, 10, 1010)),
+            ((4, 0), rect(60, 290, 390, 310)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1)], "{r:?}");
+        let r = go(&deck.replace("STAMP P BY", "STAMP P2 BY").replace("LAYER P 2", "LAYER P2 4"), &shapes);
+        assert!(r[0].1.as_deref().unwrap_or("").contains("over two nets of M"), "{r:?}");
     }
 
     /// Rule: a layer selecting whole polygons of a connected layer (`X NOT INTERACT Y`, or NET AREA RATIO X ...,
