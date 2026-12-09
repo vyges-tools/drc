@@ -819,6 +819,9 @@ fn deck_scan(args: &[String]) {
     for f in &un.scripts {
         println!("script file (read by running it): {f}");
     }
+    if !un.encrypted.is_empty() {
+        println!("encrypted blocks (not readable, not read): {}", un.encrypted.len());
+    }
     for u in &un.unclosed {
         println!("unclosed: {u}");
     }
