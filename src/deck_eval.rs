@@ -692,12 +692,28 @@ impl Ctx<'_> {
             return Ok(n.clone());
         }
         let mut names: Vec<String> = Vec::new();
-        for c in &self.connects[..k] {
+        // STAMP S = STAMP A BY B: S's polygons take the net of the polygons of B they overlap (a stamped layer is
+        // connected through B; one overlapping two nets of B is not run)
+        let mut stamps: Vec<(String, String)> = self
+            .defs
+            .iter()
+            .filter_map(|(n, t)| match t.as_slice() {
+                [Tok::Word(s), Tok::Word(_), Tok::Word(by), Tok::Word(b)] if s.eq_ignore_ascii_case("STAMP") && by.eq_ignore_ascii_case("BY") => Some((n.clone(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        stamps.sort();
+        let connects: Vec<Vec<String>> = self.connects[..k].to_vec();
+        for c in &connects {
             for w in c {
                 if w != "BY" && !names.contains(w) {
                     names.push(w.clone());
                 }
             }
+        }
+        stamps.retain(|(sname, b)| names.contains(b) && !names.contains(sname));
+        for (sname, _) in &stamps {
+            names.push(sname.clone());
         }
         let mut layers: HashMap<String, NetLayer> = HashMap::new();
         let mut base: HashMap<String, usize> = HashMap::new();
@@ -740,7 +756,7 @@ impl Ctx<'_> {
                 }
             }
         };
-        for c in &self.connects[..k] {
+        for c in &connects {
             if let Some(p) = c.iter().position(|w| w == "BY") {
                 let v = &c[p + 1];
                 for a in &c[..p] {
@@ -749,6 +765,29 @@ impl Ctx<'_> {
             } else {
                 for w in c.windows(2) {
                     join(&w[0], &w[1], &mut parent);
+                }
+            }
+        }
+        // each stamped polygon takes the one net of the stamping-layer polygons it overlaps (over none: its own;
+        // over two or more nets: not settled, not run)
+        for (sname, b) in &stamps {
+            let (ls, lb) = (&layers[sname], &layers[b]);
+            for (j, ts) in ls.1.iter().enumerate() {
+                let mut seen: BTreeSet<usize> = BTreeSet::new();
+                for t in ts {
+                    for i in lb.0.idx.overlaps(t) {
+                        let u = lb.0.tiles[i as usize];
+                        if t.x0.max(u.x0) < t.x1.min(u.x1) && t.y0.max(u.y0) < t.y1.min(u.y1) {
+                            seen.insert(find(&mut parent, base[b] + comp_of[b][i as usize]));
+                        }
+                    }
+                }
+                if seen.len() > 1 {
+                    return Err(format!("form not run: STAMP {sname} with a polygon over two nets of {b}"));
+                }
+                if let Some(&n) = seen.iter().next() {
+                    let x = find(&mut parent, base[sname] + j);
+                    parent[x] = n;
                 }
             }
         }
@@ -1979,6 +2018,8 @@ impl Ctx<'_> {
                 }
                 poly(Merged::from_tiles(&keep))
             }
+            // STAMP A BY B: A's polygons, each with the net of the B polygons it overlaps (see `nets`)
+            "STAMP L BY L" => Ok(Value::Poly(self.poly(ops[0])?)),
             // DRAWN SKEW: the drawn edges that are neither orthogonal nor at 45 degrees. Run only where the layout
             // has none (an empty edge layer); a skew edge is not read here.
             "DRAWN SKEW" => {
@@ -3315,6 +3356,27 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: STAMP A BY B is A's polygons, each taking the net of the B polygons it overlaps (B's nets are not
+    /// joined through it). P over the gate net of M; Q over nothing; R over two nets is not run.
+    #[test]
+    fn stamp_takes_the_net() {
+        let deck = "LAYER M 1\nLAYER G 2\nLAYER P 3\nCONNECT M G\nS = STAMP P BY M\nR1 { NET AREA RATIO S G > 0 }\nR2 { S }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((2, 0), rect(0, 0, 50, 50)),
+            ((3, 0), rect(10, 10, 60, 60)),
+            ((3, 0), rect(500, 500, 600, 600)),
+        ];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert_eq!(r[1], ("R2".into(), None, 2), "{r:?}");
+        let mut two = shapes.clone();
+        two.push(((1, 0), rect(200, 0, 300, 100)));
+        two.push(((3, 0), rect(50, 0, 250, 20)));
+        let r = go(deck, &two);
+        assert!(r[0].1.as_deref().is_some_and(|w| w.contains("two nets")), "{r:?}");
     }
 
     /// Rule: WITH TEXT keeps the polygons holding a label of the text layer that matches the pattern, `?` any
