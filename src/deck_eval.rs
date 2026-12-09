@@ -913,10 +913,12 @@ impl Ctx<'_> {
             }
             // HOLES L cmp area: each hole of L (an inner ring) as a filled polygon, kept by its area. A hole holding
             // an island of L has no settled output (filled or not), so that layer does not run.
-            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" => {
+            // No constraint: every hole. INNER: the innermost holes, read either as holes holding no island of L or as
+            // holes holding no hole of L; the readings agree on a hole without an island, the only kind run.
+            "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" => {
                 let a = self.poly(ops[0])?;
-                let lim = (nums[0] * self.per_um * self.per_um).round() as i64;
-                let cmp = form.split(' ').nth(2).expect("the form has a comparison");
+                let lim = nums.first().map_or(0, |n| (n * self.per_um * self.per_um).round() as i64);
+                let cmp = if nums.is_empty() { ">=" } else { form.split(' ').nth(2).expect("the form has a comparison") };
                 let mut kept: Vec<Vec<(i32, i32)>> = Vec::new();
                 for ring in a.rings() {
                     let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
@@ -1609,6 +1611,24 @@ mod tests {
         assert_eq!(c, [Some(1), Some(2), Some(1), Some(2), Some(0)], "{r:?}");
     }
 
+    /// Rule (interpretation): HOLES without a constraint gives every hole of L filled; INNER, the innermost holes,
+    /// is the same on holes without an island of L (both readings, no island of L and no hole of L inside, keep
+    /// them); a hole holding an island is not run. A ring with a 100 x 100 hole; a ring holding an island.
+    #[test]
+    fn holes_unconstrained_and_inner() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { HOLES A }\nR2 { HOLES A INNER }\nR3 { AREA (HOLES A INNER) < 0.0101 }\nR4 { HOLES B INNER }\n";
+        // a ring of four bars, 50 wide, around a hole s - 100 across
+        let ring = |x: i32, s: i32| {
+            vec![rect(x, 0, x + s, 50), rect(x, s - 50, x + s, s), rect(x, 0, x + 50, s), rect(x + s - 50, 0, x + s, s)]
+        };
+        let mut shapes: Vec<Shape> = ring(0, 200).into_iter().map(|p| ((1, 0), p)).collect();
+        shapes.extend(ring(1000, 400).into_iter().map(|p| ((2, 0), p)));
+        shapes.push(((2, 0), rect(1150, 150, 1250, 250)));
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), None], "{r:?}");
+    }
+
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
     /// ALSO; NOT INTERACT is the rest; INSIDE counts a shared edge as inside; LAYER MAP picks one datatype.
     #[test]
@@ -2098,7 +2118,7 @@ mod tests {
     fn checks_strict_and_unknown_forms_not_run() {
         let deck = "LAYER A 1\nLAYER B 2\nVARIABLE S 0.1\n\
                     E { EXT A < S SINGULAR ABUT < 90 }\nW { INT A < 0.06 ABUT < 90 SINGULAR }\nV { INT A < 0.05 ABUT < 90 SINGULAR }\n\
-                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A }\n\
+                    N { A ENC B < 0.02 ABUT < 90 SINGULAR }\nX { EXT A < 0.1 ABUT < 80 SINGULAR }\nY { HOLES A INNER EMPTY }\n\
                     RG { EXT A > 0.0437 < 0.0911 ABUT < 90 SINGULAR }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 50, 500)),
