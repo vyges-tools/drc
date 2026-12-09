@@ -943,6 +943,20 @@ impl Ctx<'_> {
             }
             return self.expr(&v);
         }
+        // `EXT/INT ... <= n ... OPPOSITE`: an opposite pair's distance is a whole number of database units, so
+        // `<= n` is `< n + 1 unit` (a corner pair's Euclidean distance would not be; it is not rewritten)
+        if let Some((h, o)) = check_head(its) {
+            if (h.starts_with("EXT ") || h.starts_with("INT ")) && h.ends_with("<= n") && o.iter().any(|x| x == "OPPOSITE") {
+                if let Some(k) = its.iter().position(|i| matches!(i, Item::Cmp(c) if c == "<=")) {
+                    if let Some(v) = its.get(k + 1).and_then(|x| self.num(x)) {
+                        let mut w = its.to_vec();
+                        w[k] = Item::Cmp("<".into());
+                        w[k + 1] = Item::Num((self.um(v) + 1) as f64 / self.per_um);
+                        return self.expr(&w);
+                    }
+                }
+            }
+        }
         // `a INT b ...` is the infix spelling of `INT a b ...`
         if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
             if w.len() == 1 && w[0] == "INT" {
@@ -3100,6 +3114,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: with OPPOSITE, `<= n` takes in a pair exactly n apart (opposite distances are whole units). Bars
+    /// 100 apart.
+    #[test]
+    fn at_most_with_opposite() {
+        let deck = "LAYER A 1\nR1 { EXT A <= 0.1 OPPOSITE REGION }\nR2 { EXT A < 0.1 OPPOSITE REGION }\nR3 { EXT A <= 0.099 OPPOSITE }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(200, 0, 300, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0), Some(0)], "{r:?}");
     }
 
     /// Rule: SIZE ... UNDEROVER sizes under then over by the amount (a part narrower than twice it goes);
