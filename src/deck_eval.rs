@@ -2564,9 +2564,9 @@ mod tests {
         ];
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
-        // R2 does not run: M is not connected before it; R3: 11 > 10; R4: 11 + 3 > 12 (11 alone is not);
+        // R2: M is not connected before it, so it adds nothing (0, not > 0); R3: 11 > 10; R4: 11 + 3 > 12 (11 alone is not);
         // R5: the diode takes 100 off; R6: M (0.11 um2) is not over 0.2; R7: P's perimeter 0.8 / 0.01 = 80
-        assert_eq!(c, [Some(1), None, Some(1), Some(1), Some(0), Some(0), Some(2)], "{r:?}");
+        assert_eq!(c, [Some(1), Some(0), Some(1), Some(1), Some(0), Some(0), Some(2)], "{r:?}");
     }
 
     /// Rule: a ratio exactly at the limit is not over it (ten 0.1 x 0.1 contacts on a 0.1 x 0.1 gate: 10, not
