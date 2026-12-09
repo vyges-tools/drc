@@ -6489,4 +6489,75 @@ mod tests {
         // RANGE it does not. So a range runs only in the OPPOSITE form (which measures through), never here.
         assert!(r[6].1.as_deref().is_some_and(|w| w.contains("form not run")), "{:?}", r[6]);
     }
+
+    /// Oracle cases (KLayout, not run by default): random rectilinear layouts, an edge layer derived from them, and
+    /// the EXT / INT / ENC verdicts on it. `edge_layer_oracle_klayout.py` reads the file and runs KLayout's Edges
+    /// space / width / separation / enclosed checks on the same edges. Write with
+    /// `EDGE_ORACLE_OUT=cases.txt EDGE_ORACLE_SEED=1 cargo test --release -- --ignored write_edge_layer_klayout_cases`.
+    #[test]
+    #[ignore]
+    fn write_edge_layer_klayout_cases() {
+        use std::io::Write;
+        let out = std::env::var("EDGE_ORACLE_OUT").unwrap_or_else(|_| "edge_cases.txt".into());
+        let seed: u64 = std::env::var("EDGE_ORACLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let count: usize = std::env::var("EDGE_ORACLE_COUNT").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
+        let mut x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+        let mut rnd = |lo: i32, hi: i32| -> i32 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + ((x >> 33) % (hi - lo + 1) as u64) as i32
+        };
+        let derive = ["A INSIDE EDGE B", "A OUTSIDE EDGE B", "A NOT COIN EDGE B", "ANGLE A == 0", "A COIN EDGE B"];
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+        for case in 0..count {
+            let span = [40, 120, 400][case % 3];
+            let mut shapes: Vec<Shape> = Vec::new();
+            let (na, nb) = (rnd(1, 5), rnd(1, 3));
+            for layer in std::iter::repeat_n(1i16, na as usize).chain(std::iter::repeat_n(2i16, nb as usize)) {
+                let (x0, y0) = (rnd(0, span), rnd(0, span));
+                let (w, h) = (rnd(1, span / 3), rnd(1, span / 3));
+                shapes.push(((layer, 0), rect(x0, y0, x0 + w, y0 + h)));
+            }
+            let dv = rnd(1, span / 4);
+            let du = f64::from(dv) / 1000.0;
+            let der = derive[case % derive.len()];
+            let deck = format!(
+                "LAYER A 1\nLAYER B 2\nX = {der}\nRX {{ X }}\nEXT {{ EXT X < {du} }}\nINT {{ INT X < {du} }}\n\
+                 EXTP {{ EXT X < {du} OPPOSITE }}\nINTP {{ INT X < {du} OPPOSITE }}\nSEP {{ EXT X B < {du} }}\nENC {{ ENC X B < {du} ABUT < 90 }}\n"
+            );
+            let k = case;
+            let dir = std::env::temp_dir().join(format!("edge-oracle-{}-{k}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("d.cal"), &deck).unwrap();
+            let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut drawn: Drawn = BTreeMap::new();
+            for (k, p) in &shapes {
+                drawn.entry(*k).or_default().push(p.clone());
+            }
+            let runs = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+            let get = |n: &str| runs.iter().find(|r| r.name == n).expect("rule");
+            let rx = get("RX");
+            let Some(_) = rx.not_run.is_none().then_some(()) else { continue };
+            writeln!(f, "case {case} {dv} {der}").unwrap();
+            for (k, p) in &shapes {
+                let (x0, y0, x1, y1) = (p[0].0, p[0].1, p[2].0, p[2].1);
+                writeln!(f, "{} {x0} {y0} {x1} {y1}", if k.0 == 1 { "A" } else { "B" }).unwrap();
+            }
+            for m in &rx.markers {
+                if let Marker::Edges { a, .. } = m {
+                    writeln!(f, "X {} {} {} {}", a[0], a[1], a[2], a[3]).unwrap();
+                }
+            }
+            for n in ["EXT", "INT", "EXTP", "INTP", "SEP", "ENC"] {
+                let r = get(n);
+                match &r.not_run {
+                    Some(_) => writeln!(f, "check {n} refused").unwrap(),
+                    None => {
+                        let zero = r.markers.iter().filter(|m| matches!(m, Marker::Edges { value: 0, .. })).count();
+                        writeln!(f, "check {n} {} {zero}", r.markers.len()).unwrap();
+                    }
+                }
+            }
+        }
+    }
 }
