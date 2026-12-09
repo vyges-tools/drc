@@ -69,6 +69,8 @@ pub const FORMS: &[&str] = &[
     "AREA L < n",
     "NOT RECTANGLE L ORTHOGONAL ONLY",
     "L COIN EDGE L",
+    "L [NOT] INSIDE EDGE L",
+    "L [NOT] OUTSIDE EDGE L",
     "L INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT COIN EDGE L",
@@ -881,6 +883,14 @@ impl Ctx<'_> {
                 }
                 poly(Merged::new(&kept))
             }
+            // the parts of A's edges with B on both sides (INSIDE EDGE) or on neither side (OUTSIDE EDGE); an edge part
+            // on B's boundary has B on one side only, so it is neither. NOT keeps the rest of A's edges.
+            "L INSIDE EDGE L" | "L NOT INSIDE EDGE L" | "L OUTSIDE EDGE L" | "L NOT OUTSIDE EDGE L" => {
+                let (a, b) = (self.edges(ops[0])?, self.poly(ops[1])?);
+                let inside = form.contains("INSIDE");
+                let neg = form.starts_with("L NOT");
+                Ok(Value::Edges(Rc::new(a.iter().flat_map(|e| edge_parts_by_sides(e, &b, inside, neg)).collect())))
+            }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
@@ -1124,6 +1134,59 @@ fn is_manhattan(pts: &[(i32, i32)]) -> bool {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         a.0 == b.0 || a.1 == b.1
     })
+}
+
+/// The parts of edge `e` with `b` on both sides of it (`inside`) or on neither side (not `inside`); `neg` the
+/// rest of `e` instead. Sides are the rows one database unit either side of the edge.
+fn edge_parts_by_sides(e: &Edge, b: &Merged, inside: bool, neg: bool) -> Vec<Edge> {
+    let h = e.axis() == Axis::Horizontal;
+    let (lo, hi) = if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
+    let c = if h { e.a.1 } else { e.a.0 };
+    // the runs along the edge where b covers the row on one side
+    let covered = |side: i32| -> Vec<(i32, i32)> {
+        let (r0, r1) = if side > 0 { (c, c + 1) } else { (c - 1, c) };
+        let row = if h { Rect { x0: lo, y0: r0, x1: hi, y1: r1 } } else { Rect { x0: r0, y0: lo, x1: r1, y1: hi } };
+        let mut v: Vec<(i32, i32)> = b
+            .idx
+            .overlaps(&row)
+            .into_iter()
+            .map(|j| b.tiles[j as usize])
+            .filter(|t| t.x0.max(row.x0) < t.x1.min(row.x1) && t.y0.max(row.y0) < t.y1.min(row.y1))
+            .map(|t| if h { (t.x0.max(lo), t.x1.min(hi)) } else { (t.y0.max(lo), t.y1.min(hi)) })
+            .collect();
+        v.sort_unstable();
+        let mut m: Vec<(i32, i32)> = Vec::new();
+        for (x, y) in v {
+            match m.last_mut() {
+                Some(l) if x <= l.1 => l.1 = l.1.max(y),
+                _ => m.push((x, y)),
+            }
+        }
+        m
+    };
+    let (up, dn) = (covered(1), covered(-1));
+    // walk the breakpoints; a run is kept when its sides meet the test
+    let mut cuts: Vec<i32> = vec![lo, hi];
+    for &(x, y) in up.iter().chain(&dn) {
+        cuts.push(x);
+        cuts.push(y);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let has = |v: &[(i32, i32)], x: i32| v.iter().any(|&(a, b)| a <= x && x < b);
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for w in cuts.windows(2) {
+        let (x, y) = (w[0], w[1]);
+        let (u, d) = (has(&up, x), has(&dn, x));
+        let keep = (if inside { u && d } else { !u && !d }) != neg;
+        if keep {
+            match runs.last_mut() {
+                Some(l) if l.1 == x => l.1 = y,
+                _ => runs.push((x, y)),
+            }
+        }
+    }
+    runs.into_iter().map(|(x, y)| part(e, x, y)).collect()
 }
 
 /// Regions as a polygon layer: only when every region is exact (the shape is settled).
@@ -1397,6 +1460,22 @@ mod tests {
         let over = vec![((1, 0), rect(0, 0, 1000, 1000)), ((2, 0), rect(500, 0, 2000, 1000))];
         let r = go(deck, &over);
         assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
+    }
+
+    /// Rule (interpretation; the decks use `... NOT INSIDE EDGE NODRC` as a waiver of edge results): INSIDE EDGE
+    /// keeps the parts of A's edges with B on both sides, OUTSIDE EDGE those with B on neither side; a part on
+    /// B's boundary is neither; NOT keeps the rest of A's edges. A has edges 0..1000 at y = 0 and y = 400; B
+    /// covers x 300..600 across y = 400 and ends on y = 0 from above.
+    #[test]
+    fn inside_and_outside_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nE = LENGTH A > 0.5\nR1 { E INSIDE EDGE B }\nR2 { E NOT INSIDE EDGE B }\n\
+                    R3 { E OUTSIDE EDGE B }\nR4 { E NOT OUTSIDE EDGE B }\nR5 { LENGTH (E INSIDE EDGE B) == 0.3 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 1000, 400)), ((2, 0), rect(300, 0, 600, 700))];
+        let r = go(deck, &shapes);
+        let c: Vec<usize> = r.iter().map(|x| { assert!(x.1.is_none(), "{r:?}"); x.2 }).collect();
+        // inside: the top edge over 300..600 (B on both sides); the bottom edge has B above only
+        // not inside: top 0..300 and 600..1000, bottom whole; outside: top two runs, bottom 0..300 and 600..1000
+        assert_eq!(c, [1, 3, 4, 2, 1], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
