@@ -2989,6 +2989,24 @@ impl Ctx<'_> {
                 out.extend(edges_not(&b, &a));
                 Ok(Value::Edges(Rc::new(out)))
             }
+            // COIN INSIDE EDGE: the parts of A's edges coinciding with an edge of B where B lies on A's inside (the
+            // two shapes on the same side: both edges run the same way, the solid on the left); COIN OUTSIDE EDGE
+            // where B lies on A's outside (the shapes abut: the edges run opposite ways). NOT keeps the rest.
+            "L COIN INSIDE EDGE L" | "L COIN OUTSIDE EDGE L" | "L NOT COIN INSIDE EDGE L" | "L NOT COIN OUTSIDE EDGE L" => {
+                let same = form.contains("INSIDE");
+                let neg = form.starts_with("L NOT");
+                let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
+                let out: Vec<Edge> = a
+                    .iter()
+                    .flat_map(|e| {
+                        let (dx, dy) = e.dir();
+                        let want = if same { (dx, dy) } else { (-dx, -dy) };
+                        let side: Vec<Edge> = b.iter().filter(|f| f.dir() == want).copied().collect();
+                        if neg { edges_not(std::slice::from_ref(e), &side) } else { edges_and(std::slice::from_ref(e), &side) }
+                    })
+                    .collect();
+                Ok(Value::Edges(Rc::new(out)))
+            }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 if let Some(v) = self.angled_values(&ops[..2])? {
                     let mut v = v.into_iter();
@@ -5122,6 +5140,25 @@ mod tests {
         assert_eq!(ran, [("R1", 0), ("R2", 0), ("R3", 0)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
         assert!(why("R4").contains("a check result used as a layer"), "{got:?}");
+    }
+
+    /// Rule (PSUB_R_1 `PSUB COINCIDENT OUTSIDE EDGE DNW`, "PSUB inside, overlapping with, or crossing over a DNW
+    /// area is not allowed"): COIN OUTSIDE EDGE keeps the parts of A's edges on an edge of B with B on A's outside
+    /// (abutting shapes); COIN INSIDE EDGE those with B on A's inside (B over A up to the shared edge). A abuts B
+    /// on its right over 300 of 500; C sits inside B with its left edge on B's left edge.
+    #[test]
+    fn coin_inside_and_outside_edge() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\n\
+                    R1 { A COINCIDENT OUTSIDE EDGE B }\nR2 { A COIN INSIDE EDGE B }\nR3 { C COIN INSIDE EDGE B }\n\
+                    R4 { C COIN OUTSIDE EDGE B }\nR5 { LENGTH (A COIN OUTSIDE EDGE B) == 0.3 }\nR6 { C NOT COIN INSIDE EDGE B }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 500)),
+            ((2, 0), rect(100, 200, 900, 800)),
+            ((3, 0), rect(100, 300, 200, 400)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 0), ("R5", 1), ("R6", 3)], "{got:?}");
     }
 
     #[test]
