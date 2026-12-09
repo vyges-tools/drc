@@ -2245,6 +2245,35 @@ impl Ctx<'_> {
                 }
                 Ok(Value::Results(Rc::new(r)))
             }
+            // SIZE A BY d INSIDE OF B STEP s: grown s at a time, each step cut back to B, until d (the last step the
+            // rest), so the growth follows B's inside. A shape of A reaching outside B (kept or cut at the first
+            // step) is not settled and is not run.
+            "SIZE L BY n INSIDE OF L STEP n" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let (d, st) = (self.um(nums[0]), self.um(nums[1]));
+                if st <= 0 || d < 0 {
+                    return Err(format!("form not run: {form} with a step or size not over 0"));
+                }
+                if !boolean::boolean(&a.tiles, &b.tiles, Op::Not).is_empty() {
+                    return Err(format!("form not run: {form} with a shape reaching outside the INSIDE OF layer"));
+                }
+                if d / st > 100_000 {
+                    return Err(format!("form not run: {form} with more than 100000 steps"));
+                }
+                let mut cur = Merged::from_tiles(&a.tiles);
+                let mut left = d;
+                while left > 0 {
+                    let k = st.min(left) as i32;
+                    let g = grow(&cur, k);
+                    let next = Merged::from_tiles(&boolean::boolean(&g.tiles, &b.tiles, Op::And));
+                    left -= i64::from(k);
+                    if next.tiles == cur.tiles {
+                        break;
+                    }
+                    cur = next;
+                }
+                poly(cur)
+            }
             // `L SIZE BY n`: the layer written first, the same SIZE
             "SIZE L BY n" | "SIZE L BY - n" | "L SIZE BY n" | "L SIZE BY - n" => {
                 let d = self.um(nums[0]) as i32;
@@ -5063,6 +5092,30 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(0), Some(1)], "{r:?}");
+    }
+
+    /// Rule (the deck language's SIZE ... INSIDE OF ... STEP): the growth is cut back to B after every step, so
+    /// it follows B's inside: from a contact at one end of a U-shaped B it reaches round the bend in steps, where
+    /// a plain SIZE AND B would jump the gap between the arms. A contact reaching outside B is not run.
+    #[test]
+    fn size_inside_of_step() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { (SIZE A BY 0.25 INSIDE OF B STEP 0.02) AND C }\nR2 { (SIZE A BY 0.1 INSIDE OF B STEP 0.02) AND C }\n\
+                    R3 { ((SIZE A BY 0.1) AND B) AND C }\nR4 { SIZE C BY 0.1 INSIDE OF B STEP 0.02 }\n";
+        // B: a U, arms x 0..20 and x 60..80, joined at the bottom y 0..20, 200 tall; A a contact at the top of
+        // the left arm; C a marker at the top of the right arm
+        let shapes = vec![
+            ((2, 0), rect(0, 0, 20, 200)),
+            ((2, 0), rect(60, 0, 80, 200)),
+            ((2, 0), rect(0, 0, 80, 20)),
+            ((1, 0), rect(5, 185, 15, 195)),
+            ((3, 0), rect(65, 185, 90, 195)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // round the bend is about 165 down, 45 across, 165 up: 0.25 and 0.1 fall short (R1, R2 none); a plain
+        // SIZE by 0.1 jumps the 45 gap between the arms (R3 one)
+        assert_eq!(c[..3], [Some(0), Some(0), Some(1)], "{r:?}");
+        assert!(r[3].1.as_deref().unwrap_or("").contains("outside the INSIDE OF layer"), "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
