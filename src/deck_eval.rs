@@ -395,8 +395,11 @@ pub(crate) struct Ctx<'a> {
 /// Connectivity from a prefix of the CONNECT statements: per layer, its polygons and each polygon's net.
 pub(crate) struct Nets {
     /// layer name -> (layer, its polygons' tiles, the net of each polygon)
-    layers: HashMap<String, (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>)>,
+    layers: HashMap<String, NetLayer>,
 }
+
+/// One layer in the connectivity: the layer, its polygons' tiles, the net of each polygon.
+type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>);
 
 impl Ctx<'_> {
     fn um(&self, v: f64) -> i64 {
@@ -571,7 +574,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut layers: HashMap<String, (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>)> = HashMap::new();
+        let mut layers: HashMap<String, NetLayer> = HashMap::new();
         let mut base: HashMap<String, usize> = HashMap::new();
         let mut comp_of: HashMap<String, Vec<usize>> = HashMap::new();
         let mut n = 0;
