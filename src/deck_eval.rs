@@ -1270,6 +1270,8 @@ impl Ctx<'_> {
         let mut i = start;
         while i < its.len() {
             match (&its[i], its.get(i + 1).and_then(|x| self.num(x))) {
+                // `L CONVEX EDGE ...`: the operation's words after the layer
+                (Item::Words(w), _) if i == start && w.join(" ") == "CONVEX EDGE" => i += 1,
                 (Item::Words(w), _) => {
                     let k = w.join(" ");
                     if !["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2", "WITH LENGTH"].contains(&k.as_str()) {
@@ -1279,7 +1281,8 @@ impl Ctx<'_> {
                     i += 1;
                 }
                 (Item::Cmp(c), Some(v)) => {
-                    let k = key.clone().ok_or("a comparison before any keyword")?;
+                    // a comparison before any keyword: the number of convex ends (0, 1 or 2)
+                    let k = key.clone().unwrap_or_else(|| "COUNT".into());
                     if !["<", "<=", ">", ">=", "=="].contains(&c.as_str()) {
                         return Err(format!("comparison {c}"));
                     }
@@ -1293,11 +1296,15 @@ impl Ctx<'_> {
         if get("ANGLE1") != get("ANGLE2") || get("LENGTH1") != get("LENGTH2") {
             return Err("different constraints at the two ends".into());
         }
-        if get("ANGLE1").is_empty() {
+        let count = get("COUNT");
+        if !count.is_empty() && (!get("ANGLE1").is_empty() || !get("LENGTH1").is_empty()) {
+            return Err("a count of convex ends with ANGLE or LENGTH constraints".into());
+        }
+        if get("ANGLE1").is_empty() && count.is_empty() {
             return Err("no angle".into());
         }
         let len = |v: Vec<(String, f64)>| v.into_iter().map(|(c, x)| (c, self.um(x))).collect();
-        Ok(ConvexSpec { angle: get("ANGLE1"), neighbour: len(get("LENGTH1")), own: len(get("WITH LENGTH")) })
+        Ok(ConvexSpec { angle: get("ANGLE1"), neighbour: len(get("LENGTH1")), own: len(get("WITH LENGTH")), count })
     }
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
@@ -2798,7 +2805,7 @@ impl Ctx<'_> {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
             }
-            f if f.starts_with("CONVEX EDGE L ") => {
+            f if f.starts_with("CONVEX EDGE L ") || f.starts_with("L CONVEX EDGE ") => {
                 let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
                 let a = self.poly(ops[0])?;
                 Ok(Value::Edges(Rc::new(convex_edges(&a, &spec))))
@@ -2822,6 +2829,9 @@ struct ConvexSpec {
     angle: Vec<(String, f64)>,
     neighbour: Vec<(String, i64)>,
     own: Vec<(String, i64)>,
+    /// `CONVEX EDGE L cmp n`: the number of the edge's ends that are convex (the angle inside the solid under
+    /// 180 degrees)
+    count: Vec<(String, f64)>,
 }
 
 /// The angle inside the solid where edge `i` meets edge `j` (`i` then `j` along the ring, solid on the left):
@@ -2842,6 +2852,13 @@ fn convex_edges(m: &Merged, spec: &ConvexSpec) -> Vec<Edge> {
         let n = ring.len();
         for (k, e) in ring.iter().enumerate() {
             let (prev, next) = (&ring[(k + n - 1) % n], &ring[(k + 1) % n]);
+            if !spec.count.is_empty() {
+                let n = f64::from(u8::from(corner_angle(prev, e) < 180.0) + u8::from(corner_angle(e, next) < 180.0));
+                if spec.own.iter().all(|(c, v)| compare(e.len(), c, *v)) && spec.count.iter().all(|(c, v)| compare_f(n, c, *v)) {
+                    out.push(*e);
+                }
+                continue;
+            }
             if spec.own.iter().all(|(c, v)| compare(e.len(), c, *v)) && end_ok(corner_angle(prev, e), prev) && end_ok(corner_angle(e, next), next) {
                 out.push(*e);
             }
@@ -4994,6 +5011,20 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(0)], "{r:?}");
+    }
+
+    /// Rule (the deck language's CONVEX EDGE count form): `CONVEX EDGE L cmp n` keeps the boundary edges with that
+    /// many convex ends (the angle inside the solid under 180 degrees); `L CONVEX EDGE cmp n` is the same; WITH
+    /// LENGTH filters on the edge's own length. An L of 6 edges has one concave corner: the two edges meeting it
+    /// (50 long) have one convex end, the other four two.
+    #[test]
+    fn convex_edge_counts() {
+        let deck = "LAYER A 1\nR1 { CONVEX EDGE A == 2 }\nR2 { CONVEX EDGE A == 1 }\nR3 { A CONVEX EDGE < 2 }\nR4 { CONVEX EDGE A == 0 }\n\
+                    R5 { CONVEX EDGE A == 1 WITH LENGTH < 0.06 }\n";
+        let shapes = vec![((1, 0), vec![(0, 0), (100, 0), (100, 50), (50, 50), (50, 100), (0, 100)])];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(4), Some(2), Some(2), Some(0), Some(2)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
