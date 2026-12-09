@@ -44,8 +44,10 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Spec {
     pub kind: Kind,
-    /// The limit, database units (`< d`).
+    /// The limit, database units (`< d`, or `<= d` with `incl`).
     pub d: i64,
+    /// `<= d`: a pair at exactly `d` is in.
+    pub incl: bool,
     /// `ABUT < a`: touching pairs under `a` degrees are kept.
     pub abut: Option<f64>,
     pub singular: bool,
@@ -164,7 +166,7 @@ fn bbox(e: &Sided) -> (i64, i64, i64, i64) {
 pub(crate) fn candidates(spec: &Spec, edges: &[Sided], two: bool) -> Vec<(usize, usize)> {
     let mut order: Vec<usize> = (0..edges.len()).collect();
     order.sort_by_key(|&i| (bbox(&edges[i]).0, i));
-    let d = spec.d.max(0);
+    let d = spec.d.max(0) + i64::from(spec.incl);
     let mut out = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         let bi = bbox(&edges[i]);
@@ -279,7 +281,7 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
             }
             if spec.opposite {
                 // square across: a part of each edge within the band across the other, under d from its line
-                let strip = |e: &Sided, f: &Sided| seg::near_in_strip((e.a, e.b), (f.a, f.b), f.side, spec.d);
+                let strip = |e: &Sided, f: &Sided| seg::near_in_strip_lim((e.a, e.b), (f.a, f.b), f.side, spec.d, spec.incl);
                 return match (strip(e2, e1), strip(e1, e2)) {
                     (Some(x), Some(y)) if x && y => {
                         let c = seg::orient(e1.a, e1.b, e2.a).unsigned_abs().min(seg::orient(e1.a, e1.b, e2.b).unsigned_abs());
@@ -289,7 +291,7 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
                     _ => Err("form not run: OPPOSITE on angled edges with a coordinate past 2^26 units (outside the exact range)".into()),
                 };
             }
-            if seg::near_on_side((e2.a, e2.b), (e1.a, e1.b), e1.side, spec.d) && seg::near_on_side((e1.a, e1.b), (e2.a, e2.b), e2.side, spec.d) {
+            if seg::near_on_side_lim((e2.a, e2.b), (e1.a, e1.b), e1.side, spec.d, spec.incl) && seg::near_on_side_lim((e1.a, e1.b), (e2.a, e2.b), e2.side, spec.d, spec.incl) {
                 let d2 = seg::seg_seg_dist2((e1.a, e1.b), (e2.a, e2.b));
                 let v = ((d2.num as f64) / (d2.den as f64)).sqrt().round() as i64;
                 Ok(Some(found(v, false)))
@@ -550,7 +552,7 @@ mod tests {
     }
 
     fn spec(kind: Kind, d: i64) -> Spec {
-        Spec { kind, d, abut: Some(90.0), singular: true, opposite: false }
+        Spec { kind, d, abut: Some(90.0), singular: true, opposite: false, incl: false }
     }
 
     /// Rule: two parallel 45-degree bars are measured across their gap exactly: gap 170 / sqrt(2) =
@@ -704,7 +706,7 @@ mod oracle {
                     _ => false,
                 })
                 .collect();
-            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true }, &po, None)
+            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true, incl: false }, &po, None)
                 .unwrap()
                 .into_iter()
                 .filter(|f| (on(mid(f.e1), &pa) && on(mid(f.e2), &pb)) || (on(mid(f.e1), &pb) && on(mid(f.e2), &pa)))
@@ -755,7 +757,7 @@ mod oracle {
             let e = m.edges();
             let mut rect = ext_pairs(&e, &e, d, &m, &m, None);
             rect.extend(corner_touches(&m, &m));
-            let any = measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: true, opposite: false }, &ps, None).unwrap();
+            let any = measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: true, opposite: false, incl: false }, &ps, None).unwrap();
             // the orthogonal measurement tests a pair's midpoint against single tiles of the merged layer, so a
             // midpoint on a seam between two tiles reads as space: a pair across material it keeps
             let through = |r: &[crate::mask_rules::Marker]| {
@@ -775,7 +777,7 @@ mod oracle {
             }
             // INT, square across
             let rect = narrow(&m, d);
-            let any = measure(&Spec { kind: Kind::Int, d, abut: Some(90.0), singular: false, opposite: true }, &ps, None).unwrap();
+            let any = measure(&Spec { kind: Kind::Int, d, abut: Some(90.0), singular: false, opposite: true, incl: false }, &ps, None).unwrap();
             assert_eq!(rect.is_empty(), any.is_empty(), "INT d {d} {shapes:?}\nrect {rect:?}\nany {any:?}");
             // ENC: the shapes inside a box around them, some sides close
             let bb = crate::mask_rules::bbox_of(&m.tiles).unwrap();
@@ -784,7 +786,7 @@ mod oracle {
             let pb = ba::boolean_any(&outer, &[], Op::Or).unwrap();
             let mb = Merged::from_tiles(&ba::tiles_of(&pb).unwrap());
             let rect = within(&m, &mb, d);
-            let any = measure(&Spec { kind: Kind::Enc, d, abut: Some(90.0), singular: true, opposite: false }, &ps, Some(&pb)).unwrap();
+            let any = measure(&Spec { kind: Kind::Enc, d, abut: Some(90.0), singular: true, opposite: false, incl: false }, &ps, Some(&pb)).unwrap();
             assert_eq!(rect.is_empty(), any.is_empty(), "ENC d {d} {shapes:?} {outer:?}\nrect {rect:?}\nany {any:?}");
             runs += 3;
             fired += usize::from(!any.is_empty());
@@ -889,7 +891,7 @@ mod klayout_cases {
                 ("width_proj", Kind::Int, &a, None, true),
                 ("enc", Kind::Enc, &inner, Some(&b), false),
             ] {
-                let spec = Spec { kind, d, abut: Some(90.0), singular: false, opposite };
+                let spec = Spec { kind, d, abut: Some(90.0), singular: false, opposite, incl: false };
                 match measure(&spec, x, y.map(|v| v.as_slice())) {
                     Ok(fs) => {
                         let touch = fs.iter().filter(|q| q.touch).count();

@@ -1100,13 +1100,18 @@ fn stitch_enclosure(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
 }
 
 pub(crate) fn within(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    within_lim(ma, mb, d, false)
+}
+
+/// [`within`] with the limit's kind: `incl` true measures `<= d` (a pair at exactly `d` is in), false `< d`.
+pub(crate) fn within_lim(ma: &Merged, mb: &Merged, d: i64, incl: bool) -> Vec<Marker> {
     let Some(ext) = bbox_of(&ma.tiles) else {
         return Vec::new();
     };
     let ext = bbox_of(&mb.tiles).map_or(ext, |b| Rect { x0: ext.x0.min(b.x0), y0: ext.y0.min(b.y0), x1: ext.x1.max(b.x1), y1: ext.y1.max(b.y1) });
-    let r = i32::try_from(d).unwrap_or(i32::MAX - 1).saturating_add(1);
+    let r = i32::try_from(d).unwrap_or(i32::MAX - 2).saturating_add(if incl { 2 } else { 1 });
     let outside = Merged::from_tiles(&boolean::boolean(&[grown(&ext, r)], &mb.tiles, Op::Not));
-    let mut found = ext_pairs(&ma.edges(), &outside.edges(), d, ma, &outside, None);
+    let mut found = ext_pairs_lim(&ma.edges(), &outside.edges(), d, incl, ma, &outside, None);
     for m in stitches(ma, &outside, true) {
         if let Marker::Cycle { boxes } = m {
             let b = boxes[0];
@@ -1147,13 +1152,21 @@ pub(crate) fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
 /// other (outward normals toward each other), closer than `d`, across space in neither region.
 /// `run`: side to side only (projecting), with the shared run longer than this.
 pub(crate) fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
+    ext_pairs_lim(ea, eb, d, false, ma, mb, run)
+}
+
+/// [`ext_pairs`] with the limit's kind: `incl` true keeps pairs at most `d` apart (`<= d`), false closer than
+/// `d` (`< d`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
     let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
     let d2 = d * d;
+    let reach = if incl { d + 1 } else { d } as i32;
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for a in ea {
-        for j in idx.within(&bbox_edge(a), d as i32, None) {
+        for j in idx.within(&bbox_edge(a), reach, None) {
             let b = &eb[j as usize];
             if a.axis() != b.axis() {
                 continue;
@@ -1161,7 +1174,7 @@ pub(crate) fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merg
             let (ca, cb) = closest_pts(a, b);
             let (dx, dy) = ((cb.0 - ca.0) as i64, (cb.1 - ca.1) as i64);
             let ds = dx * dx + dy * dy;
-            if ds == 0 || ds >= d2 {
+            if ds == 0 || ds > d2 || (ds == d2 && !incl) {
                 continue;
             }
             if let Some(r) = run {
@@ -1690,14 +1703,20 @@ fn shape_rule(kind: &Kind, m: &Merged, layers: &[Layer], polys: &BTreeMap<Layer,
 /// inside (parallel, opposite outward normals, overlapping along their length), closer than `d`,
 /// with the rectangle between them wholly inside the region. The projecting (side to side) form.
 pub(crate) fn narrow(m: &Merged, d: i64) -> Vec<Marker> {
+    narrow_lim(m, d, false)
+}
+
+/// [`narrow`] with the limit's kind: `incl` true keeps widths at most `d` (`<= d`), false under `d` (`< d`).
+pub(crate) fn narrow_lim(m: &Merged, d: i64, incl: bool) -> Vec<Marker> {
     let edges = m.edges();
     let boxes: Vec<Rect> = edges.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
+    let reach = if incl { d + 1 } else { d } as i32;
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for (i, a) in edges.iter().enumerate() {
         let (ox, oy) = outward_edge(a);
-        for j in idx.within(&bbox_edge(a), d as i32, None) {
+        for j in idx.within(&bbox_edge(a), reach, None) {
             let b = &edges[j as usize];
             if j as usize == i || b.axis() != a.axis() || outward_edge(b) != (-ox, -oy) || !projecting_edges(a, b) {
                 continue;
@@ -1713,7 +1732,7 @@ pub(crate) fn narrow(m: &Merged, d: i64) -> Vec<Marker> {
                 let (y0, y1) = (ba.y0.max(bb.y0), ba.y1.min(bb.y1));
                 (g, Rect { x0: ba.x0.min(bb.x0), y0, x1: ba.x0.max(bb.x0), y1 })
             };
-            if gap <= 0 || gap >= d {
+            if gap <= 0 || gap > d || (gap == d && !incl) {
                 continue;
             }
             let want = i64::from(between.x1 - between.x0) * i64::from(between.y1 - between.y0);

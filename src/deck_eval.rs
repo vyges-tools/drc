@@ -58,7 +58,7 @@ use crate::layout::boolean::{self, Op};
 use crate::layout::boolean_any::{self as ba, Polygon};
 use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, wide_part, within, Marker, Merged};
+use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs_lim, grown, narrow_lim, wide_part, within_lim, Marker, Merged};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -1932,11 +1932,15 @@ impl Ctx<'_> {
             }
             _ if check_head(its).is_some_and(|(h, _)| {
                 ["EXT L < n", "EXT L L < n", "INT L < n", "INT L L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())
+                    || ["EXT L <= n", "EXT L L <= n", "INT L <= n", "INT L L <= n", "L ENC L <= n", "ENC L L <= n"].contains(&h.as_str())
                     || ["EXT L > n < n", "EXT L L > n < n", "INT L > n < n", "INT L L > n < n", "ENC L L > n < n", "EXT L >= n < n", "EXT L L >= n < n", "INT L >= n < n", "INT L L >= n < n", "ENC L L >= n < n"]
                         .contains(&h.as_str())
             }) =>
             {
                 let (head, mut opts) = check_head(its).expect("matched above");
+                // `<= d`: the same measurement with a pair at exactly d taken in (an inclusive limit carried into
+                // every distance comparison, rectilinear and any-angle)
+                let incl = head.ends_with("<= n");
                 // a range `> a < b` (or `>= a < b`): the pairs under b whose distance is over a (at least a).
                 // ABUT > 0 < 90 on orthogonal shapes admits abutting edges at angle 0 only through... none: it
                 // excludes angle 0, so it reads as ABUT < 90 less the distance-0 pairs, which a lower bound of 0 or
@@ -2086,7 +2090,7 @@ impl Ctx<'_> {
                     if kind == any_measure::Kind::Enc && operands.iter().any(|o| matches!(o, AnyOperand::Edges(_))) {
                         return not_here("with an edge layer");
                     }
-                    let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite };
+                    let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl };
                     // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
                     let conn = match conn_opt {
                         Some(same) => {
@@ -2140,7 +2144,7 @@ impl Ctx<'_> {
                             x0 <= mx2 && mx2 <= x1 && y0 <= my2 && my2 <= y1
                         })
                     };
-                    narrow(&o, d)
+                    narrow_lim(&o, d, incl)
                         .into_iter()
                         .filter(|m| match m {
                             Marker::Edges { a: sa, b: sb, .. } => (on(*sa, &ea) && on(*sb, &eb)) || (on(*sa, &eb) && on(*sb, &ea)),
@@ -2148,16 +2152,16 @@ impl Ctx<'_> {
                         })
                         .collect()
                 } else if form.starts_with("INT") {
-                    let mut r = narrow(&a, d);
+                    let mut r = narrow_lim(&a, d, incl);
                     r.extend(touches(&a, &a));
                     r
                 } else if form.contains("ENC") {
                     // ENC A B: how far B extends past A, i.e. A within B by d
                     // `within` already reports a shape on the boundary of the one around it (zero enclosure)
-                    within(&a, &*self.poly(ops[1])?, d)
+                    within_lim(&a, &*self.poly(ops[1])?, d, incl)
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
-                    let mut r = ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None);
+                    let mut r = ext_pairs_lim(&a.edges(), &b.edges(), d, incl, &a, &b, None);
                     r.extend(touches(&a, &b));
                     if abut {
                         r.extend(abutting(&a.edges(), &b.edges()));
@@ -2165,7 +2169,7 @@ impl Ctx<'_> {
                     r
                 } else {
                     let e = a.edges();
-                    let mut r = ext_pairs(&e, &e, d, &a, &a, None);
+                    let mut r = ext_pairs_lim(&e, &e, d, incl, &a, &a, None);
                     r.extend(touches(&a, &a));
                     r
                 };
@@ -4944,6 +4948,44 @@ mod tests {
 
     /// Rule: with OPPOSITE, `<= n` takes in a pair exactly n apart (opposite distances are whole units). Bars
     /// 100 apart.
+    /// Rule (`<= d`, HRP_O_1 `INT (SDP_CK) (SAB INTERACT RES_HRP) <= 0.3 ABUT < 90` and DEUPAD_R_7 `EXT V <= 0.51
+    /// SINGULAR REGION`): an inclusive limit takes in a pair at exactly d, which `< d` leaves out, in every
+    /// measurement: EXT side to side and corner to corner (60, 80 apart: 100), INT one layer and two layers, ENC,
+    /// and at any angle (a 3-4-5 bar exactly 100 wide, two of them exactly 100 apart).
+    #[test]
+    fn at_most_limits() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nLAYER E 5\nLAYER F 6\nLAYER G 7\nLAYER P 8\nLAYER Q 9\n\
+                    R1 { EXT A <= 0.1 }\nR2 { EXT A < 0.1 }\nR3 { EXT A <= 0.099 }\nR4 { EXT B <= 0.1 SINGULAR }\nR5 { EXT B < 0.1 SINGULAR }\n\
+                    R6 { INT C <= 0.1 }\nR7 { INT C < 0.1 }\nR8 { ENC D E <= 0.1 ABUT < 90 }\nR9 { ENC D E < 0.1 ABUT < 90 }\n\
+                    R10 { INT F G <= 0.1 ABUT < 90 }\nR11 { INT F G < 0.1 ABUT < 90 }\nR12 { INT P <= 0.1 }\nR13 { INT P < 0.1 }\n\
+                    R14 { EXT Q <= 0.1 }\nR15 { EXT Q < 0.1 }\nR16 { EXT B <= 0.1 SINGULAR REGION }\n";
+        let bar = |dx: i32, dy: i32| vec![(dx, dy), (400 + dx, 300 + dy), (340 + dx, 380 + dy), (-60 + dx, 80 + dy)];
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(200, 0, 300, 100)),
+            ((2, 0), rect(1000, 0, 1100, 100)),
+            ((2, 0), rect(1160, 180, 1260, 280)),
+            ((3, 0), rect(2000, 0, 2100, 500)),
+            ((4, 0), rect(3000, 0, 3100, 100)),
+            ((5, 0), rect(2900, -100, 3200, 200)),
+            ((6, 0), rect(4000, 0, 4200, 100)),
+            ((7, 0), rect(4100, -50, 4400, 150)),
+            ((8, 0), bar(10000, 0)),
+            ((9, 0), bar(20000, 0)),
+            ((9, 0), bar(20000 - 120, 160)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(
+            ran,
+            [
+                ("R1", 1), ("R2", 0), ("R3", 0), ("R4", 1), ("R5", 0), ("R6", 1), ("R7", 0), ("R8", 4), ("R9", 0),
+                ("R10", 1), ("R11", 0), ("R12", 1), ("R13", 0), ("R14", 1), ("R15", 0), ("R16", 1)
+            ],
+            "{got:?}"
+        );
+    }
+
     #[test]
     fn at_most_with_opposite() {
         let deck = "LAYER A 1\nR1 { EXT A <= 0.1 OPPOSITE REGION }\nR2 { EXT A < 0.1 OPPOSITE REGION }\nR3 { EXT A <= 0.099 OPPOSITE }\n";
