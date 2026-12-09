@@ -3041,6 +3041,16 @@ impl Ctx<'_> {
                     .collect();
                 poly(Merged::from_tiles(&boxes))
             }
+            // SIZE with an option not read here (BEVEL, ...) of a layer with no shapes: nothing to grow or shrink, so
+            // nothing under every reading of the option
+            f if (f.starts_with("SIZE L BY ") || f.starts_with("L SIZE BY ")) && !ops.is_empty() && self.value(ops[0]).is_ok_and(|v| match v {
+                Value::Poly(m) => m.tiles.is_empty(),
+                Value::Angled(ps) => ps.is_empty(),
+                _ => false,
+            }) =>
+            {
+                poly(Merged::from_tiles(&[]))
+            }
             _ => Err(format!("form not run: {form}")),
         }
     }
@@ -5184,6 +5194,22 @@ mod tests {
         assert!(n("R1").is_some_and(|v| v > 0) && n("R1") == n("R2"), "{got:?}");
         assert!(n("R3").is_some_and(|v| v > 0) && n("R3") == n("R4"), "{got:?}");
         assert!(n("R5").is_some_and(|v| v > 0) && n("R5") == n("R6"), "{got:?}");
+    }
+
+    /// Rule (LU_S_2_PTAP `PW_MINUS_PTAP_0 = SIZE PTAP BY 5 INSIDE OF PW STEP 0.38 BEVEL 4`): SIZE of a layer with
+    /// no shapes is empty whatever BEVEL does to the corners of a grown shape; with a shape the option stays
+    /// not run.
+    #[test]
+    fn size_with_an_unread_option_of_an_empty_layer() {
+        let deck = "LAYER P 1\nLAYER W 2\nLAYER Q 3\n\
+                    R1 { SIZE P BY 5 INSIDE OF W STEP 0.38 BEVEL 4 }\nR2 { W NOT (SIZE P BY 5 INSIDE OF W STEP 0.38 BEVEL 4) }\n\
+                    R3 { SIZE Q BY 5 INSIDE OF W STEP 0.38 BEVEL 4 }\n";
+        let shapes = vec![((2, 0), rect(0, 0, 10000, 10000)), ((3, 0), rect(100, 100, 200, 200))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 0), ("R2", 1)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R3").contains("BEVEL"), "{got:?}");
     }
 
     #[test]
