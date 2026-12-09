@@ -2017,6 +2017,22 @@ impl Ctx<'_> {
                 // ENC needs ABUT < 90 (its measurement takes in a shape on the boundary); without SINGULAR its corner
                 // point-touches are dropped below
                 let _ = core;
+                // EXT or INT with an option not read here, on an operand with no shapes: no pair exists to keep or
+                // drop, so the result is empty under every reading of the option
+                if !known && !enc {
+                    for o in &ops {
+                        let empty = match self.value(o)? {
+                            Value::Poly(m) => m.tiles.is_empty(),
+                            Value::Angled(ps) => ps.is_empty(),
+                            Value::Edges(e) | Value::AngledEdges(e) => e.is_empty(),
+                            Value::Regions(r) => r.is_empty(),
+                            Value::Results(_) => false,
+                        };
+                        if empty {
+                            return Ok(if region { Value::Poly(Rc::new(Merged::from_tiles(&[]))) } else { Value::Results(Rc::new(Vec::new())) });
+                        }
+                    }
+                }
                 if !known || (enc && !have.iter().any(|h| h == "ABUT < 90")) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
@@ -5025,6 +5041,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(4), Some(2), Some(2), Some(0), Some(2)], "{r:?}");
+    }
+
+    /// Rule: an EXT or INT with an option not read here (CORNER TO EDGE) on an operand holding no shapes has no
+    /// pair to keep or drop: empty under every reading. On a non-empty operand it is not run.
+    #[test]
+    fn unread_option_on_an_empty_operand() {
+        let deck = "LAYER A 1\nLAYER B 2\nX = ANGLE A == 45\nR1 { EXT A X < 0.19 REGION corner to edge }\nR2 { EXT A B < 0.19 REGION corner to edge }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(150, 0, 250, 100))];
+        let r = go(deck, &shapes);
+        assert_eq!((r[0].1.clone(), r[0].2), (None, 0), "{r:?}");
+        assert!(r[1].1.as_deref().unwrap_or("").contains("CORNER, TO, EDGE"), "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
