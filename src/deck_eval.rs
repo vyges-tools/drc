@@ -1093,8 +1093,19 @@ impl Ctx<'_> {
             // CORNER FILL (the corner squares between neighbouring edges) is not run.
             "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
             | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
-            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" => {
+            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n"
+            | "EXPAND EDGE L OUTSIDE BY n CORNER FILL" | "EXPAND EDGE L INSIDE BY n CORNER FILL"
+            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n CORNER FILL" => {
                 let e = self.edges(ops[0])?;
+                // CORNER FILL fills the corner between two edges that meet; with no two edges meeting it adds
+                // nothing, the only case run (the shape of the fill is not settled)
+                if form.ends_with("CORNER FILL") {
+                    let mut ends: Vec<(i32, i32)> = e.iter().flat_map(|x| [x.a, x.b]).collect();
+                    ends.sort_unstable();
+                    if ends.windows(2).any(|w| w[0] == w[1]) {
+                        return Err(format!("form not run: {form} with edges that meet (the corner fill's shape is not settled)"));
+                    }
+                }
                 let words: Vec<&str> = form.split(' ').collect();
                 let mut k = 0;
                 let (mut inside, mut outside, mut extend) = (0i64, 0i64, 0i64);
@@ -2484,6 +2495,38 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<
         acc: HashMap::new(),
         last_acc: None,
     };
+    // macros: CMACRO name args... in a rule body is the macro's body with each parameter word replaced by its
+    // argument, in place
+    let macros: HashMap<&str, (&[String], &[Vec<Tok>])> = stmts
+        .iter()
+        .filter_map(|st| if let Stmt::Macro { name, params, body, .. } = st { Some((name.as_str(), (&params[..], &body[..]))) } else { None })
+        .collect();
+    let expand = |body: &[Vec<Tok>]| -> Result<Vec<Vec<Tok>>, String> {
+        let mut v = Vec::new();
+        for t in body {
+            match (t.first(), t.get(1)) {
+                (Some(Tok::Word(c)), Some(Tok::Word(m))) if c.eq_ignore_ascii_case("CMACRO") => {
+                    let (ps, mb) = macros.get(m.as_str()).ok_or_else(|| format!("form not run: CMACRO of {m}, not a macro of the deck"))?;
+                    let args = &t[2..];
+                    if args.len() != ps.len() {
+                        return Err(format!("form not run: CMACRO {m} with {} arguments for {} parameters", args.len(), ps.len()));
+                    }
+                    for st in mb.iter() {
+                        v.push(
+                            st.iter()
+                                .map(|x| match x {
+                                    Tok::Word(w) => ps.iter().position(|p| p == w).map_or_else(|| x.clone(), |i| args[i].clone()),
+                                    _ => x.clone(),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                _ => v.push(t.clone()),
+            }
+        }
+        Ok(v)
+    };
     let mut out = Vec::new();
     let mut k = 0;
     for st in stmts {
@@ -2491,7 +2534,10 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<
             cx.conn = at[k];
             k += 1;
             if only.is_empty() || only.iter().any(|o| o == name) {
-                out.push(eval_rule(&mut cx, name, body));
+                match expand(body) {
+                    Ok(b) => out.push(eval_rule(&mut cx, name, &b)),
+                    Err(why) => out.push(RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] }),
+                }
             }
         }
     }
@@ -3004,6 +3050,19 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: CMACRO runs the macro's body with its parameters replaced by the arguments; CORNER FILL adds
+    /// nothing where no two expanded edges meet, and is not run where they do. Invented macro.
+    #[test]
+    fn cmacro_and_corner_fill() {
+        let deck = "LAYER A 1\nLAYER B 2\nDMACRO M_W LAY_X LAY_Y D_V {\n E1 = LAY_X INSIDE EDGE LAY_Y\n F1 = EXPAND EDGE E1 OUTSIDE BY D_V CORNER FILL\n F1 NOT LAY_Y\n}\n\
+                    R1 { CMACRO M_W A B 0.01 }\nR2 { E2 = A INSIDE EDGE A\nEXPAND EDGE (A COIN EDGE A) OUTSIDE BY 0.01 CORNER FILL }\n";
+        // A crosses B: two edges of A inside B, apart; expanded out of A they stay inside B, so nothing is left
+        let shapes = vec![((1, 0), rect(100, 0, 200, 300)), ((2, 0), rect(0, 100, 300, 200))];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
+        assert!(r[1].1.as_deref().is_some_and(|w| w.contains("meet")), "{r:?}");
     }
 
     /// Rule: DENSITY keeps the windows whose share of L meets the constraint. A 1 x 1 layout (a box on B), L
