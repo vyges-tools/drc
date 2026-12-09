@@ -2224,6 +2224,11 @@ impl Ctx<'_> {
             }
             // Shapes are rectilinear here, so ORTHOGONAL ONLY (rectangles with orthogonal edges only) changes nothing.
             "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY" => {
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    let want = !form.starts_with("NOT");
+                    let orth = form.ends_with("ORTHOGONAL ONLY");
+                    return keep_angled(&v[0], |p| Ok(rect_sides(p, orth).is_some() == want));
+                }
                 let a = self.poly(ops[0])?;
                 let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| is_rectangle(ts) == want))
@@ -2233,8 +2238,30 @@ impl Ctx<'_> {
                 // Which side each constraint names is not settled by any public source: the first the short side,
                 // or the first across x, or either orientation. They agree unless a rectangle of the two sizes lies
                 // with the first size along y (a rotated one), so a layout holding one is not run.
-                let a = self.poly(ops[0])?;
                 let (s, t) = (self.um(nums[0]), self.um(nums[1]));
+                // angled shapes: a polygon that is no rectangle, or a rectangle of other sides, is settled; a tilted
+                // rectangle of sides s and t (s != t) has no first side across x, so it is not run
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    let want = !form.starts_with("NOT");
+                    let orth = form.ends_with("ORTHOGONAL ONLY");
+                    return keep_angled(&v[0], |p| {
+                        let hit = match rect_sides(p, orth) {
+                            None => false,
+                            Some((u2, v2, tilted)) => {
+                                let (s2, t2) = (s * s, t * t);
+                                if tilted && s != t && ((u2, v2) == (s2, t2) || (u2, v2) == (t2, s2)) {
+                                    return Err(format!("form not run: {form} with a tilted rectangle of those two sides (which side the first constraint names is not settled)"));
+                                }
+                                if !tilted && s != t && (u2, v2) == (t2, s2) {
+                                    return Err(format!("form not run: {form} with two different sides and a rectangle of those sides lying with the first along y (which side the first constraint names is not settled)"));
+                                }
+                                if tilted { (u2, v2) == (s2, t2) || (u2, v2) == (t2, s2) } else { (u2, v2) == (s2, t2) }
+                            }
+                        };
+                        Ok(hit == want)
+                    });
+                }
+                let a = self.poly(ops[0])?;
                 let size = |ts: &[Rect]| {
                     let bb = bbox_of(ts).expect("a polygon has a tile");
                     (i64::from(bb.x1 - bb.x0), i64::from(bb.y1 - bb.y0))
@@ -3364,6 +3391,30 @@ fn point_in_polygon(p: &Polygon, (x, y): (i32, i32)) -> Option<bool> {
         }
     }
     Some(w != 0)
+}
+
+/// A polygon that is a rectangle (four corners of 90 degrees, no hole): its squared side lengths, the side from
+/// its first vertex first (for an orthogonal one, across x then across y), and whether it is tilted. With `orth`
+/// a tilted rectangle is no rectangle.
+fn rect_sides(p: &Polygon, orth: bool) -> Option<(i64, i64, bool)> {
+    let r = &p.hull[..p.hull.len() - 1];
+    if !p.holes.is_empty() || r.len() != 4 {
+        return None;
+    }
+    let v = |i: usize| (i64::from(r[(i + 1) % 4].0 - r[i].0), i64::from(r[(i + 1) % 4].1 - r[i].1));
+    if (0..4).any(|i| {
+        let (a, b) = (v(i), v((i + 1) % 4));
+        a.0 * b.0 + a.1 * b.1 != 0
+    }) {
+        return None;
+    }
+    let (a, b) = (v(0), v(1));
+    let tilted = a.0 != 0 && a.1 != 0;
+    if tilted && orth {
+        return None;
+    }
+    let (l0, l1) = (a.0 * a.0 + a.1 * a.1, b.0 * b.0 + b.1 * b.1);
+    Some(if tilted || a.1 == 0 { (l0, l1, tilted) } else { (l1, l0, false) })
 }
 
 /// The polygons of `a` that `keep` accepts.
@@ -4736,6 +4787,26 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(0), Some(0)], "{r:?}");
+    }
+
+    /// Rule (interpretation, as on orthogonal shapes): RECTANGLE keeps rectangles at any angle (ORTHOGONAL ONLY
+    /// the orthogonal ones); with sizes the sides compare exactly (squared). A 30 x 40 rectangle tilted (sides
+    /// (24, 18) and (-24, 32)), a diamond with sides of 50 sqrt(2) (no whole length: a 50 x 50 constraint misses
+    /// it), a triangle. `== 30 BY == 40` on the tilted one: which side is first is not settled, not run.
+    #[test]
+    fn rectangle_on_angled_polygons() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { RECTANGLE A }\nR2 { RECTANGLE A ORTHOGONAL ONLY }\nR3 { NOT RECTANGLE A }\n\
+                    R4 { RECTANGLE A == 0.05 BY == 0.05 }\nR5 { NOT RECTANGLE B == 0.03 BY == 0.03 }\nR6 { RECTANGLE B == 0.03 BY == 0.04 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (24, 18), (0, 50), (-24, 32)]),
+            ((1, 0), vec![(1100, 0), (1150, 50), (1100, 100), (1050, 50)]),
+            ((1, 0), vec![(2000, 0), (2100, 0), (2000, 100)]),
+            ((2, 0), vec![(0, 0), (24, 18), (0, 50), (-24, 32)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..5], [Some(2), Some(0), Some(1), Some(0), Some(1)], "{r:?}");
+        assert!(r[5].1.as_deref().unwrap_or("").contains("tilted rectangle"), "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
