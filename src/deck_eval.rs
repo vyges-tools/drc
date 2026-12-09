@@ -285,6 +285,22 @@ pub type Drawn = BTreeMap<(i16, i16), Vec<Vec<(i32, i32)>>>;
 
 pub type LayerSources = HashMap<String, Vec<(i16, Option<i16>)>>;
 
+/// Text labels of the top cell by (layer, texttype): position and string. Only the top cell's own labels: the
+/// decks set TEXT DEPTH PRIMARY, and labels in placed cells are not read.
+pub type Texts = BTreeMap<(i16, i16), Vec<(i32, i32, String)>>;
+
+/// The top cell's own text labels.
+pub fn texts_of(elements: &[crate::layout::gds::Element]) -> Texts {
+    use crate::layout::gds::Element;
+    let mut t: Texts = BTreeMap::new();
+    for e in elements {
+        if let Element::Text { layer, texttype, x, y, string } = e {
+            t.entry((*layer, *texttype)).or_default().push((*x, *y, string.clone()));
+        }
+    }
+    t
+}
+
 /// Stage 1: declared layer name -> the drawn (layer, datatype) pairs it reads; `None` datatype = any.
 pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
     let mut nums: Vec<(String, Vec<i64>)> = Vec::new();
@@ -342,6 +358,60 @@ pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
     (out, problems)
 }
 
+/// The text layers: `LAYER MAP g TEXTTYPE t n` and `LAYER name n`, name -> (layer, texttype) sources.
+pub fn text_map(stmts: &[Stmt]) -> HashMap<String, Vec<(i16, i16)>> {
+    let mut maps: HashMap<i64, Vec<(i16, i16)>> = HashMap::new();
+    let mut names: Vec<(String, Vec<i64>)> = Vec::new();
+    for st in stmts {
+        let Stmt::Plain { toks, .. } = st else { continue };
+        let w = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.to_ascii_uppercase()) } else { None };
+        let n = |i: usize| if let Some(Tok::Num(v)) = toks.get(i) { Some(*v as i64) } else { None };
+        if w(0).as_deref() != Some("LAYER") {
+            continue;
+        }
+        if w(1).as_deref() == Some("MAP") {
+            if let (Some(g), Some("TEXTTYPE"), Some(t), Some(k)) = (n(2), w(3).as_deref(), n(4), n(5)) {
+                maps.entry(k).or_default().push((g as i16, t as i16));
+            }
+        } else if let Some(name) = toks.get(1).and_then(|t| if let Tok::Word(x) = t { Some(x.clone()) } else { None }) {
+            names.push((name, toks[2..].iter().filter_map(|t| if let Tok::Num(x) = t { Some(*x as i64) } else { None }).collect()));
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(name, v)| {
+            let src: Vec<(i16, i16)> = v.iter().filter_map(|k| maps.get(k)).flatten().copied().collect();
+            (!src.is_empty()).then_some((name, src))
+        })
+        .collect()
+}
+
+/// A text pattern of the decks: `?` stands for any run of characters (none included); the rest matches as
+/// written.
+fn text_matches(pat: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pat.split('?').collect();
+    if parts.len() == 1 {
+        return pat == s;
+    }
+    let mut rest = s;
+    for (i, p) in parts.iter().enumerate() {
+        if i == 0 {
+            match rest.strip_prefix(p) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(p);
+        } else {
+            match rest.find(p) {
+                Some(k) => rest = &rest[k + p.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
 /// `name = expression`: the name and the tokens of the right side.
 fn assignment(toks: &[Tok]) -> Option<(&String, &[Tok])> {
     match (toks.first(), toks.get(1)) {
@@ -371,6 +441,9 @@ pub(crate) struct Ctx<'a> {
     pub map: &'a LayerSources,
     /// drawn polygons by (layer, datatype)
     pub drawn: &'a Drawn,
+    /// the top cell's text labels, and the text layers of the deck (LAYER MAP ... TEXTTYPE): name -> sources
+    pub texts: &'a Texts,
+    pub text_map: &'a HashMap<String, Vec<(i16, i16)>>,
     pub vars: &'a HashMap<String, f64>,
     /// database units per micron
     pub per_um: f64,
@@ -1837,6 +1910,75 @@ impl Ctx<'_> {
                 }
                 poly(Merged::from_tiles(&kept))
             }
+            // WITH TEXT: the polygons of L holding a label of the text layer whose string matches the pattern (`?`
+            // any run of characters). A label on a polygon's boundary, or a match that depends on letter case (no
+            // LAYOUT CASE setting read), is not run.
+            f if f.starts_with("WITH TEXT L ") || f.starts_with("L WITH TEXT ") => {
+                let infix = f.starts_with("L WITH");
+                let t_at = its.iter().position(|x| matches!(x, Item::Words(w) if w.iter().any(|y| y.eq_ignore_ascii_case("TEXT")))).expect("form has TEXT");
+                let tl = its.iter().rposition(|x| matches!(x, Item::Layer(_))).ok_or_else(|| format!("form not run: {form}"))?;
+                let target = if infix { &its[0] } else { its.get(t_at + 1).ok_or_else(|| format!("form not run: {form}"))? };
+                let pat_from = if infix { t_at + 1 } else { t_at + 2 };
+                let mut pat = String::new();
+                for x in &its[pat_from..tl] {
+                    match x {
+                        Item::Str(v) => pat.push_str(v),
+                        Item::Sym(v) => pat.push_str(v),
+                        Item::Words(w) => pat.push_str(&w.join(" ")),
+                        Item::Layer(v) | Item::Var(v) => pat.push_str(v),
+                        Item::Num(v) => pat.push_str(&fmt_num(*v)),
+                        _ => return Err(format!("form not run: {form} with a text pattern not read")),
+                    }
+                }
+                let Item::Layer(tname) = &its[tl] else { return Err(format!("form not run: {form}")) };
+                let srcs = self.text_map.get(tname).ok_or_else(|| format!("form not run: {form} with {tname} not a text layer"))?;
+                let a = self.poly(target)?;
+                let comps = components(&a);
+                let mut keep: Vec<Rect> = Vec::new();
+                let mut hit = vec![(false, false); comps.len()];
+                for (l, t) in srcs {
+                    for (x, y, st) in self.texts.get(&(*l, *t)).into_iter().flatten() {
+                        let (exact, folded) = (text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase()));
+                        if !exact && !folded {
+                            continue;
+                        }
+                        for (j, c) in comps.iter().enumerate() {
+                            let closed = c.iter().any(|&i| {
+                                let r = a.tiles[i];
+                                r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
+                            });
+                            let open = c.iter().any(|&i| {
+                                let r = a.tiles[i];
+                                r.x0 < *x && *x < r.x1 && r.y0 < *y && *y < r.y1
+                            });
+                            if closed && !open {
+                                // on the boundary, or on a seam between two tiles of one polygon
+                                let seam = c.iter().filter(|&&i| {
+                                    let r = a.tiles[i];
+                                    r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
+                                }).count() > 1
+                                    && grow_point_inside(&a, c, *x, *y);
+                                if !seam {
+                                    return Err(format!("form not run: {form} with a label on a polygon's boundary"));
+                                }
+                            }
+                            if closed {
+                                hit[j].0 |= exact;
+                                hit[j].1 |= folded;
+                            }
+                        }
+                    }
+                }
+                for (j, c) in comps.iter().enumerate() {
+                    if hit[j].0 != hit[j].1 {
+                        return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
+                    }
+                    if hit[j].0 {
+                        keep.extend(c.iter().map(|&i| a.tiles[i]));
+                    }
+                }
+                poly(Merged::from_tiles(&keep))
+            }
             // DRAWN SKEW: the drawn edges that are neither orthogonal nor at 45 degrees. Run only where the layout
             // has none (an empty edge layer); a skew edge is not read here.
             "DRAWN SKEW" => {
@@ -2333,6 +2475,17 @@ fn holds_rect(ts: &[Rect], w: i64, h: i64) -> bool {
     !boolean::boolean(&[corners], &blocked, Op::Not).is_empty()
 }
 
+/// A point on a seam between tiles of one polygon is inside it when the four unit squares around it are all
+/// covered by the polygon's tiles.
+fn grow_point_inside(a: &Merged, comp: &[usize], x: i32, y: i32) -> bool {
+    [(x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)].iter().all(|&(px, py)| {
+        comp.iter().any(|&i| {
+            let r = a.tiles[i];
+            r.x0 <= px && px < r.x1 && r.y0 <= py && py < r.y1
+        })
+    })
+}
+
 /// The first layer an expression measures (AREA or PERIMETER), in reading order.
 fn first_measured(e: &[Item]) -> Option<String> {
     for (i, it) in e.iter().enumerate() {
@@ -2527,7 +2680,8 @@ pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
 }
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
-pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
+pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
+    let tmap = text_map(stmts);
     let sy = crate::deck::symbols(stmts);
     let (map, problems) = layer_map(stmts);
     let defs = definitions(stmts);
@@ -2573,6 +2727,8 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, per_um: f64, only: &[String]) -> (Vec<
         defs: &defs,
         map: &map,
         drawn,
+        texts,
+        text_map: &tmap,
         vars: &vars,
         per_um,
         memo: HashMap::new(),
@@ -2657,7 +2813,26 @@ mod tests {
         for (k, p) in shapes {
             drawn.entry(*k).or_default().push(p.clone());
         }
-        run(&st, &drawn, 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
+        run(&st, &drawn, &Texts::new(), 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
+    }
+
+    /// `go` with text labels: (layer, texttype, x, y, string).
+    fn go_text(deck: &str, shapes: &[Shape], labels: &[(i16, i16, i32, i32, &str)]) -> Vec<(String, Option<String>, usize)> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("deck-eval-t-{}-{k}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn: Drawn = BTreeMap::new();
+        for (k, p) in shapes {
+            drawn.entry(*k).or_default().push(p.clone());
+        }
+        let mut texts = Texts::new();
+        for (l, t, x, y, s) in labels {
+            texts.entry((*l, *t)).or_default().push((*x, *y, s.to_string()));
+        }
+        run(&st, &drawn, &texts, 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
     }
 
     /// Rule (interpretation; the decks wrap REGION outputs in selections such as `NOT INSIDE NODRC`): with REGION
@@ -2786,7 +2961,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("d.cal"), "LAYER A 1\nR { INT A < 0.05 }\n").unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
-        let r = run(&st, &d, 1000.0, &[]).0;
+        let r = run(&st, &d, &Texts::new(), 1000.0, &[]).0;
         assert!(r[0].not_run.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", r[0].not_run);
     }
 
@@ -3140,6 +3315,20 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: WITH TEXT keeps the polygons holding a label of the text layer that matches the pattern, `?` any
+    /// run of characters; a label on a boundary is not run. Text layer from LAYER MAP ... TEXTTYPE.
+    #[test]
+    fn with_text() {
+        let deck = "LAYER A 1\nLAYER MAP 1 TEXTTYPE 5 20\nLAYER AT 20\nR1 { WITH TEXT A ?VDD? AT }\nR2 { A WITH TEXT \"VSS\" AT }\n\
+                    R3 { WITH TEXT A ?GND? AT }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(200, 0, 300, 100)), ((1, 0), rect(400, 0, 500, 100))];
+        let labels = [(1, 5, 50, 50, "XVDDY"), (1, 5, 250, 50, "VSS"), (1, 5, 300, 50, "GND")];
+        let r = go_text(deck, &shapes, &labels);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
+        assert!(r[2].1.as_deref().is_some_and(|w| w.contains("boundary")), "{r:?}");
     }
 
     /// Rule: INT A B < d flags an overlap of A and B narrower than d, measured between an edge of A and an edge

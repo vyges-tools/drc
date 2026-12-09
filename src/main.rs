@@ -717,8 +717,10 @@ fn deck_check(args: &[String]) {
         exit(1);
     });
     let drawn = vyges_drc::deck_eval::drawn_of(&cell.elements);
+    // text labels: the top cell's own (TEXT DEPTH PRIMARY)
+    let texts = lib.cells.iter().find(|c| c.name == top).map(|c| vyges_drc::deck_eval::texts_of(&c.elements)).unwrap_or_default();
     let per_um = 1e-6 / lib.db_unit;
-    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, per_um, &only);
+    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
     }
