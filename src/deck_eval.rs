@@ -2652,6 +2652,10 @@ impl Ctx<'_> {
                     Some(b) => {
                         let m = self.poly(b)?;
                         let cs = components(&m);
+                        // an empty boundary layer: no area to window, no window under any reading
+                        if cs.is_empty() {
+                            return poly(Merged::from_tiles(&[]));
+                        }
                         if cs.len() != 1 || cs[0].len() != 1 {
                             return Err(format!("form not run: {form} with INSIDE OF LAYER not one rectangle"));
                         }
@@ -5480,6 +5484,16 @@ mod tests {
         // C's bottom edge 50 above D's bottom edge: one pair in range
         assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
         assert!(r[2].1.as_deref().is_some_and(|w| w.contains("behind")), "{r:?}");
+    }
+
+    /// Rule (ACT_D_2: AA density inside the dummy block area sized up 2.5 um, `DENSITY AA < 0.10 WINDOW 20 STEP 10
+    /// BACKUP INSIDE OF LAYER X1`): with no dummy block there is no area to window, so no window and no result.
+    #[test]
+    fn density_inside_of_an_empty_layer() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { X1 = B SIZE BY 2.5\nDENSITY A < 0.10 WINDOW 20 STEP 10 BACKUP INSIDE OF LAYER X1 PRINT d.log }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100))];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
     }
 
     /// Rule: CMACRO runs the macro's body with its parameters replaced by the arguments; CORNER FILL adds
