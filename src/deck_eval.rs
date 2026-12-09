@@ -862,6 +862,39 @@ impl Ctx<'_> {
                 }
                 poly(Merged::from_tiles(&keep_tiles))
             }
+            // INTERACT cmp n: the polygons of A meeting (overlap or a shared edge part, as INTERACT reads contact)
+            // a number of B polygons satisfying the constraint.
+            "L INTERACT L == n" | "L INTERACT L > n" | "L INTERACT L < n" | "L INTERACT L >= n" | "L INTERACT L <= n"
+            | "L NOT INTERACT L == n" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let want = !form.starts_with("L NOT");
+                let cmp = form.split(' ').rev().nth(1).expect("the form ends in a comparison and n");
+                let mut comp_of = vec![0usize; b.tiles.len()];
+                for (k, c) in components(&b).iter().enumerate() {
+                    for &i in c {
+                        comp_of[i] = k;
+                    }
+                }
+                let mut keep: Vec<Rect> = Vec::new();
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    let mut met: BTreeSet<usize> = BTreeSet::new();
+                    for t in &ts {
+                        for j in b.idx.within(t, 1, None) {
+                            let u = b.tiles[j as usize];
+                            let ox = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+                            let oy = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+                            if ox >= 0 && oy >= 0 && (ox > 0 || oy > 0) {
+                                met.insert(comp_of[j as usize]);
+                            }
+                        }
+                    }
+                    if compare(met.len() as i64, cmp, nums[0].round() as i64) == want {
+                        keep.extend(ts);
+                    }
+                }
+                poly(Merged::from_tiles(&keep))
+            }
             // Only a corner-point contact: some tile meets the other layer at a point, none by overlap or edge.
             "L INTERACT L SINGULAR ONLY" => {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
@@ -2080,6 +2113,24 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(2)], "{r:?}");
+    }
+
+    /// Rule (interpretation, contact as INTERACT reads it): INTERACT == n keeps the polygons of A meeting exactly
+    /// n polygons of B. a1 overlaps two B, a2 one, a3 none.
+    #[test]
+    fn interact_count() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { A INTERACT B == 1 }\nR2 { A INTERACT B == 2 }\nR3 { A INTERACT B > 0 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 500, 100)),
+            ((2, 0), rect(50, 50, 100, 150)),
+            ((2, 0), rect(300, 50, 350, 150)),
+            ((1, 0), rect(1000, 0, 1500, 100)),
+            ((2, 0), rect(1500, 0, 1600, 100)),
+            ((1, 0), rect(2000, 0, 2500, 100)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
