@@ -2355,6 +2355,32 @@ impl Ctx<'_> {
                 }
                 let Item::Layer(tname) = &its[tl] else { return Err(format!("form not run: {form}")) };
                 let srcs = self.text_map.get(tname).ok_or_else(|| format!("form not run: {form} with {tname} not a text layer"))?;
+                // angled shapes: the label's point inside a polygon (exact), on its boundary not run
+                if let Some(v) = self.angled_operands(&[target])? {
+                    let labels: Vec<(i32, i32, bool, bool)> = srcs
+                        .iter()
+                        .flat_map(|(l, t)| self.texts.get(&(*l, *t)).into_iter().flatten())
+                        .map(|(x, y, st)| (*x, *y, text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase())))
+                        .filter(|l| l.2 || l.3)
+                        .collect();
+                    return keep_angled(&v[0], |p| {
+                        let mut hit = (false, false);
+                        for &(x, y, exact, folded) in &labels {
+                            match point_in_polygon(p, (x, y)) {
+                                None => return Err(format!("form not run: {form} with a label on a polygon's boundary")),
+                                Some(true) => {
+                                    hit.0 |= exact;
+                                    hit.1 |= folded;
+                                }
+                                Some(false) => {}
+                            }
+                        }
+                        if hit.0 != hit.1 {
+                            return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
+                        }
+                        Ok(hit.0 != neg)
+                    });
+                }
                 let a = self.poly(target)?;
                 let comps = components(&a);
                 let mut keep: Vec<Rect> = Vec::new();
@@ -3146,6 +3172,28 @@ fn size_angled(ps: &[Polygon], d: i32) -> Result<Vec<Polygon>, String> {
         out.push(Polygon { hull, holes: rings });
     }
     ba::boolean_polygons(&out, &[], Op::Or).map_err(refused)
+}
+
+/// Where an integer point lies against a polygon (holes taken out), exactly: inside `Some(true)`, outside
+/// `Some(false)`, on the boundary `None`.
+fn point_in_polygon(p: &Polygon, (x, y): (i32, i32)) -> Option<bool> {
+    let (x, y) = (i64::from(x), i64::from(y));
+    let mut w = 0i32;
+    for r in std::iter::once(&p.hull).chain(&p.holes) {
+        for s in r.windows(2) {
+            let (ax, ay, bx, by) = (i64::from(s[0].0), i64::from(s[0].1), i64::from(s[1].0), i64::from(s[1].1));
+            let c = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+            if c == 0 && ax.min(bx) <= x && x <= ax.max(bx) && ay.min(by) <= y && y <= ay.max(by) {
+                return None;
+            }
+            if ay <= y && by > y && c > 0 {
+                w += 1;
+            } else if ay > y && by <= y && c < 0 {
+                w -= 1;
+            }
+        }
+    }
+    Some(w != 0)
 }
 
 /// The polygons of `a` that `keep` accepts.
@@ -4301,6 +4349,25 @@ mod tests {
         assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
         assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
         assert!(r[2].1.as_deref().is_some_and(|w| w.contains("boundary")), "{r:?}");
+    }
+
+    /// Rule (as on orthogonal shapes): WITH TEXT on angled polygons keeps those holding a matching label (an
+    /// exact point test; a label on the boundary is not run). The label at (100, 150) lies inside the diamond, the
+    /// one at (1050, 150) on the second diamond's edge.
+    #[test]
+    fn with_text_on_angled_polygons() {
+        let deck = "LAYER A 1\nLAYER MAP 1 TEXTTYPE 5 20\nLAYER AT 20\nR1 { WITH TEXT A ?VDD? AT }\nR2 { A NOT WITH TEXT ?VDD? AT }\n\
+                    R3 { A WITH TEXT \"VSS\" AT }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((1, 0), vec![(1100, 0), (1200, 100), (1100, 200), (1000, 100)]),
+            ((1, 0), vec![(2100, 0), (2200, 100), (2100, 200), (2000, 100)]),
+        ];
+        let labels = [(1, 5, 100, 150, "VDD1"), (1, 5, 1050, 150, "VSS")];
+        let r = go_text(deck, &shapes, &labels);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c[..2], [Some(1), Some(2)], "{r:?}");
+        assert!(r[2].1.as_deref().unwrap_or("").contains("on a polygon's boundary"), "{r:?}");
     }
 
     /// Rule: NOT WITH TEXT keeps the polygons WITH TEXT drops.
