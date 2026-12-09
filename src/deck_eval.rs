@@ -34,6 +34,15 @@
 //!   the hierarchy, and no public source settles them. The evaluator works on the flattened layout, so the form
 //!   runs only where every reading agrees: W is a drawn layer and the layout holds none of it, so no cell
 //!   qualifies; INSIDE CELL is then empty and NOT INSIDE CELL is all of X. With W present it does not run.
+//! - Angled shapes: a layer holding a polygon with an edge that is neither horizontal nor vertical is kept as
+//!   exact polygons ([`Value::Angled`], merged by the any-angle boolean of the layout kernel). The forms marked
+//!   "(any angle)" in [`FORMS`] run on it exactly; every other form on it is NOT RUN, naming the angled shapes.
+//!   Where the kernel would have to round (two edges crossing between grid points) or a drawn polygon crosses
+//!   itself (its reading would depend on a fill rule), the rule is NOT RUN with that reason. A result with no
+//!   angled edge left is an ordinary rectilinear layer again.
+//! - Angled `A INTERACT B`: a polygon of A interacts when it has area in common with B or a boundary run of
+//!   positive length on B's boundary; a single point in common (a vertex on an edge, or two vertices) counts
+//!   only with `SINGULAR ALSO`, as a corner point does on rectilinear shapes.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
@@ -42,6 +51,7 @@ use std::rc::Rc;
 
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::layout::boolean::{self, Op};
+use crate::layout::boolean_any::{self as ba, Polygon};
 use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
 use crate::layout::geom::Rect;
 use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs, grown, narrow, wide_part, within, Marker, Merged};
@@ -77,6 +87,9 @@ pub const FORMS: &[&str] = &[
     "L NOT INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT COIN EDGE L",
     "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (the same at both ends)",
+    "L AND|NOT|OR|XOR L, AND|NOT|XOR L L, OR L L..., COPY L (any angle)",
+    "L [NOT] INTERACT L [SINGULAR ALSO], L [NOT] INSIDE L, L [NOT] OUTSIDE L (any angle)",
+    "AREA L cmp n [cmp n] (any angle)",
 ];
 
 /// What an expression evaluates to.
@@ -89,6 +102,9 @@ pub(crate) enum Value {
     /// The regions of a check's measured pairs (`REGION`), each bounded by what every reading holds and a box
     /// every reading lies within (see [`Region`]).
     Regions(Rc<Vec<Region>>),
+    /// A polygon layer holding angled edges: its merged polygons, exact (connected through an edge in common,
+    /// not through a point).
+    Angled(Rc<Vec<Polygon>>),
 }
 
 /// One measured pair's region (`EXT|INT|ENC ... REGION`). The region of a pair is the area between its two
@@ -880,10 +896,12 @@ impl Ctx<'_> {
                     }
                 }
             }
-            // The geometry here is rectilinear; an angled edge would be misread, so the rule does not run.
+            // A layer with an angled edge is kept as exact polygons; the forms that run on it say so.
             let angled = polys.iter().filter(|p| !is_manhattan(p)).count();
             if angled > 0 {
-                Err(format!("form not run: layer {name} has {angled} polygon(s) with an angled edge"))
+                ba::boolean_any(&polys, &[], Op::Or)
+                    .map(|ps| Value::Angled(Rc::new(ps)))
+                    .map_err(|r| format!("form not run: layer {name} has {angled} polygon(s) with an angled edge: {r}"))
             } else {
                 Ok(Value::Poly(Rc::new(Merged::new(&polys))))
             }
@@ -936,12 +954,17 @@ impl Ctx<'_> {
             Item::Group(g) => self.expr(g)?,
             _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
         };
-        match v {
-            Value::Poly(m) => Ok(m),
-            Value::Results(_) => Err("a check result used as a layer".into()),
-            Value::Edges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
-            Value::Regions(r) => regions_poly(&r),
+        as_poly(v)
+    }
+
+    /// The operands' values when any of them holds angled shapes (`None`: all rectilinear, take the
+    /// rectilinear path). Each operand is evaluated once either way (a layer or a derived layer is kept).
+    fn angled_operands(&mut self, ops: &[&Item]) -> Result<Option<Vec<Rc<Vec<Polygon>>>>, String> {
+        let vs: Vec<Value> = ops.iter().map(|o| self.value(o)).collect::<Result<_, _>>()?;
+        if !vs.iter().any(|v| matches!(v, Value::Angled(_))) {
+            return Ok(None);
         }
+        vs.into_iter().map(as_polygons).collect::<Result<Vec<_>, _>>().map(Some)
     }
 
     /// An operand's edges: a polygon layer's boundary, or an edge layer as it is.
@@ -956,6 +979,7 @@ impl Ctx<'_> {
             Value::Edges(e) => Ok(e),
             Value::Results(_) => Err("a check result used as a layer".into()),
             Value::Regions(r) => Ok(Rc::new(regions_poly(&r)?.edges())),
+            v @ Value::Angled(_) => Ok(Rc::new(as_poly(v)?.edges())),
         }
     }
 
@@ -1148,17 +1172,27 @@ impl Ctx<'_> {
             // `NOT a b` is the prefix spelling of `a NOT b` (as `OR a b` is of `a OR b`, `AND a b` of `a AND b`,
             // `XOR a b` of `a XOR b`). XOR: the area in exactly one of the two.
             "L AND L" | "L NOT L" | "L OR L" | "NOT L L" | "AND L L" | "XOR L L" | "L XOR L" => {
-                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 let op = match form.as_str() {
                     "L AND L" | "AND L L" => Op::And,
                     "L NOT L" | "NOT L L" => Op::Not,
                     "XOR L L" | "L XOR L" => Op::Xor,
                     _ => Op::Or,
                 };
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    return ba::boolean_polygons(&v[0], &v[1], op).map(angled_value).map_err(refused);
+                }
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, op)))
             }
-            "COPY L" => Ok(Value::Poly(self.poly(ops[0])?)),
+            "COPY L" => match self.value(ops[0])? {
+                v @ Value::Angled(_) => Ok(v),
+                v => Ok(Value::Poly(as_poly(v)?)),
+            },
             f if f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L") => {
+                if let Some(v) = self.angled_operands(&ops)? {
+                    let all: Vec<Polygon> = v.iter().flat_map(|p| p.iter().cloned()).collect();
+                    return ba::boolean_polygons(&all, &[], Op::Or).map(angled_value).map_err(refused);
+                }
                 let mut tiles: Vec<Rect> = Vec::new();
                 for o in &ops {
                     tiles.extend(self.poly(o)?.tiles.iter().copied());
@@ -1168,6 +1202,13 @@ impl Ctx<'_> {
             "L INTERACT L" | "L INTERACT L SINGULAR ALSO" | "L NOT INTERACT L" | "L NOT INTERACT L SINGULAR ALSO" => {
                 let singular = form.ends_with("SINGULAR ALSO");
                 let keep = !form.starts_with("L NOT");
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    return select_angled(&v[0], &v[1], |a, near| {
+                        let (edge, point) = contact_angled(a, near);
+                        let hit = edge || (singular && point) || !ba::boolean_polygons(std::slice::from_ref(a), near, Op::And).map_err(refused)?.is_empty();
+                        Ok(hit == keep)
+                    });
+                }
                 if let Some(rs) = self.open_regions(ops[0])? {
                     let b = self.poly(ops[1])?;
                     let touches = |ts: &[Rect]| ts.iter().any(|t| contact(t, &b, singular));
@@ -1535,6 +1576,13 @@ impl Ctx<'_> {
             "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
                 let inside = form.contains("INSIDE");
                 let neg = form.starts_with("L NOT");
+                if let Some(v) = self.angled_operands(&ops[..2])? {
+                    return select_angled(&v[0], &v[1], |a, near| {
+                        let op = if inside { Op::Not } else { Op::And };
+                        let rest = ba::boolean_polygons(std::slice::from_ref(a), near, op).map_err(refused)?;
+                        Ok(rest.is_empty() != neg)
+                    });
+                }
                 if let Some(rs) = self.open_regions(ops[0])? {
                     let b = self.poly(ops[1])?;
                     // INSIDE: wholly covered; OUTSIDE: no area in common
@@ -1821,9 +1869,13 @@ impl Ctx<'_> {
             // units
             "AREA L < n" | "AREA L <= n" | "AREA L > n" | "AREA L >= n" | "AREA L == n" | "AREA L > n < n"
             | "AREA L >= n < n" | "AREA L > n <= n" | "AREA L >= n <= n" => {
-                let a = self.poly(ops[0])?;
                 let cmps: Vec<&str> = form.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
                 let lims: Vec<i64> = nums.iter().map(|n| (n * self.per_um * self.per_um).round() as i64).collect();
+                if let Some(v) = self.angled_operands(&ops[..1])? {
+                    // twice the area against twice the limit: an angled polygon's area can be a half unit
+                    return select_angled(&v[0], &[], |a, _| Ok(cmps.iter().zip(&lims).all(|(c, l)| compare(area2(a), c, 2 * l))));
+                }
+                let a = self.poly(ops[0])?;
                 poly(select(&a, |ts| {
                     let ar = ts.iter().map(area).sum::<i64>();
                     cmps.iter().zip(&lims).all(|(c, l)| compare(ar, c, *l))
@@ -2428,6 +2480,98 @@ fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
     out
 }
 
+/// A value as a rectilinear polygon layer; an angled layer whose shapes are all rectilinear is one, any other
+/// is NOT RUN here (the form has no any-angle reading yet).
+fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
+    match v {
+        Value::Poly(m) => Ok(m),
+        Value::Results(_) => Err("a check result used as a layer".into()),
+        Value::Edges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
+        Value::Regions(r) => regions_poly(&r),
+        Value::Angled(ps) => match ba::tiles_of(&ps) {
+            Some(t) => Ok(Rc::new(Merged::from_tiles(&t))),
+            None => {
+                let n = ps.iter().filter(|p| ba::tiles_of(std::slice::from_ref(*p)).is_none()).count();
+                Err(format!("form not run: a layer with {n} angled polygon(s), in a form not run on angled shapes"))
+            }
+        },
+    }
+}
+
+/// A value as exact polygons (any angle).
+fn as_polygons(v: Value) -> Result<Rc<Vec<Polygon>>, String> {
+    match v {
+        Value::Angled(ps) => Ok(ps),
+        v => Ok(Rc::new(ba::polygons_of_rects(&as_poly(v)?.tiles))),
+    }
+}
+
+/// A boolean's polygons as a value: rectilinear again when no angled edge is left.
+fn angled_value(ps: Vec<Polygon>) -> Value {
+    match ba::tiles_of(&ps) {
+        Some(t) => Value::Poly(Rc::new(Merged::from_tiles(&t))),
+        None => Value::Angled(Rc::new(ps)),
+    }
+}
+
+/// A refusal of the any-angle kernel as a NOT RUN reason.
+fn refused(r: ba::Refusal) -> String {
+    format!("form not run: {r}")
+}
+
+/// Twice a polygon's area (its holes taken out): a whole number.
+fn area2(p: &Polygon) -> i64 {
+    let ring = |r: &[(i32, i32)]| -> i64 { r.windows(2).map(|w| i64::from(w[0].0) * i64::from(w[1].1) - i64::from(w[1].0) * i64::from(w[0].1)).sum() };
+    ring(&p.hull) + p.holes.iter().map(|h| ring(h)).sum::<i64>()
+}
+
+fn hull_box(p: &Polygon) -> Rect {
+    crate::layout::geom::bbox(&p.hull).expect("a polygon has points")
+}
+
+/// The closed boxes meet (a point in common is enough).
+fn boxes_meet(a: &Rect, b: &Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The polygons of `a` that `keep` accepts, given each polygon and the polygons of `b` whose boxes meet its
+/// box (the only ones that can touch it).
+fn select_angled(a: &[Polygon], b: &[Polygon], keep: impl Fn(&Polygon, &[Polygon]) -> Result<bool, String>) -> Result<Value, String> {
+    let bb: Vec<Rect> = b.iter().map(hull_box).collect();
+    let mut out = Vec::new();
+    for p in a {
+        let pb = hull_box(p);
+        let near: Vec<Polygon> = b.iter().zip(&bb).filter(|(_, q)| boxes_meet(&pb, q)).map(|(x, _)| x.clone()).collect();
+        if keep(p, &near)? {
+            out.push(p.clone());
+        }
+    }
+    Ok(angled_value(out))
+}
+
+/// Whether the boundary of `a` meets the boundary of any of `bs`: along a run of positive length (`.0`), or
+/// at a point only (`.1`).
+fn contact_angled(a: &Polygon, bs: &[Polygon]) -> (bool, bool) {
+    use crate::layout::seg::{intersection, Crossing};
+    let segs = |p: &Polygon| -> Vec<((i32, i32), (i32, i32))> {
+        std::iter::once(&p.hull).chain(&p.holes).flat_map(|r| r.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect()
+    };
+    let sa = segs(a);
+    let (mut edge, mut point) = (false, false);
+    for b in bs {
+        for t in segs(b) {
+            for s in &sa {
+                match intersection(*s, t) {
+                    Crossing::Overlap(..) => edge = true,
+                    Crossing::Point(_) => point = true,
+                    Crossing::None => {}
+                }
+            }
+        }
+    }
+    (edge, point)
+}
+
 /// Every edge horizontal or vertical (the closing edge included).
 fn is_manhattan(pts: &[(i32, i32)]) -> bool {
     let n = pts.len();
@@ -2710,6 +2854,7 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
         let its = items(toks, cx.sy);
         match cx.expr(&its) {
             Ok(Value::Poly(m)) => markers.extend(every_polygon(&m)),
+            Ok(Value::Angled(ps)) => markers.extend(ps.iter().map(|p| Marker::Shape { rect: hull_box(p), value: area2(p) / 2 })),
             Ok(Value::Results(r)) => markers.extend(r.iter().cloned()),
             // one result per polygon: regions that meet are one polygon
             Ok(Value::Regions(r)) => markers.extend(region_groups(&r).iter().map(|g| {
@@ -4072,15 +4217,77 @@ mod tests {
         assert_eq!((rows[2].theirs, rows[2].ours), (Some(2), None), "a rule we did not run keeps their count");
     }
 
-    /// Rule (robustness): a layer with an angled polygon is not read as rectilinear; a rule reading it is NOT
-    /// RUN, naming the layer and the count, while a rule on another layer still runs.
+    /// Rule (robustness): a layer with an angled polygon is not read as rectilinear; a rule reading it in a form
+    /// with no any-angle reading is NOT RUN, naming the angled shapes, while a rule on another layer still runs.
+    /// A drawn layer the exact kernel cannot merge (two edges crossing between grid points) names the layer, the
+    /// count and the point.
     #[test]
     fn angled_polygons_make_the_rule_not_run() {
-        let deck = "LAYER A 1\nLAYER B 2\nRA { AREA A < 1 }\nRB { AREA B < 1 }\n";
-        let shapes = vec![((1, 0), vec![(0, 0), (100, 0), (0, 100)]), ((2, 0), rect(0, 0, 10, 10))];
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER E 3\nRA { INT A < 0.001 }\nRB { AREA B < 1 }\nRE { COPY E }\n";
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (100, 0), (0, 100)]),
+            ((2, 0), rect(0, 0, 10, 10)),
+            ((3, 0), vec![(0, 0), (10, 10), (0, 10)]),
+            ((3, 0), vec![(0, 3), (10, -7), (10, 3)]),
+        ];
         let got = go(deck, &shapes);
-        assert!(got[0].1.as_deref().is_some_and(|w| w.contains("layer A has 1 polygon")), "{got:?}");
+        assert!(got[0].1.as_deref().is_some_and(|w| w.contains("1 angled polygon")), "{got:?}");
         assert_eq!((got[1].1.clone(), got[1].2), (None, 1));
+        let e = got[2].1.as_deref().unwrap_or_default();
+        assert!(e.contains("layer E has 2 polygon(s) with an angled edge: off-grid intersection at (3/2, 3/2)"), "{got:?}");
+    }
+
+    /// Rule: booleans, selections and AREA run exactly on angled shapes. A is a 45-degree diamond (half-diagonals
+    /// 100), B a box over its right half, C a box clear of it, D a triangle meeting A at one vertex only, S a box
+    /// holding A. A result with no angled edge is a rectilinear layer again, so a check runs on it.
+    #[test]
+    fn angled_booleans_selections_and_area() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nLAYER S 5\n\
+                    R1 { A AND B }\nR2 { A NOT B }\nR3 { A INTERACT C }\nR4 { A NOT INTERACT C }\n\
+                    R5 { A INTERACT D }\nR6 { A INTERACT D SINGULAR ALSO }\nR7 { A INSIDE B }\nR8 { (A AND B) INSIDE B }\n\
+                    R9 { A OUTSIDE C }\nR10 { AREA A < 0.02 }\nR11 { AREA A <= 0.02 }\nR12 { B INTERACT A }\n\
+                    R13 { EXT (A OR S) < 0.05 }\nR14 { A XOR (A AND B) }\nR15 { OR A C D }\nR16 { C NOT INSIDE A }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((2, 0), rect(100, -10, 300, 210)),
+            ((3, 0), rect(400, 0, 500, 100)),
+            ((4, 0), vec![(200, 100), (300, 50), (300, 150)]),
+            ((5, 0), rect(-10, -10, 390, 300)),
+        ];
+        let got = go(deck, &shapes);
+        let want: Vec<(&str, usize)> = vec![
+            ("R1", 1),
+            ("R2", 1),
+            ("R3", 0),
+            ("R4", 1),
+            ("R5", 0),
+            ("R6", 1),
+            ("R7", 0),
+            ("R8", 1),
+            ("R9", 1),
+            ("R10", 0), // 20000 square units is not < 0.02 um^2
+            ("R11", 1),
+            ("R12", 1),
+            ("R13", 0), // A OR S is the box S: rectilinear, so EXT runs
+            ("R14", 1), // the left half
+            ("R15", 3), // A and D meet at a point only: two polygons, and C a third
+            ("R16", 1),
+        ];
+        for (g, (n, c)) in got.iter().zip(&want) {
+            assert_eq!((g.0.as_str(), g.1.as_deref(), g.2), (*n, None, *c), "{got:?}");
+        }
+    }
+
+    /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)
+    /// has area 0.5 square units, which is > 0 and < 1 at 1000 units per micron.
+    #[test]
+    fn angled_area_half_units() {
+        let deck = "LAYER A 1\nR1 { AREA A < 0.000001 }\nR2 { AREA A > 0.0000005 }\nR3 { AREA A >= 0.0000005 }\n";
+        let got = go(deck, &[((1, 0), vec![(0, 0), (1, 0), (0, 1)])]);
+        let c: Vec<usize> = got.iter().map(|g| g.2).collect();
+        assert!(got.iter().all(|g| g.1.is_none()), "{got:?}");
+        // 0.0000005 um^2 is 0.5 square units: rounds to a limit of 1 (whole units), so > is false and >= true
+        assert_eq!(c, [1, 0, 0], "{got:?}");
     }
 
     /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
