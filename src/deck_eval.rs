@@ -90,6 +90,8 @@ pub const FORMS: &[&str] = &[
     "L AND|NOT|OR|XOR L, AND|NOT|XOR L L, OR L L..., COPY L (any angle)",
     "L [NOT] INTERACT L [SINGULAR ALSO], L [NOT] INSIDE L, L [NOT] OUTSIDE L (any angle)",
     "AREA L cmp n [cmp n] (any angle)",
+    "L [NOT] COIN EDGE L, L [NOT] TOUCH EDGE L, L [NOT] INSIDE EDGE L, L [NOT] OUTSIDE EDGE L (any angle)",
+    "ANGLE L cmp n [cmp n] with n 0, 45 or 90 (any angle; exact)",
 ];
 
 /// What an expression evaluates to.
@@ -105,6 +107,9 @@ pub(crate) enum Value {
     /// A polygon layer holding angled edges: its merged polygons, exact (connected through an edge in common,
     /// not through a point).
     Angled(Rc<Vec<Polygon>>),
+    /// An edge layer holding an angled edge: directed edges (or parts of them), the solid on the left of each.
+    /// Kept apart from [`Value::Edges`] so a form with no any-angle reading never takes it as rectilinear.
+    AngledEdges(Rc<Vec<Edge>>),
 }
 
 /// One measured pair's region (`EXT|INT|ENC ... REGION`). The region of a pair is the area between its two
@@ -980,7 +985,22 @@ impl Ctx<'_> {
             Value::Results(_) => Err("a check result used as a layer".into()),
             Value::Regions(r) => Ok(Rc::new(regions_poly(&r)?.edges())),
             v @ Value::Angled(_) => Ok(Rc::new(as_poly(v)?.edges())),
+            Value::AngledEdges(e) => {
+                if e.iter().all(|x| x.a.0 == x.b.0 || x.a.1 == x.b.1) {
+                    Ok(e)
+                } else {
+                    let n = e.iter().filter(|x| x.a.0 != x.b.0 && x.a.1 != x.b.1).count();
+                    Err(format!("form not run: an edge layer with {n} angled edge(s), {ANGLED_FORM}"))
+                }
+            }
         }
+    }
+
+    /// The operands' values when any of them holds angled shapes or angled edges (`None`: take the rectilinear
+    /// path).
+    fn angled_values(&mut self, ops: &[&Item]) -> Result<Option<Vec<Value>>, String> {
+        let vs: Vec<Value> = ops.iter().map(|o| self.value(o)).collect::<Result<_, _>>()?;
+        Ok(vs.iter().any(|v| matches!(v, Value::Angled(_) | Value::AngledEdges(_))).then_some(vs))
     }
 
     /// `EXT|INT a [b] cmp n [cmp n] OPPOSITE [PROJ >= p]`, where an operand in brackets makes the output the
@@ -1100,6 +1120,11 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
+        self.expr_forms(its).map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+    }
+
+    fn expr_forms(&mut self, its: &[Item]) -> Result<Value, String> {
         // a parenthesised constant (`BY ( 1.5 + 0.01 )`) is its value
         if its.iter().any(|i| matches!(i, Item::Group(g) if self.constant(g).is_some())) {
             let v: Vec<Item> = its
@@ -2171,7 +2196,6 @@ impl Ctx<'_> {
             // ANGLE: edges by their angle to the x axis (0..90). Shapes here are rectilinear (a layer with an angled
             // edge does not run), so an edge is 0 or 90.
             f if f.starts_with("ANGLE L ") => {
-                let e = self.edges(ops[0])?;
                 let mut cons: Vec<(String, f64)> = Vec::new();
                 let mut i = its.iter().position(|x| matches!(x, Item::Layer(_) | Item::Group(_))).expect("ANGLE L has an operand") + 1;
                 while i < its.len() {
@@ -2181,6 +2205,21 @@ impl Ctx<'_> {
                     }
                     i += 2;
                 }
+                if let Some(v) = self.angled_values(&ops[..1])? {
+                    let e = angled_edges(v.into_iter().next().expect("one operand"))?;
+                    let mut keep = Vec::new();
+                    for x in e.iter() {
+                        let mut ok = true;
+                        for (c, n) in &cons {
+                            ok &= angle_holds(x, c, *n).ok_or_else(|| format!("form not run: {form} with {n} on an angled edge (exact at 0, 45 and 90 only)"))?;
+                        }
+                        if ok {
+                            keep.push(*x);
+                        }
+                    }
+                    return Ok(edges_value(keep));
+                }
+                let e = self.edges(ops[0])?;
                 let angle = |e: &Edge| if e.axis() == Axis::Horizontal { 0.0 } else { 90.0 };
                 let kept: Vec<Edge> = e.iter().filter(|x| cons.iter().all(|(c, v)| compare_f(angle(x), c, *v))).copied().collect();
                 Ok(Value::Edges(Rc::new(kept)))
@@ -2222,17 +2261,33 @@ impl Ctx<'_> {
             // the parts of A's edges with B on both sides (INSIDE EDGE) or on neither side (OUTSIDE EDGE); an edge part
             // on B's boundary has B on one side only, so it is neither. NOT keeps the rest of A's edges.
             "L INSIDE EDGE L" | "L NOT INSIDE EDGE L" | "L OUTSIDE EDGE L" | "L NOT OUTSIDE EDGE L" => {
-                let (a, b) = (self.edges(ops[0])?, self.poly(ops[1])?);
                 let inside = form.contains("INSIDE");
                 let neg = form.starts_with("L NOT");
+                if let Some(v) = self.angled_values(&ops[..2])? {
+                    let mut v = v.into_iter();
+                    let a = angled_edges(v.next().expect("two operands"))?;
+                    let b = as_polygons(v.next().expect("two operands"))?;
+                    let mut out = Vec::new();
+                    for e in a.iter() {
+                        out.extend(angled_parts_by_sides(e, &b, inside, neg)?);
+                    }
+                    return Ok(edges_value(out));
+                }
+                let (a, b) = (self.edges(ops[0])?, self.poly(ops[1])?);
                 Ok(Value::Edges(Rc::new(a.iter().flat_map(|e| edge_parts_by_sides(e, &b, inside, neg)).collect())))
             }
             // TOUCH EDGE: the whole edges of A coinciding with an edge of B over a run of positive length (COIN EDGE
             // gives only the coincident part); NOT TOUCH EDGE the other edges of A. As for COIN EDGE, a point
             // contact (an edge ending on B's side, a corner) is not a coincidence.
             "L TOUCH EDGE L" | "L NOT TOUCH EDGE L" => {
-                let (a, be) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 let want = form == "L TOUCH EDGE L";
+                if let Some(v) = self.angled_values(&ops[..2])? {
+                    let mut v = v.into_iter();
+                    let (a, b) = (angled_edges(v.next().expect("two operands"))?, angled_edges(v.next().expect("two operands"))?);
+                    let kept: Vec<Edge> = a.iter().filter(|e| coin_parts(e, &b).is_empty() != want).copied().collect();
+                    return Ok(edges_value(kept));
+                }
+                let (a, be) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 let kept: Vec<Edge> =
                     a.iter().filter(|e| edges_and(std::slice::from_ref(*e), &be).is_empty() != want).copied().collect();
                 Ok(Value::Edges(Rc::new(kept)))
@@ -2245,6 +2300,16 @@ impl Ctx<'_> {
                 Ok(Value::Edges(Rc::new(out)))
             }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
+                if let Some(v) = self.angled_values(&ops[..2])? {
+                    let mut v = v.into_iter();
+                    let (a, b) = (angled_edges(v.next().expect("two operands"))?, angled_edges(v.next().expect("two operands"))?);
+                    let coin = form == "L COIN EDGE L";
+                    let out: Vec<Edge> = a.iter().flat_map(|e| {
+                        let on = coin_parts(e, &b);
+                        if coin { on.into_iter().map(|(p, q)| Edge { a: p, b: q }).collect::<Vec<_>>() } else { gaps(e, &on) }
+                    }).collect();
+                    return Ok(edges_value(out));
+                }
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
             }
@@ -2480,19 +2545,169 @@ fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
     out
 }
 
+/// An edge layer's value: rectilinear when no edge is angled.
+fn edges_value(e: Vec<Edge>) -> Value {
+    if e.iter().all(|x| x.a.0 == x.b.0 || x.a.1 == x.b.1) {
+        Value::Edges(Rc::new(e))
+    } else {
+        Value::AngledEdges(Rc::new(e))
+    }
+}
+
+/// A value's edges at any angle: a polygon layer's boundary (the solid on the left of each edge), or an edge
+/// layer as it is.
+fn angled_edges(v: Value) -> Result<Rc<Vec<Edge>>, String> {
+    match v {
+        Value::Edges(e) | Value::AngledEdges(e) => Ok(e),
+        Value::Angled(ps) => Ok(Rc::new(
+            ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)).flat_map(|r| r.windows(2).map(|w| Edge { a: w[0], b: w[1] })).collect(),
+        )),
+        v => Ok(Rc::new(as_poly(v)?.edges())),
+    }
+}
+
+/// Position along edge `e` (a dot product with its direction): orders points on it.
+fn along(e: &Edge, p: (i32, i32)) -> i128 {
+    crate::layout::seg::dot(e.a, e.b, p)
+}
+
+/// The parts of `e` lying on an edge of `b` (either direction), merged, in `e`'s direction.
+fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<((i32, i32), (i32, i32))> {
+    use crate::layout::seg::{intersection, Crossing};
+    let mut runs: Vec<((i32, i32), (i32, i32))> = b
+        .iter()
+        .filter_map(|f| match intersection((e.a, e.b), (f.a, f.b)) {
+            Crossing::Overlap(p, q) => Some(if along(e, p) <= along(e, q) { (p, q) } else { (q, p) }),
+            _ => None,
+        })
+        .collect();
+    runs.sort_by_key(|r| along(e, r.0));
+    let mut out: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    for r in runs {
+        match out.last_mut() {
+            Some(l) if along(e, r.0) <= along(e, l.1) => {
+                if along(e, r.1) > along(e, l.1) {
+                    l.1 = r.1;
+                }
+            }
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The parts of `e` outside the sorted, merged runs `on`.
+fn gaps(e: &Edge, on: &[((i32, i32), (i32, i32))]) -> Vec<Edge> {
+    let mut out = Vec::new();
+    let mut cur = e.a;
+    for &(p, q) in on {
+        if along(e, p) > along(e, cur) {
+            out.push(Edge { a: cur, b: p });
+        }
+        cur = q;
+    }
+    if along(e, e.b) > along(e, cur) {
+        out.push(Edge { a: cur, b: e.b });
+    }
+    out
+}
+
+/// The parts of edge `e` with the polygons `b` on both sides (`inside`) or on neither side (not `inside`); `neg`
+/// the rest of `e` instead. `e` is cut where it meets `b`'s boundary; a part on that boundary has `b` on one
+/// side only, so it is neither; any other part is decided at its midpoint. A crossing between grid points is
+/// not run.
+fn angled_parts_by_sides(e: &Edge, b: &[Polygon], inside: bool, neg: bool) -> Result<Vec<Edge>, String> {
+    use crate::layout::seg::{intersection, Crossing};
+    let bounds: Vec<Edge> = angled_edges(Value::Angled(Rc::new(b.to_vec())))?.to_vec();
+    let mut cuts = vec![e.a, e.b];
+    for f in &bounds {
+        match intersection((e.a, e.b), (f.a, f.b)) {
+            Crossing::Point(p) => cuts.push(p.on_grid().ok_or_else(|| refused(ba::Refusal::OffGrid { x: p.x, y: p.y, den: p.den }))?),
+            Crossing::Overlap(p, q) => cuts.extend([p, q]),
+            Crossing::None => {}
+        }
+    }
+    cuts.sort_by_key(|p| along(e, *p));
+    cuts.dedup();
+    let on = coin_parts(e, &bounds);
+    let mut out: Vec<Edge> = Vec::new();
+    for w in cuts.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let mid = (i64::from(p.0) + i64::from(q.0), i64::from(p.1) + i64::from(q.1));
+        let on_b = on.iter().any(|r| along(e, r.0) <= along(e, p) && along(e, q) <= along(e, r.1));
+        let class = if on_b { None } else { Some(inside_doubled(mid, b)) };
+        let hit = class == Some(inside);
+        if hit != neg {
+            match out.last_mut() {
+                Some(l) if l.b == p => l.b = q,
+                _ => out.push(Edge { a: p, b: q }),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Is the point `(x2 / 2, y2 / 2)` inside the polygons (it lies on none of their edges)?
+fn inside_doubled(m: (i64, i64), ps: &[Polygon]) -> bool {
+    let mut w = 0i64;
+    for r in ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)) {
+        for s in r.windows(2) {
+            let (a, b) = ((2 * i64::from(s[0].0), 2 * i64::from(s[0].1)), (2 * i64::from(s[1].0), 2 * i64::from(s[1].1)));
+            let c = i128::from(b.0 - a.0) * i128::from(m.1 - a.1) - i128::from(b.1 - a.1) * i128::from(m.0 - a.0);
+            if a.1 <= m.1 && b.1 > m.1 && c > 0 {
+                w += 1;
+            } else if a.1 > m.1 && b.1 <= m.1 && c < 0 {
+                w -= 1;
+            }
+        }
+    }
+    w > 0
+}
+
+/// `angle(e) cmp n` for an edge's angle to the x axis (0 to 90 degrees), decided exactly where `n` is 0, 45 or
+/// 90; `None` for any other `n` on an angled edge (its angle is irrational in general).
+fn angle_holds(e: &Edge, cmp: &str, n: f64) -> Option<bool> {
+    let (dx, dy) = ((i64::from(e.b.0) - i64::from(e.a.0)).abs(), (i64::from(e.b.1) - i64::from(e.a.1)).abs());
+    // the edge's angle against n: Less, Equal or Greater
+    let ord = if dx == 0 || dy == 0 {
+        let a = if dy == 0 { 0.0 } else { 90.0 };
+        a.partial_cmp(&n)?
+    } else if n == 0.0 {
+        std::cmp::Ordering::Greater
+    } else if n == 90.0 {
+        std::cmp::Ordering::Less
+    } else if n == 45.0 {
+        dy.cmp(&dx)
+    } else {
+        return None;
+    };
+    use std::cmp::Ordering::*;
+    Some(match cmp {
+        "<" => ord == Less,
+        "<=" => ord != Greater,
+        ">" => ord == Greater,
+        ">=" => ord != Less,
+        "==" => ord == Equal,
+        _ => return None,
+    })
+}
+
+/// The end of the reason a form with no any-angle reading gives (the form is added after it).
+const ANGLED_FORM: &str = "in a form not run on angled shapes";
+
 /// A value as a rectilinear polygon layer; an angled layer whose shapes are all rectilinear is one, any other
 /// is NOT RUN here (the form has no any-angle reading yet).
 fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
     match v {
         Value::Poly(m) => Ok(m),
         Value::Results(_) => Err("a check result used as a layer".into()),
-        Value::Edges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
+        Value::Edges(_) | Value::AngledEdges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
         Value::Regions(r) => regions_poly(&r),
         Value::Angled(ps) => match ba::tiles_of(&ps) {
             Some(t) => Ok(Rc::new(Merged::from_tiles(&t))),
             None => {
                 let n = ps.iter().filter(|p| ba::tiles_of(std::slice::from_ref(*p)).is_none()).count();
-                Err(format!("form not run: a layer with {n} angled polygon(s), in a form not run on angled shapes"))
+                Err(format!("form not run: a layer with {n} angled polygon(s), {ANGLED_FORM}"))
             }
         },
     }
@@ -2855,6 +3070,10 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
         match cx.expr(&its) {
             Ok(Value::Poly(m)) => markers.extend(every_polygon(&m)),
             Ok(Value::Angled(ps)) => markers.extend(ps.iter().map(|p| Marker::Shape { rect: hull_box(p), value: area2(p) / 2 })),
+            Ok(Value::AngledEdges(e)) => markers.extend(e.iter().map(|e| {
+                let s = [e.a.0, e.a.1, e.b.0, e.b.1];
+                Marker::Edges { a: s, b: s, value: (crate::layout::seg::len2(e.a, e.b) as f64).sqrt().round() as i64 }
+            })),
             Ok(Value::Results(r)) => markers.extend(r.iter().cloned()),
             // one result per polygon: regions that meet are one polygon
             Ok(Value::Regions(r)) => markers.extend(region_groups(&r).iter().map(|g| {
@@ -4276,6 +4495,38 @@ mod tests {
         for (g, (n, c)) in got.iter().zip(&want) {
             assert_eq!((g.0.as_str(), g.1.as_deref(), g.2), (*n, None, *c), "{got:?}");
         }
+    }
+
+    /// Rule: edge forms on angled shapes. A is the 45-degree diamond (half-diagonals 100), B a box over its right
+    /// half, C a triangle sharing half of A's lower-right edge, F a triangle whose 1:3 edge crosses G's side
+    /// between grid points. ANGLE is exact at 0, 45 and 90 and not run at any other angle on an angled edge.
+    #[test]
+    fn angled_edge_forms() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER F 4\nLAYER G 5\n\
+                    R1 { ANGLE A == 45 }\nR2 { ANGLE A == 0 }\nR3 { ANGLE A > 0 < 90 }\nR4 { ANGLE A == 30 }\n\
+                    R5 { A COIN EDGE C }\nR6 { A NOT COIN EDGE C }\nR7 { A TOUCH EDGE C }\nR8 { A NOT TOUCH EDGE C }\n\
+                    R9 { A INSIDE EDGE B }\nR10 { A OUTSIDE EDGE B }\nR11 { A NOT INSIDE EDGE B }\nR12 { B COIN EDGE A }\n\
+                    R13 { F INSIDE EDGE G }\nR14 { EXT (ANGLE A == 45) < 0.01 }\nR15 { ANGLE C < 45 }\n";
+        let shapes = vec![
+            ((1, 0), vec![(100, 0), (200, 100), (100, 200), (0, 100)]),
+            ((2, 0), rect(100, -10, 300, 210)),
+            ((3, 0), vec![(150, 50), (250, 50), (200, 100)]),
+            ((4, 0), vec![(1000, 0), (1003, 0), (1000, 1)]),
+            ((5, 0), rect(1001, -5, 1002, 5)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(
+            ran,
+            [("R1", 4), ("R2", 0), ("R3", 4), ("R5", 1), ("R6", 4), ("R7", 1), ("R8", 3), ("R9", 2), ("R10", 2), ("R11", 2), ("R12", 0), ("R15", 1)],
+            "{got:?}"
+        );
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R4").contains("exact at 0, 45 and 90 only"), "{got:?}");
+        // F's edge x + 3y = 1003 crosses G's right side x = 1002 at y = 1/3
+        assert!(why("R13").contains("off-grid intersection at (3006/3, 1/3)"), "{got:?}");
+        // an angled edge layer in a form with no any-angle reading is not run
+        assert!(!why("R14").is_empty(), "{got:?}");
     }
 
     /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)
