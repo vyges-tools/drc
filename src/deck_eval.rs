@@ -828,6 +828,42 @@ impl Ctx<'_> {
                     )),
                 }
             }
+            // ENCLOSE: the polygons of A wholly covering a polygon of B (B INSIDE A, read as INSIDE is); `cmp n`
+            // counts the B polygons so held; NOT ENCLOSE the rest of A.
+            "L ENCLOSE L" | "L NOT ENCLOSE L" | "L ENCLOSE L == n" | "L ENCLOSE L > n" | "L ENCLOSE L < n" | "L ENCLOSE L >= n"
+            | "L ENCLOSE L <= n" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let want = !form.starts_with("L NOT");
+                let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                let bs: Vec<(Rect, Vec<Rect>, i64)> = components(&b)
+                    .into_iter()
+                    .map(|c| {
+                        let ts: Vec<Rect> = c.iter().map(|&i| b.tiles[i]).collect();
+                        (bbox_of(&ts).expect("a polygon has a tile"), ts.clone(), ts.iter().map(area).sum())
+                    })
+                    .collect();
+                let mut keep: Vec<Rect> = Vec::new();
+                for c in components(&a) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
+                    let bb = bbox_of(&ts).expect("a polygon has a tile");
+                    let m = Merged::from_tiles(&ts);
+                    let n = bs
+                        .iter()
+                        .filter(|(q, bts, ar)| {
+                            q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1
+                                && bts.iter().map(|t| shared(t, &m)).sum::<i64>() == *ar
+                        })
+                        .count() as i64;
+                    let sel = match cmp {
+                        Some(k) => compare(n, k, nums[0].round() as i64),
+                        None => n > 0,
+                    };
+                    if sel == want {
+                        keep.extend(ts);
+                    }
+                }
+                poly(Merged::from_tiles(&keep))
+            }
             "L INSIDE L" | "L NOT INSIDE L" | "L OUTSIDE L" | "L NOT OUTSIDE L" => {
                 let inside = form.contains("INSIDE");
                 let neg = form.starts_with("L NOT");
@@ -1873,6 +1909,25 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(3), Some(0)], "{r:?}");
+    }
+
+    /// Rule (interpretation, read as INSIDE is): ENCLOSE keeps the polygons of A wholly covering some polygon of
+    /// B (a shared boundary allowed), `== n` those covering n of them; NOT ENCLOSE the rest. a1 holds two B, a2
+    /// one B that pokes out, a3 none.
+    #[test]
+    fn enclose() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { A ENCLOSE B }\nR2 { A NOT ENCLOSE B }\nR3 { A ENCLOSE B == 2 }\nR4 { A ENCLOSE B == 1 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 500, 200)),
+            ((2, 0), rect(0, 50, 100, 150)),
+            ((2, 0), rect(300, 50, 400, 150)),
+            ((1, 0), rect(1000, 0, 1500, 200)),
+            ((2, 0), rect(1400, 50, 1600, 150)),
+            ((1, 0), rect(2000, 0, 2500, 200)),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(1), Some(0)], "{r:?}");
     }
 
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
