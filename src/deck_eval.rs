@@ -406,6 +406,46 @@ impl Ctx<'_> {
         (v * self.per_um).round() as i64
     }
 
+    /// The value of a group holding only numbers and + - * / (products first), to a part in 1e9.
+    fn constant(&self, g: &[Item]) -> Option<f64> {
+        let mut v: Vec<f64> = Vec::new();
+        let mut ops: Vec<&str> = Vec::new();
+        for (k, it) in g.iter().enumerate() {
+            if k % 2 == 0 {
+                v.push(match it {
+                    Item::Group(h) => self.constant(h)?,
+                    _ => self.num(it)?,
+                });
+            } else {
+                match it {
+                    Item::Sym(o) if ["+", "-", "*", "/"].contains(&o.as_str()) => ops.push(o.as_str()),
+                    _ => return None,
+                }
+            }
+        }
+        if v.len() != ops.len() + 1 || ops.is_empty() {
+            return None;
+        }
+        // products first, then sums, left to right
+        let (mut terms, mut signs) = (vec![v[0]], Vec::new());
+        for (o, x) in ops.iter().zip(&v[1..]) {
+            match *o {
+                "*" => *terms.last_mut()? *= x,
+                "/" if *x != 0.0 => *terms.last_mut()? /= x,
+                "/" => return None,
+                s => {
+                    signs.push(s);
+                    terms.push(*x);
+                }
+            }
+        }
+        let mut r = terms[0];
+        for (s, t) in signs.iter().zip(&terms[1..]) {
+            r = if *s == "+" { r + t } else { r - t };
+        }
+        Some((r * 1e9).round() / 1e9)
+    }
+
     fn num(&self, it: &Item) -> Option<f64> {
         match it {
             Item::Num(v) => Some(*v),
@@ -865,6 +905,17 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        // a parenthesised constant (`BY ( 1.5 + 0.01 )`) is its value
+        if its.iter().any(|i| matches!(i, Item::Group(g) if self.constant(g).is_some())) {
+            let v: Vec<Item> = its
+                .iter()
+                .map(|i| match i {
+                    Item::Group(g) => self.constant(g).map_or_else(|| i.clone(), Item::Num),
+                    _ => i.clone(),
+                })
+                .collect();
+            return self.expr(&v);
+        }
         // deck arithmetic on constants (`< 3 - 0.001`): a number, an operator, a number fold to one number, left
         // to right, `*` and `/` before `+` and `-`. A sign after a keyword (`BY - 0.01`) has no number before it.
         if its.windows(3).any(|w| self.num(&w[0]).is_some() && matches!(&w[1], Item::Sym(o) if ["+", "-", "*", "/"].contains(&o.as_str())) && self.num(&w[2]).is_some()) {
@@ -2713,6 +2764,17 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1)], "{r:?}");
+    }
+
+    /// Rule: a parenthesised constant is its value: EXPAND EDGE ... OUTSIDE BY ( 0.01 + 0.01 ) is BY 0.02.
+    #[test]
+    fn parenthesised_constant() {
+        let deck = "LAYER A 1\nLAYER B 2\nE = A COIN EDGE B\nR1 { AREA (EXPAND EDGE E OUTSIDE BY ( 0.01 + 0.01 )) < 0.00201 }\n\
+                    R2 { AREA (EXPAND EDGE E OUTSIDE BY ( 0.01 + 0.01 )) < 0.002 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(100, 0, 300, 100))];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(0)], "{r:?}");
     }
 
     /// Rule: PARA ONLY (parallel pairs only) adds nothing to OPPOSITE, whose pairs project and so are parallel;
