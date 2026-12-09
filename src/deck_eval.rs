@@ -2097,19 +2097,29 @@ impl Ctx<'_> {
                 let form = head;
                 // an edge-layer operand with no edges (diagonal edges selected from a Manhattan layout): every
                 // measured pair needs one of its edges, so there are none, with or without REGION. An edge layer
-                // holding edges is not measured here (which side is outside needs the shape it came from).
+                // holding edges is measured as the any-angle path measures one: each edge directed with the solid
+                // of the shape it came from on its left, so its measured side is known (outside for EXT, inside for
+                // INT), and nothing between a pair is tested against a shape the edge layer no longer has.
+                let mut edge_layer = false;
                 for o in &ops {
                     if let Ok(Value::Edges(e)) = self.value(o) {
                         if e.is_empty() {
                             return Ok(if region { Value::Regions(Rc::new(Vec::new())) } else { Value::Results(Rc::new(Vec::new())) });
                         }
-                        return Err(format!("form not run: {form} on an edge layer holding edges"));
+                        edge_layer = true;
                     }
                 }
                 let d = self.um(nums[0]);
-                // angled shapes or angled edges: the any-angle measurement (exact), in the option sets it has a
-                // reading for
-                if let Some(vals) = self.angled_values(&ops)? {
+                // angled shapes or angled edges, or an edge layer: the any-angle measurement (exact), in the option
+                // sets it has a reading for
+                let angled_vals = self.angled_values(&ops)?;
+                let any_angled = angled_vals.is_some();
+                let vals = match angled_vals {
+                    Some(v) => Some(v),
+                    None if edge_layer => Some(ops.iter().map(|o| self.value(o)).collect::<Result<Vec<Value>, String>>()?),
+                    None => None,
+                };
+                if let Some(vals) = vals {
                     let kind = if form.contains("ENC") {
                         any_measure::Kind::Enc
                     } else if form.starts_with("INT") {
@@ -2117,11 +2127,13 @@ impl Ctx<'_> {
                     } else {
                         any_measure::Kind::Ext
                     };
-                    let not_here = |what: &str| Err(format!("form not run: {form} {what} on angled shapes"));
+                    let on = if edge_layer { "on an edge layer" } else { "on angled shapes" };
+                    let not_here = |what: &str| Err(format!("form not run: {form} {what} {on}"));
                     if range {
                         return not_here("with a range");
                     }
-                    if angled_opt {
+                    // ANGLED < 1 changes nothing where every edge is orthogonal (an edge layer of a Manhattan layout)
+                    if angled_opt && any_angled {
                         return not_here("with ANGLED");
                     }
                     let operands: Vec<AnyOperand> = vals
@@ -4492,7 +4504,9 @@ mod tests {
         let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(150, 0, 250, 100))];
         let r = go(deck, &shapes);
         assert_eq!((&r[0], &r[1]), (&("R1".into(), None, 0), &("R2".into(), None, 0)), "{r:?}");
-        assert!(r[2].1.as_deref().is_some_and(|w| w.contains("edge layer holding edges")), "{r:?}");
+        // an edge layer holding edges is measured from its edges' sides (since the edge-layer reading): the 50 gap
+        // lies between vertical edges, which Y (the horizontal ones) does not hold
+        assert_eq!(r[2], ("R3".into(), None, 0), "{r:?}");
         // the REGION output is a layer: selections take it
         assert_eq!(r[3], ("R4".into(), None, 0), "{r:?}");
     }
@@ -5286,6 +5300,28 @@ mod tests {
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(ran, [("R1", 0), ("R2", 1)], "{got:?}");
+    }
+
+    /// Rule (PO_S_3 `X = (AA AND PO) COIN EDGE PO`, `EXT X < 0.13 ABUT < 90 REGION`; GATE_W_015 `INT (AA INSIDE EDGE
+    /// PO) < 0.15 REGION OPPOSITE`): an edge layer's edges keep the side of the shape they came from (the solid on
+    /// their left), so EXT measures from their outside and INT from their inside, as for angled edge layers. Two
+    /// gates 50 apart on one AA: one EXT pair; each gate 200 wide: two INT pairs under 0.25, none under 0.15. ENC with
+    /// an edge layer is still not run here.
+    #[test]
+    fn checks_on_an_orthogonal_edge_layer() {
+        let deck = "LAYER A 1\nLAYER P 2\nX = (A AND P) COIN EDGE P\nGW = A INSIDE EDGE P\n\
+                    R1 { EXT X < 0.1 ABUT < 90 REGION }\nR2 { EXT X < 0.05 ABUT < 90 REGION }\nR3 { INT GW < 0.25 REGION OPPOSITE }\n\
+                    R4 { INT GW < 0.15 REGION OPPOSITE }\nR5 { AREA (EXT X < 0.1 ABUT < 90 REGION) == 0.01 }\nR6 { ENC X A < 0.1 ABUT < 90 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 1000, 200)),
+            ((2, 0), rect(100, -100, 200, 300)),
+            ((2, 0), rect(250, -100, 350, 300)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 2), ("R4", 0), ("R5", 1)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R6").contains("edge layer"), "{got:?}");
     }
 
     #[test]
