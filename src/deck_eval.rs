@@ -139,6 +139,29 @@ impl Region {
 
 /// The region of one measured pair (two edges `(x1, y1, x2, y2)` and their distance), for a check measured
 /// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
+/// The connected layer whose net the pieces of a CONNECTED operand take: a layer in the connectivity itself; for
+/// `A AND B` (either spelling) the one of A and B that is (a piece lies inside it, so inside one of its polygons);
+/// for `A NOT B` A. `None` where no single layer is settled: both operands of AND connected, neither, or another
+/// operation.
+fn net_source(it: &Item, nets: &Nets) -> Option<String> {
+    match it {
+        Item::Layer(n) => nets.layers.contains_key(n).then(|| n.clone()),
+        Item::Group(g) => {
+            let ops: Vec<&Item> = g.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
+            match level_form(g).as_str() {
+                "L" => net_source(ops[0], nets),
+                "L AND L" | "AND L L" => {
+                    let s: Vec<String> = ops.iter().filter_map(|o| net_source(o, nets)).collect();
+                    (s.len() == 1).then(|| s[0].clone())
+                }
+                "L NOT L" | "NOT L L" => net_source(ops[0], nets),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Two parallel segments that project onto each other over a run of positive length.
 fn projecting(a: [i32; 4], b: [i32; 4]) -> bool {
     let (ah, bh) = (a[1] == a[3] && a[0] != a[2], b[1] == b[3] && b[0] != b[2]);
@@ -2222,15 +2245,16 @@ impl Ctx<'_> {
                     });
                 }
                 if let Some(same) = conn_opt {
+                    let nets = self.nets()?;
+                    // an expression's pieces take the net of the connected layer they came from
                     let names: Vec<String> = ops
                         .iter()
                         .map(|o| match o {
                             Item::Layer(n) => Ok(n.clone()),
-                            _ => Err(format!("form not run: {form} CONNECTED on an expression, not a connected layer")),
+                            _ => net_source(o, &nets).ok_or_else(|| format!("form not run: {form} CONNECTED on an expression, not a connected layer")),
                         })
                         .collect::<Result<_, _>>()?;
                     let (na, nb) = (names[0].clone(), names.last().expect("one operand or two").clone());
-                    let nets = self.nets()?;
                     let net_at = |name: &str, s: [i32; 4]| -> Result<usize, String> {
                         let (_, _, net, of) = nets.layers.get(name).ok_or_else(|| nets.absent(&form, name))?;
                         if s[0] == s[2] && s[1] == s[3] {
@@ -5047,6 +5071,30 @@ mod tests {
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1)], "{got:?}");
+    }
+
+    /// Rule (PO_S_5 `EXT (PO_EMPTY AND TG) < 0.24 ABUT<90 SINGULAR REGION CONNECTED` with `CONNECT PO_EMPTY
+    /// AA_EMPTY`): a piece of `A AND T` lies inside a polygon of the connected layer A, so it takes that polygon's
+    /// net; `A NOT T` the same. Two poly bars joined through C are one net, a third bar is not: CONNECTED keeps
+    /// the joined pair, NOT CONNECTED the other. With both AND operands connected no single layer is settled.
+    #[test]
+    fn connected_on_an_expression() {
+        let deck = "LAYER A 1\nLAYER C 2\nLAYER T 3\nCONNECT A C\n\
+                    R1 { EXT (A AND T) < 0.06 OPPOSITE CONNECTED }\nR2 { EXT (A AND T) < 0.06 OPPOSITE NOT CONNECTED }\n\
+                    R3 { EXT (T AND A) < 0.06 ABUT < 90 SINGULAR REGION CONNECTED }\nR4 { EXT (A NOT T) < 0.06 OPPOSITE NOT CONNECTED }\n\
+                    R5 { EXT (A AND C) < 0.06 OPPOSITE CONNECTED }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 1000)),
+            ((1, 0), rect(150, 0, 250, 1000)),
+            ((1, 0), rect(300, 0, 400, 1000)),
+            ((2, 0), rect(50, 900, 200, 950)),
+            ((3, 0), rect(-100, 0, 500, 500)),
+        ];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 1), ("R2", 1), ("R3", 1), ("R4", 1)], "{got:?}");
+        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
+        assert!(why("R5").contains("CONNECTED on an expression"), "{got:?}");
     }
 
     #[test]
