@@ -1368,6 +1368,13 @@ impl Ctx<'_> {
                 return self.expr_forms(&v);
             }
         }
+        // `INSIDE EDGE A B` / `OUTSIDE EDGE A B` (and NOT): the operation written first, the same as `A INSIDE EDGE B`
+        if let [Item::Words(w), a @ (Item::Layer(_) | Item::Group(_)), b @ (Item::Layer(_) | Item::Group(_))] = its {
+            let k = w.join(" ");
+            if ["INSIDE EDGE", "OUTSIDE EDGE", "NOT INSIDE EDGE", "NOT OUTSIDE EDGE"].contains(&k.as_str()) {
+                return self.expr_forms(&[a.clone(), Item::Words(w.clone()), b.clone()]);
+            }
+        }
         // a parenthesised constant (`BY ( 1.5 + 0.01 )`) is its value
         if its.iter().any(|i| matches!(i, Item::Group(g) if self.constant(g).is_some())) {
             let v: Vec<Item> = its
@@ -5159,6 +5166,24 @@ mod tests {
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(ran, [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 0), ("R5", 1), ("R6", 3)], "{got:?}");
+    }
+
+    /// Rule (LU_S_2_PTAP / LU_S_2_NTAP `OUTSIDE EDGE X PW_MINUS_PTAP`): the operation written first is the same
+    /// operation as `X OUTSIDE EDGE PW_MINUS_PTAP` (as for `NOT INTERACT A B`). A's edges: two lie inside B, one
+    /// crosses B's boundary, one lies outside it.
+    #[test]
+    fn inside_outside_edge_with_the_operation_first() {
+        let deck = "LAYER A 1\nLAYER B 2\n\
+                    R1 { OUTSIDE EDGE A B }\nR2 { A OUTSIDE EDGE B }\nR3 { INSIDE EDGE A B }\nR4 { A INSIDE EDGE B }\n\
+                    R5 { NOT OUTSIDE EDGE A B }\nR6 { A NOT OUTSIDE EDGE B }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(-50, -50, 50, 150))];
+        let got = go(deck, &shapes);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        let n = |r: &str| ran.iter().find(|x| x.0 == r).map(|x| x.1);
+        assert_eq!(ran.len(), 6, "{got:?}");
+        assert!(n("R1").is_some_and(|v| v > 0) && n("R1") == n("R2"), "{got:?}");
+        assert!(n("R3").is_some_and(|v| v > 0) && n("R3") == n("R4"), "{got:?}");
+        assert!(n("R5").is_some_and(|v| v > 0) && n("R5") == n("R6"), "{got:?}");
     }
 
     #[test]
