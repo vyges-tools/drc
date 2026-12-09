@@ -112,6 +112,8 @@ fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64) -> Result<Region, Str
     if value == 0 {
         return Err(if ra.x0 == ra.x1 && ra.y0 == ra.y1 {
             "form not run: REGION of a corner point-touch (no settled output)".to_string()
+        } else if a == b && (ra.x0 == ra.x1 || ra.y0 == ra.y1) {
+            "form not run: REGION of abutting edges, distance 0 (no settled output)".to_string()
         } else {
             "form not run: REGION of a shape crossing the enclosing layer (no settled output)".to_string()
         });
@@ -158,6 +160,32 @@ fn region_of(a: [i32; 4], b: [i32; 4], value: i64, d: i64) -> Result<Region, Str
     let both = Rect { x0: ra.x0.min(rb.x0), y0: ra.y0.min(rb.y0), x1: ra.x1.max(rb.x1), y1: ra.y1.max(rb.y1) };
     let hi = Rect { x0: both.x0.max(near.x0), y0: both.y0.max(near.y0), x1: both.x1.min(near.x1), y1: both.y1.min(near.y1) };
     Ok(Region { lo: None, hi })
+}
+
+/// Edges of `ea` lying on an edge of `eb` that faces it (two shapes abutting, each outside the other) over a run
+/// of positive length, as distance-0 pairs. `ABUT < 90` takes these in: abutting edges meet at an angle of 0.
+fn abutting(ea: &[Edge], eb: &[Edge]) -> Vec<Marker> {
+    let line = |e: &Edge| if e.axis() == Axis::Horizontal { (0, e.a.1) } else { (1, e.a.0) };
+    let span = |e: &Edge| if e.axis() == Axis::Horizontal { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
+    let mut by_line: HashMap<(u8, i32), Vec<&Edge>> = HashMap::new();
+    for e in eb {
+        by_line.entry(line(e)).or_default().push(e);
+    }
+    let mut out = Vec::new();
+    for a in ea {
+        let (oa, (a0, a1)) = (crate::drc::outward_edge(a), span(a));
+        for b in by_line.get(&line(a)).map(Vec::as_slice).unwrap_or(&[]) {
+            let ob = crate::drc::outward_edge(b);
+            let facing = ob == (-oa.0, -oa.1);
+            let (b0, b1) = span(b);
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            if facing && hi > lo {
+                let s = seg_of(a, lo, hi);
+                out.push(Marker::Edges { a: s, b: s, value: 0 });
+            }
+        }
+    }
+    out
 }
 
 /// Regions whose boxes overlap or touch, grouped (a derived layer's polygons are merged, so regions that meet
@@ -705,6 +733,8 @@ impl Ctx<'_> {
             _ if check_head(its).is_some_and(|(h, _)| ["EXT L < n", "EXT L L < n", "INT L < n", "L ENC L < n", "ENC L L < n"].contains(&h.as_str())) => {
                 let (head, opts) = check_head(its).expect("matched above");
                 let want = ["ABUT < 90", "SINGULAR"];
+                // ABUT < 90 (every option set run here) takes in abutting edges, angle 0: two layers touching
+                // along an edge (EXT); a shape on the boundary of the one around it (ENC) `within` reports
                 // REGION: the output is the area of each measured pair, not the pair
                 let region = opts.iter().any(|o| o == "REGION");
                 let have: Vec<String> = opts.into_iter().filter(|o| o != "REGION").collect();
@@ -722,11 +752,13 @@ impl Ctx<'_> {
                     r
                 } else if form.contains("ENC") {
                     // ENC A B: how far B extends past A, i.e. A within B by d
+                    // `within` already reports a shape on the boundary of the one around it (zero enclosure)
                     within(&a, &*self.poly(ops[1])?, d)
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
                     let mut r = ext_pairs(&a.edges(), &b.edges(), d, &a, &b, None);
                     r.extend(corner_touches(&a, &b));
+                    r.extend(abutting(&a.edges(), &b.edges()));
                     r
                 } else {
                     let e = a.edges();
@@ -1341,6 +1373,32 @@ mod tests {
         assert!(r[0].1.as_deref().is_some_and(|w| w.contains("corner point-touch")), "{r:?}");
     }
 
+    /// Rule (interpretation; the decks write `EXT A B < d ABUT < 90 SINGULAR` for spacings that must not touch,
+    /// and a public port's fixtures named for coincident edges expect a result): ABUT < 90 takes in abutting
+    /// edges, which meet at an angle of 0: two layers touching along an edge for EXT, a shape on the boundary of
+    /// the one around it for ENC (no enclosure). Shapes that only overlap abut nowhere. With REGION such a pair
+    /// has no area and no settled output.
+    #[test]
+    fn abut_takes_in_touching_edges() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { EXT A B < 0.1 ABUT < 90 SINGULAR }\nR2 { ENC A B < 0.1 ABUT < 90 SINGULAR }\n\
+                    R3 { EXT A B < 0.1 ABUT < 90 SINGULAR REGION }\n";
+        // A [0,1000]^2; B abuts it on the right; and B2 around A2 touching its left side
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 1000, 1000)),
+            ((2, 0), rect(1000, 0, 2000, 1000)),
+            ((1, 0), rect(5000, 200, 5500, 800)),
+            ((2, 0), rect(5000, 0, 6000, 1000)),
+        ];
+        let r = go(deck, &shapes);
+        assert_eq!(r[0], ("R1".into(), None, 1), "{r:?}");
+        assert!(r[1].1.is_none() && r[1].2 >= 1, "A2 on B2's left side: no enclosure there: {r:?}");
+        assert!(r[2].1.as_deref().is_some_and(|w| w.contains("abutting")), "{r:?}");
+        // overlapping, not abutting: nothing at distance 0
+        let over = vec![((1, 0), rect(0, 0, 1000, 1000)), ((2, 0), rect(500, 0, 2000, 1000))];
+        let r = go(deck, &over);
+        assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
+    }
+
     /// Rule (interpretation): INTERACT counts overlap and a shared edge; a corner point only with SINGULAR
     /// ALSO; NOT INTERACT is the rest; INSIDE counts a shared edge as inside; LAYER MAP picks one datatype.
     #[test]
@@ -1703,7 +1761,8 @@ mod tests {
         let got = go(deck, &shapes);
         let simple: Vec<(&str, Option<usize>)> =
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
-        assert_eq!(simple, [("EA", Some(1)), ("IA", Some(1)), ("EAB", Some(1)), ("ED", Some(0)), ("EL", Some(0))], "{got:?}");
+        // ED: D and E share the side x = 2100, which ABUT < 90 takes in (one result); the corner there adds none
+        assert_eq!(simple, [("EA", Some(1)), ("IA", Some(1)), ("EAB", Some(1)), ("ED", Some(1)), ("EL", Some(0))], "{got:?}");
     }
 
     /// Rule (sandwich, the deck's three steps): the edges of A facing B within 37 across (OPPOSITE, run >= 100)
