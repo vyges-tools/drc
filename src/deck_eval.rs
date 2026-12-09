@@ -2324,6 +2324,25 @@ impl Ctx<'_> {
                 }))
             }
             // Shapes are rectilinear here, so ORTHOGONAL ONLY (rectangles with orthogonal edges only) changes nothing.
+            // RECTANGLE L ASPECT cmp r: the rectangles whose longer side over shorter side meets the comparison
+            "RECTANGLE L ASPECT == n" | "RECTANGLE L ASPECT < n" | "RECTANGLE L ASPECT <= n" | "RECTANGLE L ASPECT > n"
+            | "RECTANGLE L ASPECT >= n" | "NOT RECTANGLE L ASPECT == n" | "NOT RECTANGLE L ASPECT < n"
+            | "NOT RECTANGLE L ASPECT <= n" | "NOT RECTANGLE L ASPECT > n" | "NOT RECTANGLE L ASPECT >= n" => {
+                if self.angled_operands(&ops[..1])?.is_some() {
+                    return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
+                }
+                let a = self.poly(ops[0])?;
+                let want = !form.starts_with("NOT");
+                let cmp = form.split(' ').find(|w| ["<", "<=", ">", ">=", "=="].contains(w)).expect("the form has a comparison");
+                poly(select(&a, |ts| {
+                    let hit = is_rectangle(ts) && {
+                        let bb = bbox_of(ts).expect("a polygon has a tile");
+                        let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
+                        compare_f(w.max(h) as f64 / w.min(h) as f64, cmp, nums[0])
+                    };
+                    hit == want
+                }))
+            }
             "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY" => {
                 if let Some(v) = self.angled_operands(&ops[..1])? {
                     let want = !form.starts_with("NOT");
@@ -5141,6 +5160,20 @@ mod tests {
         assert_eq!((r[0].1.clone(), r[0].2), (None, 0), "{r:?}");
         let r = go(deck, &[((2, 0), rect(0, 0, 300, 300)), ((52, 0), rect(200, -110, 600, 410))]);
         assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "{r:?}");
+    }
+
+    /// Rule: RECTANGLE L ASPECT == 1 keeps the squares; ASPECT > 1 the other rectangles; a non-rectangle never.
+    #[test]
+    fn rectangle_aspect() {
+        let deck = "LAYER A 1\nR1 { RECTANGLE A ASPECT == 1 }\nR2 { RECTANGLE A ASPECT > 1 }\nR3 { NOT RECTANGLE A ASPECT == 1 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 90, 90)),
+            ((1, 0), rect(200, 0, 290, 180)),
+            ((1, 0), vec![(500, 0), (600, 0), (600, 50), (550, 50), (550, 100), (500, 100)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
     }
 
     /// Rule: DRAWN SKEW is the drawn edges neither orthogonal nor at 45 degrees: none on a rectilinear layout;
