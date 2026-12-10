@@ -5289,7 +5289,7 @@ mod tests {
         assert!(why("R3").contains("BEVEL"), "{got:?}");
     }
 
-    /// Rule (V1_EN_1 and the other `ENC A B < d ABUT<90 SINGULAR OVERLAP OUTSIDE ALSO` rules, NWresSTI_EN_3 `ENC ...
+    /// Rule (V1_EN_5a_5b and the other `ENC A B < d ABUT<90 SINGULAR OVERLAP OUTSIDE ALSO` rules, NWresSTI_EN_3 `ENC ...
     /// SINGULAR` without ABUT): every enclosure pair needs an edge of the inner layer A, so with A empty the result
     /// is empty under any reading of the options; with A holding a shape they stay not run. The outer layer empty
     /// is not enough (an inner shape outside it is measured).
