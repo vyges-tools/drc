@@ -3368,10 +3368,13 @@ fn along(e: &Edge, p: (i32, i32)) -> i128 {
     crate::layout::seg::dot(e.a, e.b, p)
 }
 
+/// A run along an edge: its two end points.
+type Run = ((i32, i32), (i32, i32));
+
 /// The parts of `e` lying on an edge of `b` (either direction), merged, in `e`'s direction.
-fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<((i32, i32), (i32, i32))> {
+fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<Run> {
     use crate::layout::seg::{intersection, Crossing};
-    let mut runs: Vec<((i32, i32), (i32, i32))> = b
+    let mut runs: Vec<Run> = b
         .iter()
         .filter_map(|f| match intersection((e.a, e.b), (f.a, f.b)) {
             Crossing::Overlap(p, q) => Some(if along(e, p) <= along(e, q) { (p, q) } else { (q, p) }),
@@ -3379,7 +3382,7 @@ fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<((i32, i32), (i32, i32))> {
         })
         .collect();
     runs.sort_by_key(|r| along(e, r.0));
-    let mut out: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    let mut out: Vec<Run> = Vec::new();
     for r in runs {
         match out.last_mut() {
             Some(l) if along(e, r.0) <= along(e, l.1) => {
@@ -3394,7 +3397,7 @@ fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<((i32, i32), (i32, i32))> {
 }
 
 /// The parts of `e` outside the sorted, merged runs `on`.
-fn gaps(e: &Edge, on: &[((i32, i32), (i32, i32))]) -> Vec<Edge> {
+fn gaps(e: &Edge, on: &[Run]) -> Vec<Edge> {
     let mut out = Vec::new();
     let mut cur = e.a;
     for &(p, q) in on {
