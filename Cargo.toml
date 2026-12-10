@@ -21,15 +21,15 @@ suite = []
 tcmalloc = ["dep:vyges-tcmalloc-lib"]
 
 [dependencies]
-vyges-layout = { git = "https://github.com/vyges-tools/layout", branch = "deck-tvf" } # back to main when layout deck-tvf merges
+vyges-layout = { git = "https://github.com/vyges-tools/layout", branch = "main" }
 # The rule-deck reader (deck-check) is shared with lvs in the vyges-loom foundation.
-vyges-loom = { git = "https://github.com/vyges-tools/loom", branch = "deck-tvf", default-features = false } # back to main when loom deck-tvf merges
+vyges-loom = { git = "https://github.com/vyges-tools/loom", branch = "main", default-features = false }
 # Structured events (vyges-events/1.0) for the MCP causal trail. Core-only (no tracing
 # subscriber pulled into the engine) — vyges-drc emits Event directly.
 vyges-events = { git = "https://github.com/vyges-tools/events", branch = "main", default-features = false }
 # Rendering ranked violation views. Shares the vyges-layout GDS kernel this crate already
 # uses, so this adds a renderer rather than a second geometry stack.
-vyges-gds-view = { git = "https://github.com/vyges-tools/gds-view", branch = "deck-tvf" } # back to main when layout deck-tvf merges
+vyges-gds-view = { git = "https://github.com/vyges-tools/gds-view", branch = "main" }
 
 # The binary's allocator on Linux: the TCMalloc the reference links for all of its code (BUILD.bazel
 # `malloc = @tcmalloc`), at its version. The crate is empty elsewhere, where the reference keeps the
