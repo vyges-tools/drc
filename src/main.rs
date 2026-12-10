@@ -702,7 +702,7 @@ fn deck_check(args: &[String]) {
         diag!("deck problem: {p}");
     }
     for f in &un.scripts {
-        diag!("deck script file not read: {f}");
+        diag!("deck script read by running it (Tcl): {f}");
     }
     let lib = Library::load_any(gds).unwrap_or_else(|e| {
         diag!("error: {gds}: {e}");
@@ -717,8 +717,10 @@ fn deck_check(args: &[String]) {
         exit(1);
     });
     let drawn = vyges_drc::deck_eval::drawn_of(&cell.elements);
+    // text labels: the top cell's own (TEXT DEPTH PRIMARY)
+    let texts = lib.cells.iter().find(|c| c.name == top).map(|c| vyges_drc::deck_eval::texts_of(&c.elements)).unwrap_or_default();
     let per_um = 1e-6 / lib.db_unit;
-    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, per_um, &only);
+    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
     }
@@ -773,6 +775,13 @@ fn deck_scan(args: &[String]) {
         exit(1);
     });
     let (stmts, problems) = vyges_drc::deck::statements(&lines);
+    // the problems read_deck reports: the script runs', the statements', and undefined names
+    // (with encrypted blocks, a name the readable text never defines may be defined in one: counted apart)
+    let undefined = vyges_drc::deck::undefined(&stmts, &vyges_drc::deck::symbols(&stmts));
+    let (by_options, undefined) = vyges_drc::deck::split_option_names(undefined, &un.inactive_defs);
+    let (undefined, hidden) = if un.encrypted.is_empty() { (undefined, Vec::new()) } else { (Vec::new(), undefined) };
+    let problems = [un.script_problems.clone(), problems, undefined].concat();
+    let mut macros = 0;
     let mut heads: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut rules = Vec::new();
     let mut files: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -782,6 +791,7 @@ fn deck_scan(args: &[String]) {
                 rules.push(format!("{}\t{name}", at.0));
                 *files.entry(at.0.clone()).or_default() += 1;
             }
+            vyges_drc::deck::Stmt::Macro { .. } => macros += 1,
             vyges_drc::deck::Stmt::Plain { toks, .. } => {
                 use vyges_drc::deck::Tok;
                 let h = match (toks.first(), toks.get(1)) {
@@ -795,14 +805,14 @@ fn deck_scan(args: &[String]) {
             }
         }
     }
-    println!("active lines {} | statements {} | rule checks {} | problems {}", lines.len(), stmts.len(), rules.len(), problems.len());
+    println!("active lines {} | statements {} | rule checks {} | macros {macros} | problems {}", lines.len(), stmts.len(), rules.len(), problems.len());
     let mut hv: Vec<_> = heads.into_iter().collect();
     hv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     for (h, n) in hv.iter().take(40) {
         println!("  {n:7}  {h}");
     }
     println!("statement heads: {}", hv.len());
-    for p in problems.iter().take(20) {
+    for p in &problems {
         println!("problem: {p}");
     }
     if !un.unset_options.is_empty() {
@@ -812,7 +822,14 @@ fn deck_scan(args: &[String]) {
         println!("missing include: {m}");
     }
     for f in &un.scripts {
-        println!("script file (not read): {f}");
+        println!("script file (read by running it): {f}");
+    }
+    if !by_options.is_empty() {
+        println!("uses of names defined only on lines the options leave out: {}", by_options.len());
+    }
+    if !un.encrypted.is_empty() {
+        println!("encrypted blocks (not readable, not read): {}", un.encrypted.len());
+        println!("names the readable text never defines (may be defined in an encrypted block): {}", hidden.len());
     }
     for u in &un.unclosed {
         println!("unclosed: {u}");
@@ -836,6 +853,7 @@ fn deck_scan(args: &[String]) {
                     }
                 }
                 vyges_drc::deck::Stmt::Rule { body, .. } => body.iter().for_each(|t| add(t)),
+                vyges_drc::deck::Stmt::Macro { .. } => {}
             }
         }
         let mut v: Vec<_> = sigs.into_iter().collect();
