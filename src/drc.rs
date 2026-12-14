@@ -209,7 +209,11 @@ fn side_margin(inner: &Rect, side: u8, region: &[Rect], idx: &RegionIndex, cap: 
             y1: inner.y1 + d as i32,
         },
     };
-    let (mut lo, mut hi) = (0i64, cap);
+    // most sides have the whole margin: one look answers those
+    if covered(&strip(cap), region, idx) {
+        return cap;
+    }
+    let (mut lo, mut hi) = (0i64, (cap - 1).max(0));
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
         if covered(&strip(mid), region, idx) {
@@ -294,7 +298,7 @@ fn edge_spacing_check(
                         x1: hi,
                         y1,
                     },
-                    ((lo + hi) / 2, (y0 + y1) / 2),
+                    (middle(lo, hi), middle(y0, y1)),
                 )
             } else {
                 let (x0, x1) = (ea.a.0.min(eb.a.0), ea.a.0.max(eb.a.0));
@@ -305,7 +309,7 @@ fn edge_spacing_check(
                         x1,
                         y1: hi,
                     },
-                    ((x0 + x1) / 2, (lo + hi) / 2),
+                    (middle(x0, x1), middle(lo, hi)),
                 )
             };
             if point_in_region(mid, tiles, &tidx) != want_solid {
@@ -354,18 +358,84 @@ fn merged_layers(rules: &Rules) -> BTreeSet<Layer> {
         .collect()
 }
 
+/// How a check runs: on how many threads, and who is told about each finished step. Neither changes
+/// the result or its order.
+pub struct Run<'a> {
+    pub threads: usize,
+    pub progress: &'a (dyn Fn(&str) + Sync),
+}
+
+impl Default for Run<'_> {
+    fn default() -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Run { threads, progress: &|_| {} }
+    }
+}
+
+/// A rule's work: it adds what it finds.
+type Check<'a> = Box<dyn FnOnce(&mut Vec<Violation>) + Send + 'a>;
+
+/// One step of a run: its name, and the work.
+type Step<'a, T> = (String, Box<dyn FnOnce() -> T + Send + 'a>);
+
+/// The rule steps of a check, in the order of the report.
+struct Steps<'a>(Vec<Step<'a, Vec<Violation>>>);
+
+impl<'a> Steps<'a> {
+    fn add(&mut self, rule: &str, layer: Layer, work: Check<'a>) {
+        let run = move || {
+            let mut out = Vec::new();
+            work(&mut out);
+            out
+        };
+        self.0.push((format!("{rule} {}/{}", layer.num, layer.dt), Box::new(run)));
+    }
+}
+
+impl Run<'_> {
+    /// Do every step, each on one thread, and hand the results back in the order of the steps.
+    fn all<T: Send>(&self, steps: Vec<Step<'_, T>>) -> Vec<T> {
+        use std::sync::Mutex;
+        let total = steps.len();
+        let done: Vec<Mutex<Option<T>>> = (0..total).map(|_| Mutex::new(None)).collect();
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        let queue = Mutex::new(steps.into_iter().enumerate());
+        std::thread::scope(|s| {
+            for _ in 0..self.threads.clamp(1, total.max(1)) {
+                s.spawn(|| loop {
+                    let next = queue.lock().ok().and_then(|mut q| q.next());
+                    let Some((i, (name, work))) = next else { break };
+                    let t0 = std::time::Instant::now();
+                    let v = work();
+                    if let Ok(mut d) = done[i].lock() {
+                        *d = Some(v);
+                    }
+                    let n = 1 + finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (self.progress)(&format!("{n}/{total} {name}, {:.1} s", t0.elapsed().as_secs_f64()));
+                });
+            }
+        });
+        // a step that panicked has already ended the scope above with that panic
+        done.into_iter().filter_map(|d| d.into_inner().ok().flatten()).collect()
+    }
+}
+
 /// The merged region (unioned tiles) of each layer that needs one. Empty when none.
 fn merged_regions(
     rules: &Rules,
     polys_by_layer: &BTreeMap<Layer, Vec<Vec<(i32, i32)>>>,
+    run: &Run,
 ) -> BTreeMap<Layer, Vec<Rect>> {
-    let mut merged = BTreeMap::new();
-    let empty = Vec::new();
-    for l in merged_layers(rules) {
-        let polys = polys_by_layer.get(&l).unwrap_or(&empty);
-        merged.insert(l, boolean::boolean_poly(polys, &[], Op::Or));
-    }
-    merged
+    let layers: Vec<Layer> = merged_layers(rules).into_iter().collect();
+    let steps: Vec<Step<Vec<Rect>>> = layers
+        .iter()
+        .map(|l| {
+            let polys = polys_by_layer.get(l).map_or(&[][..], |v| v.as_slice());
+            let work = move || boolean::boolean_poly(polys, &[], Op::Or);
+            (format!("merge {}/{}", l.num, l.dt), Box::new(work) as _)
+        })
+        .collect();
+    layers.iter().copied().zip(run.all(steps)).collect()
 }
 
 /// Perpendicular gap between two parallel axis-aligned edges (their separation distance).
@@ -486,17 +556,32 @@ pub(crate) fn closest_pts(a: &Edge, b: &Edge) -> ((i32, i32), (i32, i32)) {
     *cands.iter().min_by_key(|(p, q)| dsq(*p, *q)).unwrap()
 }
 
+/// Is there material at `p`? Looked up as the unit square up and right of `p`, not as the point: a
+/// point on the seam between two tiles lies inside neither of them, though the region is solid there.
+/// On the integer grid one tile either holds that whole square or none of it.
 pub(crate) fn point_in_region(p: (i32, i32), tiles: &[Rect], idx: &RegionIndex) -> bool {
-    let q = Rect {
-        x0: p.0,
-        y0: p.1,
-        x1: p.0,
-        y1: p.1,
-    };
-    idx.overlaps(&q).into_iter().any(|i| {
-        let r = &tiles[i as usize];
-        r.x0 <= p.0 && p.0 <= r.x1 && r.y0 <= p.1 && p.1 <= r.y1
-    })
+    let unit = Rect { x0: p.0, y0: p.1, x1: p.0 + 1, y1: p.1 + 1 };
+    idx.query(&unit).into_iter().any(|i| tiles[i as usize].intersects(&unit))
+}
+
+/// The grid point at or just below the middle of `a` and `b`, so that the unit square up and right of
+/// it lies between them, whatever their signs.
+pub(crate) fn middle(a: i32, b: i32) -> i32 {
+    ((a as i64 + b as i64) >> 1) as i32
+}
+
+/// The flattened cell, with every wire drawn as a centre-line path replaced by the outline it draws,
+/// so that all rules measure it. Slanted paths stay paths; [`inexact_layers`] reports them.
+pub(crate) fn flat(lib: &Library, top: &str) -> Result<crate::layout::gds::Cell, String> {
+    let mut cell = flatten::flatten(lib, top)?;
+    for e in &mut cell.elements {
+        if let Element::Path { layer, datatype, width, pts } = e {
+            if let Some(pts) = crate::layout::path::outline(*width, pts) {
+                *e = Element::Boundary { layer: *layer, datatype: *datatype, pts };
+            }
+        }
+    }
+    Ok(cell)
 }
 
 /// Corner-to-corner spacing: parallel non-projecting merged-boundary edges whose closest
@@ -531,7 +616,7 @@ fn c2c_violations(
             if projecting_edges(ea, eb) {
                 continue; // projection-overlapping is side-to-side / tip spacing, not corner
             }
-            let mid = ((ca.0 + cb.0) / 2, (ca.1 + cb.1) / 2);
+            let mid = (middle(ca.0, cb.0), middle(ca.1, cb.1));
             if point_in_region(mid, tiles, &tidx) {
                 continue; // material between — not a space
             }
@@ -613,7 +698,7 @@ pub struct Inexact {
     /// than width, space and area takes them as their bounding box (those three measure the true
     /// outline).
     pub boxed: usize,
-    /// Paths, which no rule measures.
+    /// Paths that no rule measures: the ones with a slanted segment, or without a width.
     pub paths: usize,
 }
 
@@ -677,8 +762,20 @@ pub fn check_library_parts(
     top: Option<&str>,
     rules: &Rules,
 ) -> Result<(Vec<Violation>, crate::layout::gds::Cell), String> {
+    check_library_run(lib, top, rules, &Run::default())
+}
+
+/// As [`check_library_parts`], on `run.threads` threads and reporting each finished step. The
+/// violations and their order do not depend on the number of threads.
+pub fn check_library_run(
+    lib: &Library,
+    top: Option<&str>,
+    rules: &Rules,
+    run: &Run,
+) -> Result<(Vec<Violation>, crate::layout::gds::Cell), String> {
     let top = pick_top(lib, top)?;
-    let cell = flatten::flatten(lib, &top)?;
+    let cell = flat(lib, &top)?;
+    (run.progress)(&format!("{top}: {} shapes", cell.elements.len()));
 
     // shapes per layer: a rectilinear polygon as the rectangles that tile it, so coverage, grid and
     // the other per-shape rules see its true outline; an angled polygon as its bounding box (those
@@ -737,126 +834,111 @@ pub fn check_library_parts(
             }
         }
     }
-    let merged_outer = merged_regions(rules, &polys_by_layer);
+    let merged_outer = merged_regions(rules, &polys_by_layer, run);
 
-    let mut viols = Vec::new();
-    let no_tiles = Vec::new();
+    // one step per rule and layer; their order here is the order of the report
+    let mut steps = Steps(Vec::new());
+    let none: &[Rect] = &[];
+    let drawn = |l: &Layer| by_layer.get(l).map_or(none, |v| v.as_slice());
+    let merged = |l: &Layer| merged_outer.get(l).map_or(none, |v| v.as_slice());
     for (&layer, shapes) in &by_layer {
         // a layer with an angled shape: width and space on its true outline, the KLayout way
-        let is_angled = angled.contains_key(&layer);
         if let Some(polys) = angled.get(&layer) {
-            angled_width_space(layer, polys, rules, &mut viols);
-        }
-        // width and spacing are both measured on the merged boundary (true outline): a wire
-        // drawn as many rectangles is one wide shape, and same-wire geometry is not a gap.
-        if let (false, Some(&min_w)) = (is_angled, rules.width.get(&layer)) {
-            let tiles = merged_outer.get(&layer).unwrap_or(&no_tiles);
-            edge_spacing_check(layer.num, min_w, tiles, true, "width", &mut viols);
-        }
-        if let (false, Some(&min_s)) = (is_angled, rules.space.get(&layer)) {
-            let tiles = merged_outer.get(&layer).unwrap_or(&no_tiles);
-            edge_spacing_check(layer.num, min_s, tiles, false, "space", &mut viols);
+            steps.add("outline", layer, Box::new(move |out| angled_width_space(layer, polys, rules, out)));
+        } else {
+            // width and spacing are both measured on the merged boundary (true outline): a wire
+            // drawn as many rectangles is one wide shape, and same-wire geometry is not a gap.
+            let tiles = merged(&layer);
+            if let Some(&w) = rules.width.get(&layer) {
+                steps.add("width", layer, Box::new(move |out| edge_spacing_check(layer.num, w, tiles, true, "width", out)));
+            }
+            if let Some(&s) = rules.space.get(&layer) {
+                steps.add("space", layer, Box::new(move |out| edge_spacing_check(layer.num, s, tiles, false, "space", out)));
+            }
         }
         // area is per drawn shape, measured on the shape itself, not its bounding box
         if let Some(&min_a) = rules.area.get(&layer) {
-            for &(area, r) in areas.get(&layer).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if area < min_a {
-                    viols.push(Violation {
-                        rule: "area",
-                        layer: layer.num,
-                        limit: min_a,
-                        value: area,
-                        a: r,
-                        b: None,
-                        edges: None,
-                    });
-                }
-            }
+            let areas = areas.get(&layer).map_or(&[][..], |v| v.as_slice());
+            steps.add("area", layer, Box::new(move |out| {
+                out.extend(areas.iter().filter(|(area, _)| *area < min_a).map(|&(area, r)| Violation {
+                    rule: "area",
+                    layer: layer.num,
+                    limit: min_a,
+                    value: area,
+                    a: r,
+                    b: None,
+                    edges: None,
+                }));
+            }));
         }
         if let Some(d) = rules.density.get(&layer) {
-            density_violations(layer.num, shapes, *d, &mut viols);
+            steps.add("density", layer, Box::new(move |out| density_violations(layer.num, shapes, *d, out)));
         }
     }
     // antenna is a per-net (connectivity) check — needs all layers together
-    if !rules.antenna.is_empty() {
+    if let Some(first) = rules.antenna.first() {
         let all: Vec<(Layer, Rect)> = by_layer
             .iter()
             .flat_map(|(&l, shapes)| shapes.iter().map(move |r| (l, *r)))
             .collect();
-        antenna_violations(&all, &rules.connect, &rules.antenna, &mut viols);
+        steps.add("antenna", first.conductor, Box::new(move |out| {
+            antenna_violations(&all, &rules.connect, &rules.antenna, out)
+        }));
     }
     // enclosure is cross-layer: inner inside the merged outer region
-    let no_inner = Vec::new();
-    let no_outer = Vec::new();
     for rule in &rules.enclosure {
-        let inners = by_layer.get(&rule.inner).unwrap_or(&no_inner);
-        let outer = merged_outer.get(&rule.outer).unwrap_or(&no_outer);
-        enclosure_violations(rule, inners, outer, &mut viols);
+        let (inners, outer) = (drawn(&rule.inner), merged(&rule.outer));
+        steps.add("enclosure", rule.inner, Box::new(move |out| enclosure_violations(rule, inners, outer, out)));
     }
     // span is cross-layer (a cut must span the width of the metal it sits on)
     for rule in &rules.span {
-        span_violations(rule, &by_layer, &mut viols);
+        let by_layer = &by_layer;
+        steps.add("span", rule.cut, Box::new(move |out| span_violations(rule, by_layer, out)));
     }
     // venc is cross-layer (asymmetric via enclosure against the merged outer region)
     for rule in &rules.venc {
-        let inners = by_layer.get(&rule.inner).unwrap_or(&no_inner);
-        let outer = merged_outer.get(&rule.outer).unwrap_or(&no_outer);
-        venc_violations(rule, inners, outer, &mut viols);
+        let (inners, outer) = (drawn(&rule.inner), merged(&rule.outer));
+        steps.add("venc", rule.inner, Box::new(move |out| venc_violations(rule, inners, outer, out)));
     }
     // corner is cross-layer: an inner via's corners must lie on the merged outer boundary
     for rule in &rules.corner {
-        let outer = merged_outer.get(&rule.outer).unwrap_or(&no_outer);
-        let edges = outer_boundary_edges(outer);
-        // de-duplicate coincident inner vias (merged semantics)
-        let mut seen = std::collections::HashSet::new();
-        let inners: Vec<Rect> = by_layer
-            .get(&rule.inner)
-            .unwrap_or(&no_inner)
-            .iter()
-            .copied()
-            .filter(|r| seen.insert((r.x0, r.y0, r.x1, r.y1)))
-            .collect();
-        corner_violations(rule.inner.num, &inners, &edges, &mut viols);
+        let (inners, outer) = (drawn(&rule.inner), merged(&rule.outer));
+        steps.add("corner", rule.inner, Box::new(move |out| {
+            let edges = outer_boundary_edges(outer);
+            // de-duplicate coincident inner vias (merged semantics)
+            let mut seen = std::collections::HashSet::new();
+            let inners: Vec<Rect> =
+                inners.iter().copied().filter(|r| seen.insert((r.x0, r.y0, r.x1, r.y1))).collect();
+            corner_violations(rule.inner.num, &inners, &edges, out);
+        }));
     }
+    let contour = |tiles: &[Rect]| -> Vec<Edge> { trace_contours(tiles).iter().flat_map(|r| ring_edges(r)).collect() };
     // sep is per-layer directional edge spacing on the merged boundary
     for rule in &rules.sep {
-        let tiles = merged_outer.get(&rule.layer).unwrap_or(&no_outer);
-        let edges: Vec<Edge> = trace_contours(tiles)
-            .iter()
-            .flat_map(|r| ring_edges(r))
-            .collect();
-        sep_violations(rule, &edges, &mut viols);
+        let tiles = merged(&rule.layer);
+        steps.add("sep", rule.layer, Box::new(move |out| sep_violations(rule, &contour(tiles), out)));
     }
     // c2c is per-layer corner-to-corner spacing on the merged boundary
     for rule in &rules.c2c {
-        let tiles = merged_outer.get(&rule.layer).unwrap_or(&no_outer);
-        let edges: Vec<Edge> = trace_contours(tiles)
-            .iter()
-            .flat_map(|r| ring_edges(r))
-            .collect();
-        c2c_violations(rule, &edges, tiles, &mut viols);
+        let tiles = merged(&rule.layer);
+        steps.add("c2c", rule.layer, Box::new(move |out| c2c_violations(rule, &contour(tiles), tiles, out)));
     }
     // runlen is per-layer parallel-run-length on the merged boundary
     for rule in &rules.runlen {
-        let tiles = merged_outer.get(&rule.layer).unwrap_or(&no_outer);
-        let edges: Vec<Edge> = trace_contours(tiles)
-            .iter()
-            .flat_map(|r| ring_edges(r))
-            .collect();
-        runlen_violations(rule, &edges, &mut viols);
+        let tiles = merged(&rule.layer);
+        steps.add("runlen", rule.layer, Box::new(move |out| runlen_violations(rule, &contour(tiles), out)));
     }
     // grid is per-layer (vertices must lie on a manufacturing grid)
     for rule in &rules.grid {
-        if let Some(shapes) = by_layer.get(&rule.layer) {
-            grid_violations(rule, shapes, &mut viols);
-        }
+        let shapes = drawn(&rule.layer);
+        steps.add("grid", rule.layer, Box::new(move |out| grid_violations(rule, shapes, out)));
     }
     // track is per-layer (min-width wire centerlines must lie on the routing-track grid)
     for rule in &rules.track {
-        if let Some(shapes) = by_layer.get(&rule.layer) {
-            track_violations(rule, shapes, &mut viols);
-        }
+        let shapes = drawn(&rule.layer);
+        steps.add("track", rule.layer, Box::new(move |out| track_violations(rule, shapes, out)));
     }
+    let viols = run.all(steps.0).into_iter().flatten().collect();
     Ok((viols, cell))
 }
 
@@ -1018,7 +1100,18 @@ fn enclosure_violations(
         return;
     }
     let idx = RegionIndex::build(outer);
+    let m = rule.min as i32;
     for inner in inners {
+        // one outer tile that holds the shape with its whole margin settles it: the shape is covered
+        // and so is every side
+        let grown = Rect { x0: inner.x0 - m, y0: inner.y0 - m, x1: inner.x1 + m, y1: inner.y1 + m };
+        let holds = |t: &Rect| t.x0 <= grown.x0 && t.y0 <= grown.y0 && t.x1 >= grown.x1 && t.y1 >= grown.y1;
+        if inner.x0 < inner.x1
+            && inner.y0 < inner.y1
+            && idx.overlaps(inner).into_iter().any(|i| holds(&outer[i as usize]))
+        {
+            continue;
+        }
         // `inner` must sit inside the merged outer region; else the not-enclosed sentinel.
         if !covered(inner, outer, &idx) {
             out.push(Violation {
@@ -1526,7 +1619,7 @@ pub fn fill_library(
     rules: &Rules,
 ) -> Result<(Library, usize), String> {
     let top = pick_top(lib, top)?;
-    let cell = flatten::flatten(lib, &top)?;
+    let cell = flat(lib, &top)?;
 
     let mut by_layer: BTreeMap<Layer, Vec<Rect>> = BTreeMap::new();
     let mut all: Vec<Rect> = Vec::new();
@@ -1776,8 +1869,8 @@ mod tests {
     }
 
     #[test]
-    fn a_path_on_a_checked_layer_is_reported_and_rectilinear_shapes_are_not() {
-        let path = Element::Path { layer: 66, datatype: 0, width: 30, pts: vec![(0, 0), (1000, 0)] };
+    fn a_slanted_path_on_a_checked_layer_is_reported_and_rectilinear_shapes_are_not() {
+        let path = Element::Path { layer: 66, datatype: 0, width: 30, pts: vec![(0, 0), (1000, 500)] };
         let ell = Element::Boundary {
             layer: 66,
             datatype: 0,
@@ -2304,5 +2397,113 @@ mod tests {
         ]);
         let rules = Rules::parse("space 68 100\n").unwrap();
         assert!(check_library(&lib, None, &rules).unwrap().is_empty());
+    }
+
+    /// Rules of every kind over a layout with many breaks: the report, order included, is the same on
+    /// one thread and on several, and every step is named once.
+    #[test]
+    fn the_report_does_not_depend_on_the_number_of_threads() {
+        let mut shapes = Vec::new();
+        for i in 0..40 {
+            let (x, y) = (i * 1000, (i % 7) * 50);
+            shapes.push(rect_elem(66, x, y, x + 90 + i, y + 400));
+            shapes.push(rect_elem(68, x, y, x + 300, y + 300));
+            shapes.push(rect_elem(67, x + 20 + i, y + 50, x + 120 + i, y + 150));
+        }
+        let lib = lib_with(shapes);
+        let rules = Rules::parse(
+            "width 66 110\nspace 66 950\narea 66 45000\nenclosure 68 67 45\nvenc 68 67 200 45\ngrid 67 3 1\n\
+             connect 66 68\nantenna 68 66 1\ndensity 68 60 90 2000\n",
+        )
+        .unwrap();
+        let on = |threads| {
+            let names = std::sync::Mutex::new(Vec::new());
+            let tell = |s: &str| names.lock().unwrap().push(s.to_string());
+            let run = Run { threads, progress: &tell };
+            let v = check_library_run(&lib, None, &rules, &run).unwrap().0;
+            (format!("{v:?}"), names.into_inner().unwrap())
+        };
+        let (one, names) = on(1);
+        for rule in ["width", "space", "area", "enclosure", "venc", "grid", "antenna", "density"] {
+            assert!(one.contains(&format!("rule: \"{rule}\"")), "{rule} finds nothing, so it proves nothing");
+            assert_eq!(names.iter().filter(|n| n.contains(&format!(" {rule} "))).count(), 1, "{rule}: {names:?}");
+        }
+        assert_eq!(on(8).0, one);
+    }
+
+    /// The short cut for a shape well inside one tile gives what the search on all four sides gives.
+    #[test]
+    fn an_enclosure_at_exactly_the_limit_passes_and_one_less_fails_whatever_the_tiles() {
+        let rules = Rules::parse("enclosure 68 67 40\n").unwrap();
+        let worst = |outer: Vec<Element>, x: i32| {
+            let mut e = outer;
+            e.push(rect_elem(67, x, 100, x + 50, 150));
+            check_library(&lib_with(e), None, &rules).unwrap().iter().map(|v| v.value).collect::<Vec<_>>()
+        };
+        let whole = || vec![rect_elem(68, 0, 0, 500, 300)];
+        // the same area drawn as two abutting halves, the cut across their seam
+        let halves = || vec![rect_elem(68, 0, 0, 65, 300), rect_elem(68, 65, 0, 500, 200)];
+        for outer in [whole as fn() -> Vec<Element>, halves] {
+            assert!(worst(outer(), 40).is_empty());
+            assert_eq!(worst(outer(), 39), [39]);
+            assert_eq!(worst(outer(), 0), [0]);
+            assert_eq!(worst(outer(), -10), [-1]);
+        }
+    }
+
+    /// A straight or bent path is measured as the wire it draws.
+    #[test]
+    fn a_path_is_measured_like_the_same_wire_drawn_as_a_shape() {
+        let wire = |width, pts: &[(i32, i32)]| Element::Path { layer: 67, datatype: 0, width, pts: pts.to_vec() };
+        let values = |e: Vec<Element>, deck: &str| {
+            let (v, cell) = check_library_parts(&lib_with(e), None, &Rules::parse(deck).unwrap()).unwrap();
+            assert!(inexact_layers(&cell, &Rules::parse(deck).unwrap()).is_empty());
+            v.iter().map(|v| v.value).collect::<Vec<_>>()
+        };
+        // a library cell's rail: contacts inside a path, the first flush with its edges
+        let rail = wire(170, &[(0, 0), (920, 0)]);
+        let cut = |x| rect_elem(68, x, -85, x + 170, 85);
+        assert!(values(vec![rail.clone(), cut(145), cut(605)], "enclosure 67 68 0\n").is_empty());
+        assert_eq!(values(vec![rail.clone(), cut(800)], "enclosure 67 68 0\n"), [-1]);
+        assert_eq!(values(vec![rail.clone()], "width 67 171\n"), [170]);
+        assert_eq!(values(vec![rail, wire(170, &[(0, 300), (500, 300), (500, 900)])], "space 67 170\n"), [130]);
+    }
+
+    /// The middle of a finger or of a gap may fall on the seam between two tiles of the merged shape.
+    #[test]
+    fn a_seam_through_the_middle_hides_no_narrow_wire_and_makes_no_gap() {
+        // a finger 150 wide from x = 100 to 250; the bar above starts at its middle, x = 175, which
+        // puts a seam there
+        let shape = |down: i32| Element::Boundary {
+            layer: 66,
+            datatype: 0,
+            pts: vec![(100, 0), (250, 0), (250, 1000), (600, 1000), (600, 1400), (175, 1400), (175, 1000 - down), (100, 1000 - down), (100, 0)],
+        };
+        for shift in [0, -10_000] {
+            let moved = |e: Element| match e {
+                Element::Boundary { layer, datatype, pts } => Element::Boundary {
+                    layer,
+                    datatype,
+                    pts: pts.into_iter().map(|(x, y)| (x + shift, y + shift)).collect(),
+                },
+                e => e,
+            };
+            let lib = lib_with(vec![moved(shape(0))]);
+            let of = |deck: &str| check_library(&lib, None, &Rules::parse(deck).unwrap()).unwrap();
+            assert!(of("space 66 210\n").is_empty(), "solid, not a gap");
+            let w = of("width 66 151\n");
+            assert!(w.iter().any(|v| v.value == 150), "the finger is narrow: {w:?}");
+        }
+    }
+
+    /// A sliver one unit wide has no grid point strictly inside: its middle is its lower edge, on both
+    /// sides of zero, and the width rule sees it.
+    #[test]
+    fn the_middle_of_a_sliver_is_on_its_lower_edge_below_zero_too() {
+        assert_eq!([middle(2, 3), middle(-3, -2), middle(-2, -3), middle(-1, 0)], [2, -3, -3, -1]);
+        for x in [2, -3] {
+            let v = check_library(&lib_with(vec![rect_elem(66, x, x, x + 1, x + 50)]), None, &Rules::parse("width 66 10\n").unwrap()).unwrap();
+            assert_eq!(v.iter().map(|v| v.value).collect::<Vec<_>>(), [1], "at {x}");
+        }
     }
 }

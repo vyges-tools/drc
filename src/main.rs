@@ -56,6 +56,8 @@ flags:
   --rdb FILE            write every violation as an ASCII results database (KLayout's marker
                         browser reads it); the text report lists the first 200
   --json                machine-readable JSON instead of text
+  --progress            a line on stderr for each finished step of `check`
+  --threads N           threads for `check` (default: all); the report does not depend on it
   --fail-on-violation   exit 3 when any violation is found (CI gate); mask-check: a rule with
                         severity=warning (a recommended rule) is reported, never fails
   --views DIR    render ranked violation views (PNG) into DIR — diagnostic evidence,
@@ -1008,8 +1010,21 @@ pub fn main() {
         }
     };
 
+    // --progress: a line on stderr for each finished step, with the time since the start
+    let t0 = std::time::Instant::now();
+    let tell = |s: &str| eprintln!("  .. {:7.1} s  {s}", t0.elapsed().as_secs_f64());
+    let mut run = drc::Run::default();
+    if args.iter().any(|a| a == "--progress") {
+        run.progress = &tell;
+    }
+    if let Some(n) = opt(&args, "--threads") {
+        run.threads = n.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            diag!("error: --threads needs a number above 0, got {n:?}");
+            exit(2);
+        });
+    }
     let (viols, cell) =
-        drc::check_library_parts(&lib, top.as_deref(), &rules).unwrap_or_else(|e| {
+        drc::check_library_run(&lib, top.as_deref(), &rules, &run).unwrap_or_else(|e| {
             diag!("error: {e}");
             exit(1);
         });

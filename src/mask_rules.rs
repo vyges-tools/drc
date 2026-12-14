@@ -139,11 +139,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::drc::{bbox_edge, closest_pts, elem_poly, outward_edge, pick_top, point_in_region, projecting_edges};
+use crate::drc::{bbox_edge, closest_pts, elem_poly, middle, outward_edge, pick_top, point_in_region, projecting_edges};
 use crate::layout::boolean::{self, Op};
 use crate::layout::contour::trace_contours;
 use crate::layout::edges::{ring_edges, Axis, Edge};
-use crate::layout::flatten;
 use crate::layout::gds::Library;
 use crate::layout::geom::Rect;
 use crate::layout::index::RegionIndex;
@@ -1213,14 +1212,14 @@ pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &M
             let mid = if projecting_edges(a, b) {
                 let (ra, rb) = (bbox_edge(a), bbox_edge(b));
                 if a.axis() == Axis::Horizontal {
-                    let x = (ra.x0.max(rb.x0) + ra.x1.min(rb.x1)) / 2;
-                    (x, (ca.1 + cb.1) / 2)
+                    let x = middle(ra.x0.max(rb.x0), ra.x1.min(rb.x1));
+                    (x, middle(ca.1, cb.1))
                 } else {
-                    let y = (ra.y0.max(rb.y0) + ra.y1.min(rb.y1)) / 2;
-                    ((ca.0 + cb.0) / 2, y)
+                    let y = middle(ra.y0.max(rb.y0), ra.y1.min(rb.y1));
+                    (middle(ca.0, cb.0), y)
                 }
             } else {
-                ((ca.0 + cb.0) / 2, (ca.1 + cb.1) / 2)
+                (middle(ca.0, cb.0), middle(ca.1, cb.1))
             };
             if point_in_region(mid, &ma.tiles, &ma.idx) || point_in_region(mid, &mb.tiles, &mb.idx) {
                 continue;
@@ -1413,7 +1412,7 @@ fn stitches(ma: &Merged, mb: &Merged, singular: bool) -> Vec<Marker> {
 /// Run the rule file over the flattened top cell.
 pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec<RuleResult>, String> {
     let top = pick_top(lib, top)?;
-    let cell = flatten::flatten(lib, &top)?;
+    let cell = crate::drc::flat(lib, &top)?;
     let mut want: BTreeSet<Layer> = BTreeSet::new();
     for r in rules {
         match &r.kind {
