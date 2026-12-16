@@ -78,7 +78,7 @@ pub const FORMS: &[&str] = &[
     "VERTEX L cmp n [cmp n] (polygons with no hole, no angled edge)",
     "L WITH WIDTH == n, WITH WIDTH L == n (rectangles, and polygons with no part that wide)",
     "EXTENTS L CENTERS n (where the square lands on the grid)",
-    "MERGE L BY - n (rectangles)",
+    "MERGE L BY - n (the merged layer; an interpretation)",
     "L INTERACT L",
     "L INTERACT L SINGULAR ALSO",
     "L NOT INTERACT L",
@@ -1512,13 +1512,9 @@ impl Ctx<'_> {
             },
             // MERGE a BY -d: no public source says what the negative distance does. A deck that derives its
             // transistors this way gives a distance many times their size, so it does not remove what is narrower: that
-            // would leave none. Rectangles are kept as they are (an interpretation, to be confirmed by a layout
-            // whose devices are known); with any other polygon the form does not run.
-            "MERGE L BY - n" => {
-                let m = self.poly(ops[0])?;
-                let plain = components(&m).iter().all(|g| is_rectangle(&g.iter().map(|&i| m.tiles[i]).collect::<Vec<_>>()));
-                if plain { Ok(Value::Poly(m)) } else { Err(format!("form not run: {form} with a polygon that is not a rectangle")) }
-            }
+            // would leave none. Read as the merged layer itself (an interpretation, held by a cell library whose
+            // transistor counts are known, stepped gates included).
+            "MERGE L BY - n" => Ok(Value::Poly(self.poly(ops[0])?)),
             // the polygons with that many corners
             f if f.strip_prefix("VERTEX L ").is_some_and(|t| t.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { w != "n" } else { w == "n" }))
                 && !nums.is_empty() =>
@@ -5583,16 +5579,16 @@ mod tests {
         assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (true, 0), (false, 0)], "{got:?}");
     }
 
-    /// Rule (interpretation): MERGE BY a negative distance keeps rectangles, narrower than the distance or not, and
-    /// does not run on any other polygon.
+    /// Rule (interpretation): MERGE BY a negative distance keeps the merged polygons, narrower than the
+    /// distance or not.
     #[test]
-    fn merge_by_a_negative_distance_runs_on_rectangles_only() {
-        let deck = "LAYER A 1\nLAYER B 2\nR1 { MERGE A BY -1 }\nR2 { (MERGE A BY -1) XOR A }\nR3 { MERGE B BY -1 }\n";
+    fn merge_by_a_negative_distance_is_the_merged_layer() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { MERGE A BY -1 }\nR2 { (MERGE A BY -1) XOR A }\nR3 { MERGE B BY -1 }\nR4 { (MERGE B BY -1) XOR B }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 21, 100)), ((1, 0), rect(100, 0, 200, 100)), ((2, 0), rect(0, 0, 100, 100)), ((2, 0), rect(100, 0, 200, 50)),
         ];
         let got = go(deck, &shapes);
-        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (false, 0)], "{got:?}");
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (true, 1), (true, 0)], "{got:?}");
     }
 
     /// Rule: an expression nested deeply is computed once per level, not once per way its operand is asked for: 60
