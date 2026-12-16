@@ -26,6 +26,9 @@
 //! endside     R.ENDSIDE     20/1 90 eolmax=44 adjmin=60 ext=12 depth=40 narrow=56 sideeol=100 sideadj=30 lo=70 hi=80
 //! within      R.INSIDE      20/5+20/6 20/9 200
 //! stitchenc   R.STENC       20/1 20/2 30
+//! kiss        R.KISS        20/1 20/2
+//! stitchvertex R.STV        20/1 20/2 18
+//! stitchstep  R.STS         20/1 20/2 57
 //! beyond      R.NEAR        20/7 20/1+20/2 400
 //! expr        R.BOOL        20/7 not 20/1 interact 20/2
 //! neighbors   R.VIACC       20/3 ge 1 100
@@ -114,6 +117,11 @@
 //!   the boundary of B from inside, across space in neither, closer than `d`, and every place A
 //!   touches or crosses B's boundary or lies outside B, a corner point included (value 0).
 //!   Enclosure as `A ENC B < d ABUT <90 SINGULAR`.
+//! - `kiss A B`: an outer corner of A and an outer corner of B at one point.
+//! - `stitchvertex A B d`: an outer corner of A closer than `d` to an overlap of A and B; a corner on the
+//!   overlap itself is allowed.
+//! - `stitchstep A B d`: an edge of A shorter than `d` from an inner corner to an outer one, both on an
+//!   overlap of A and B: a step in the outline right at the stitch.
 //! - `stitchenc A B d`: the overlap of A and B that lies wholly inside A (reaching A's boundary
 //!   nowhere, `(A AND B) INSIDE (SIZE A BY -1 unit)`), enclosed by A by at least `d`, measured as
 //!   `within`. An overlap that reaches A's edge is not measured.
@@ -248,6 +256,12 @@ pub enum Kind {
     /// `a` (a union) enclosed by `b` by at least `d` (see the module text).
     Within { a: Vec<Layer>, b: Layer, d: i64 },
     StitchEnc { a: Layer, b: Layer, d: i64 },
+    /// An outer corner of `a` on an outer corner of `b`.
+    Kiss { a: Layer, b: Layer },
+    /// An outer corner of `a` closer than `d` to an overlap of `a` and `b` it does not touch.
+    StitchVertex { a: Layer, b: Layer, d: i64 },
+    /// An edge of `a` shorter than `d` from an inner to an outer corner, both on an overlap of `a` and `b`.
+    StitchStep { a: Layer, b: Layer, d: i64 },
     /// The parts of `a` farther than `d` from `b`.
     Beyond { a: Vec<Layer>, b: Vec<Layer>, d: i64 },
     /// A layer expression read left to right; every polygon of the result is flagged.
@@ -339,6 +353,9 @@ impl MaskRule {
             Kind::Expr { .. } => "expr",
             Kind::Neighbors { .. } => "neighbors",
             Kind::StitchEnc { .. } => "stitchenc",
+            Kind::Kiss { .. } => "kiss",
+            Kind::StitchVertex { .. } => "stitchvertex",
+            Kind::StitchStep { .. } => "stitchstep",
             Kind::NotChecked { .. } => "notchecked",
         }
     }
@@ -479,6 +496,18 @@ pub fn parse(text: &str) -> Result<Vec<MaskRule>, String> {
             "stitchenc" => {
                 want(3)?;
                 Kind::StitchEnc { a: layer(0)?, b: layer(1)?, d: num(2)? }
+            }
+            "kiss" => {
+                want(2)?;
+                Kind::Kiss { a: layer(0)?, b: layer(1)? }
+            }
+            "stitchvertex" => {
+                want(3)?;
+                Kind::StitchVertex { a: layer(0)?, b: layer(1)?, d: num(2)? }
+            }
+            "stitchstep" => {
+                want(3)?;
+                Kind::StitchStep { a: layer(0)?, b: layer(1)?, d: num(2)? }
             }
             "neighbors" => {
                 let (b, k) = match pos.len() {
@@ -1132,6 +1161,80 @@ fn within_reading(ma: &Merged, mb: &Merged, d: i64, incl: bool, through: bool) -
     found
 }
 
+/// Which way the outline turns from edge `e` to the next, `f`: 1 an outer (convex) corner, -1 an inner one.
+fn turn(e: &Edge, f: &Edge) -> i64 {
+    let (ux, uy) = (i64::from(e.b.0) - i64::from(e.a.0), i64::from(e.b.1) - i64::from(e.a.1));
+    let (vx, vy) = (i64::from(f.b.0) - i64::from(f.a.0), i64::from(f.b.1) - i64::from(f.a.1));
+    (ux * vy - uy * vx).signum()
+}
+
+/// The outer corners of `m`, sorted.
+fn outer_corners(m: &Merged) -> Vec<(i32, i32)> {
+    let next = |r: &[Edge], i: usize| r[(i + 1) % r.len()];
+    let mut out: Vec<(i32, i32)> = m.rings.iter().flat_map(|r| (0..r.len()).filter(|&i| turn(&r[i], &next(r, i)) > 0).map(|i| r[i].b)).collect();
+    out.sort_unstable();
+    out
+}
+
+/// A result between two points, `d2` the square of their distance.
+fn between_points(p: (i32, i32), q: (i32, i32), d2: i64) -> Marker {
+    Marker::Edges { a: [p.0, p.1, p.0, p.1], b: [q.0, q.1, q.0, q.1], value: (d2 as f64).sqrt().round() as i64 }
+}
+
+/// Outer corners of A that lie on an outer corner of B.
+fn kisses(ma: &Merged, mb: &Merged) -> Vec<Marker> {
+    let (a, b) = (outer_corners(ma), outer_corners(mb));
+    let mut at: Vec<(i32, i32)> = a.into_iter().filter(|p| b.binary_search(p).is_ok()).collect();
+    at.dedup();
+    at.into_iter().map(|p| between_points(p, p, 0)).collect()
+}
+
+/// Per outer corner of A: the nearest overlap of A and B, when it is closer than `d` and not at the corner.
+fn stitch_vertices(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    let over = Merged::from_tiles(&boolean::boolean(&ma.tiles, &mb.tiles, Op::And));
+    let mut out = Vec::new();
+    for p in &outer_corners(ma) {
+        let at = Rect { x0: p.0, y0: p.1, x1: p.0, y1: p.1 };
+        let near = over.idx.within(&at, d as i32, None).into_iter().map(|j| {
+            let t = over.tiles[j as usize];
+            let q = (p.0.clamp(t.x0, t.x1), p.1.clamp(t.y0, t.y1));
+            let (dx, dy) = (i64::from(q.0 - p.0), i64::from(q.1 - p.1));
+            (dx * dx + dy * dy, q)
+        });
+        if let Some((d2, q)) = near.min().filter(|&(d2, _)| d2 > 0 && d2 < d * d) {
+            out.push(between_points(*p, q, d2));
+        }
+    }
+    out
+}
+
+/// Edges of A shorter than `d` from an inner corner to an outer one, both corners on an overlap of A and B.
+/// The length of the edge, not the distance of any two corners: the inner and the outer corner of a plain bend
+/// face each other across the wire and are no step.
+fn stitch_steps(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
+    let over = Merged::from_tiles(&boolean::boolean(&ma.tiles, &mb.tiles, Op::And));
+    let on = |p: (i32, i32)| {
+        let at = Rect { x0: p.0, y0: p.1, x1: p.0, y1: p.1 };
+        over.idx.within(&at, 1, None).into_iter().any(|j| {
+            let t = over.tiles[j as usize];
+            t.x0 <= p.0 && p.0 <= t.x1 && t.y0 <= p.1 && p.1 <= t.y1
+        })
+    };
+    let mut out = Vec::new();
+    for ring in &ma.rings {
+        let n = ring.len();
+        for i in 0..n {
+            let e = &ring[i];
+            let len = e.len();
+            let ends = [turn(&ring[(i + n - 1) % n], e), turn(e, &ring[(i + 1) % n])];
+            if len < d && ends[0] * ends[1] < 0 && on(e.a) && on(e.b) {
+                out.push(Marker::Edges { a: seg(e), b: seg(e), value: len });
+            }
+        }
+    }
+    out
+}
+
 /// Points where A and B (the same layer for a one-layer check) meet at a corner only: around the point, A fills
 /// one quadrant, B the diagonally opposite one, and neither fills the other two (else they share an edge).
 /// One result per point, value 0.
@@ -1164,6 +1267,49 @@ pub(crate) fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
 /// `run`: side to side only (projecting), with the shared run longer than this.
 pub(crate) fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
     ext_pairs_lim(ea, eb, d, false, ma, mb, run)
+}
+
+/// The runs along edge `e` where `m` covers the row one database unit on its `side` (+1: the higher
+/// coordinate), sorted and joined.
+pub(crate) fn covered_runs(e: &Edge, side: i32, m: &Merged) -> Vec<(i32, i32)> {
+    let h = e.axis() == Axis::Horizontal;
+    let (lo, hi) = axis_span(e);
+    let c = if h { e.a.1 } else { e.a.0 };
+    let (r0, r1) = if side > 0 { (c, c + 1) } else { (c - 1, c) };
+    let row = if h { Rect { x0: lo, y0: r0, x1: hi, y1: r1 } } else { Rect { x0: r0, y0: lo, x1: r1, y1: hi } };
+    let runs = m
+        .idx
+        .overlaps(&row)
+        .into_iter()
+        .map(|j| m.tiles[j as usize])
+        .filter(|t| t.x0.max(row.x0) < t.x1.min(row.x1) && t.y0.max(row.y0) < t.y1.min(row.y1))
+        .map(|t| if h { (t.x0.max(lo), t.x1.min(hi)) } else { (t.y0.max(lo), t.y1.min(hi)) })
+        .collect();
+    merge_spans(runs)
+}
+
+/// The runs along edge `e` whose outer side `m` does not cover.
+pub(crate) fn open_runs(e: &Edge, m: &Merged) -> Vec<(i32, i32)> {
+    let (ox, oy) = outward_edge(e);
+    let (mut at, hi) = axis_span(e);
+    let mut out = Vec::new();
+    for (a, b) in covered_runs(e, (ox + oy).signum() as i32, m) {
+        if at < a {
+            out.push((at, a));
+        }
+        at = b;
+    }
+    if at < hi {
+        out.push((at, hi));
+    }
+    out
+}
+
+/// The parts of `m`'s edges whose outer side `other` does not cover: those a spacing between the two layers
+/// is measured from. Where the layers overlap (a stitch), the buried end of one faces the other's metal and
+/// no space, so it is no distance from the next bend of the shape it lies in.
+pub(crate) fn open_parts(m: &Merged, other: &Merged) -> Vec<Edge> {
+    m.edges().iter().flat_map(|e| open_runs(e, other).into_iter().map(|(lo, hi)| part_of_edge(e, lo, hi))).collect()
 }
 
 /// [`ext_pairs`] with the limit's kind: `incl` true keeps pairs at most `d` apart (`<= d`), false closer than
@@ -1243,29 +1389,14 @@ pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &M
 
 /// Odd cycles of the conflict graph over the polygons of A and B.
 fn odd_cycles(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
-    // polygons: connected tiles of each region (tiles of one union that touch on an edge or
-    // overlap; the union's tiles never overlap)
+    // per tile, its polygon (the lowest tile of it): tiles of one shape share only an edge, and two arms of
+    // one bent wire closer than d are no conflict
     let comps = |m: &Merged| -> Vec<usize> {
-        let mut p: Vec<usize> = (0..m.tiles.len()).collect();
-        fn find(p: &mut [usize], mut x: usize) -> usize {
-            while p[x] != x {
-                p[x] = p[p[x]];
-                x = p[x];
-            }
-            x
+        let mut of = vec![0; m.tiles.len()];
+        for c in components(m) {
+            c.iter().for_each(|&i| of[i] = c[0]);
         }
-        for (i, t) in m.tiles.iter().enumerate() {
-            for j in m.idx.overlaps(t) {
-                let (j, u) = (j as usize, m.tiles[j as usize]);
-                let ox = t.x1.min(u.x1) - t.x0.max(u.x0);
-                let oy = t.y1.min(u.y1) - t.y0.max(u.y0);
-                if j != i && ox >= 0 && oy >= 0 && (ox > 0 || oy > 0) {
-                    let (a, b) = (find(&mut p, i), find(&mut p, j));
-                    p[a.max(b)] = a.min(b);
-                }
-            }
-        }
-        (0..m.tiles.len()).map(|i| find(&mut p, i)).collect()
+        of
     };
     let (ca, cb) = (comps(ma), comps(mb));
     // node ids: A's polygons, then B's, numbered by their lowest tile
@@ -1446,7 +1577,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 want.extend(a.iter().copied());
                 want.insert(*b);
             }
-            Kind::StitchEnc { a, b, .. } => {
+            Kind::StitchEnc { a, b, .. } | Kind::Kiss { a, b } | Kind::StitchVertex { a, b, .. } | Kind::StitchStep { a, b, .. } => {
                 want.insert(*a);
                 want.insert(*b);
             }
@@ -1567,7 +1698,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Space2 { a, b, d, touch } => {
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
-                let mut found = ext_pairs(&ma.edges(), &mb.edges(), *d, ma, mb, None);
+                let mut found = ext_pairs(&open_parts(ma, mb), &open_parts(mb, ma), *d, ma, mb, None);
                 found.extend(corner_touches(ma, mb));
                 if *touch {
                     found.extend(stitches(ma, mb, false));
@@ -1582,6 +1713,9 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 (*d, within(ma, &merged[b], *d))
             }
             Kind::StitchEnc { a, b, d } => (*d, stitch_enclosure(&merged[a], &merged[b], *d)),
+            Kind::Kiss { a, b } => (0, kisses(&merged[a], &merged[b])),
+            Kind::StitchVertex { a, b, d } => (*d, stitch_vertices(&merged[a], &merged[b], *d)),
+            Kind::StitchStep { a, b, d } => (*d, stitch_steps(&merged[a], &merged[b], *d)),
             Kind::Beyond { a, b, d } => {
                 let ma = if a.len() > 1 { &unions[a] } else { &merged[&a[0]] };
                 let mb = if b.len() > 1 { &unions[b] } else { &merged[&b[0]] };
@@ -1627,10 +1761,14 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                     EolTarget::LineEnd(other) => {
                         // both ends of the pair are line ends of the rule, so the length band holds for both
                         let all: Vec<Edge> = line_ends(other.map_or(m, |l| &merged[&l]), *eol_max, *adj_min).into_iter().filter(in_band).collect();
+                        let idx = RegionIndex::build(&all.iter().map(bbox_edge).collect::<Vec<_>>());
                         let mut seen = BTreeSet::new();
                         for e in &ends {
                             let w = eol_window(e, *d, *ext);
-                            for f in &all {
+                            // the other end is widened too: it can reach into the window from `ext` beside it
+                            let mut near = idx.overlaps(&grown(&w, *ext as i32 + 1));
+                            near.sort_unstable();
+                            for f in near.into_iter().map(|j| &all[j as usize]) {
                                 if f == e || f.axis() != e.axis() || outward_edge(f) != (-outward_edge(e).0, -outward_edge(e).1) {
                                     continue;
                                 }
@@ -2195,7 +2333,7 @@ fn facing_parts(from: &[EdgeParts], to: &[Edge], idx: &RegionIndex, (lo, hi): (i
 }
 
 /// The range an edge covers along its own axis.
-fn axis_span(e: &Edge) -> (i32, i32) {
+pub(crate) fn axis_span(e: &Edge) -> (i32, i32) {
     if e.axis() == Axis::Horizontal {
         (e.a.0.min(e.b.0), e.a.0.max(e.b.0))
     } else {
@@ -2856,6 +2994,28 @@ mod tests {
         assert_eq!(count(r, between), 1);
     }
 
+    /// Rule (space2): a spacing between two layers is measured across space, so only from the parts of an
+    /// edge the other layer leaves open. In a stitch the end of one colour lies inside the other: it faces
+    /// metal, and the next bend of that metal is no neighbour of it.
+    #[test]
+    fn the_buried_end_of_a_stitch_is_no_spacing_edge() {
+        let r = "space2 X 1/1 1/2 32";
+        // B's end (x 60) lies inside A's foot, level with the bend where A's riser starts at x 66
+        let foot = || vec![bx(1, 1, 0, 0, 98, 32), bx(1, 1, 66, 32, 98, 149)];
+        let mut buried = foot();
+        buried.push(bx(1, 2, -140, 0, 60, 32));
+        assert_eq!(count(r, buried), 0, "the end is inside A");
+        // the same B one unit taller: its end now shows 1 above the foot, 6 from the riser
+        let mut shows = foot();
+        shows.push(bx(1, 2, -140, 0, 60, 33));
+        assert_eq!(count(r, shows), 1, "the open part of the end faces the riser");
+        // the open part is measured from where the cover ends, not from the whole edge's nearest point: the
+        // end stands 1 below the foot only, so the riser (above it) is 34 or more away
+        let mut below = foot();
+        below.push(bx(1, 2, -140, -1, 60, 32));
+        assert_eq!(count(r, below), 0, "only the part below the foot is open");
+    }
+
     /// Rule (the deck's SINGULAR, measured on the reference tool per public translator notes): two shapes
     /// meeting at one corner point are a spacing result (value 0), on one mask and between the masks. A
     /// shared edge is not (one polygon for `space`; an abutment, a stitch, for `space2`), nor an L's own
@@ -3211,6 +3371,65 @@ mod tests {
         assert_eq!(count(z, vec![bx(1, 1, 0, 0, 261, 130)]), 1, "one too long");
         assert_eq!(count(z, vec![bx(1, 1, 0, 0, 260, 129)]), 1, "one too narrow");
         assert_eq!(count(z, l), 1, "not a rectangle");
+    }
+
+    /// Rule (oddcycle): a polygon is one node whatever its outline. Two arms of one bent wire closer than d
+    /// to each other, and both to a neighbour, are one conflict with it, not a triangle.
+    #[test]
+    fn a_bent_wire_is_one_node_of_the_cycle_graph() {
+        let r = "oddcycle C 1/1 1/2 60";
+        let u = || vec![bx(1, 1, 0, 0, 30, 200), bx(1, 1, 30, 0, 80, 30), bx(1, 1, 80, 0, 110, 200)];
+        let mut plug = u();
+        plug.push(bx(1, 2, 45, 80, 65, 190));
+        assert_eq!(count(r, plug), 0, "the plug conflicts with one shape only");
+        // the same arms not joined are two shapes: now it is a triangle
+        let mut cut = vec![u().remove(0), u().remove(2)];
+        cut.push(bx(1, 2, 45, 80, 65, 190));
+        assert_eq!(count(r, cut), 1);
+    }
+
+    /// Rule (kiss): outer corner on outer corner. A corner along the other's edge, or on its inner corner,
+    /// is none.
+    #[test]
+    fn corners_of_two_masks_at_one_point() {
+        let r = "kiss K 1/1 1/2";
+        let a = || bx(1, 1, 0, 0, 100, 30);
+        assert_eq!(count(r, vec![a(), bx(1, 2, 100, 30, 200, 60)]), 1, "point to point");
+        assert_eq!(count(r, vec![a(), bx(1, 2, 40, 0, 200, 30)]), 0, "a flush stitch: corners on edges");
+        assert_eq!(count(r, vec![a(), bx(1, 2, 100, 10, 200, 60)]), 0, "a corner on an edge");
+        // a notch of B at A's corner: B's inner corner there
+        assert_eq!(count(r, vec![a(), bx(1, 2, 100, -20, 200, 60), bx(1, 2, 40, 30, 100, 60)]), 0, "inner corner");
+    }
+
+    /// Rule (stitchvertex): an outer corner of A keeps d from the overlap of A and B, or lies on it.
+    #[test]
+    fn an_outer_corner_close_to_a_stitch() {
+        let r = "stitchvertex V 1/1 1/2 18";
+        // B overlaps A's bar from x 40 on; A ends at `end`, so its two end corners are end - 80 from the overlap
+        let at = |end: i32| vec![bx(1, 1, 0, 0, end, 30), bx(1, 2, 40, 0, 80, 30)];
+        assert_eq!(count(r, at(97)), 2, "17 away, both corners");
+        assert_eq!(count(r, at(98)), 0, "18 away");
+        assert_eq!(count(r, at(80)), 0, "on the overlap");
+        // the corner of a riser 12 across and 12 up from the overlap: 17.0 away; 13 and 13: 18.4
+        let riser = |s: i32| vec![bx(1, 1, 0, 0, 200, 30), bx(1, 1, 80 + s, 30, 200, 30 + s), bx(1, 2, 40, 0, 80, 30)];
+        assert_eq!(count(r, riser(12)), 1, "measured corner to corner");
+        assert_eq!(count(r, riser(13)), 0);
+        assert_eq!(count("stitchvertex V 1/2 1/1 18", at(97)), 0, "B's corners are all on the overlap");
+    }
+
+    /// Rule (stitchstep): where the edge of A steps within a stitch, the step's inner and outer corner keep d.
+    #[test]
+    fn a_step_of_the_outline_at_a_stitch() {
+        let r = "stitchstep T 1/1 1/2 57";
+        // A: a bar with a step up of `s` at x 100; B covers the step
+        let at = |s: i32, x: i32| vec![bx(1, 1, 0, 0, 200, 60), bx(1, 1, 100, 60, 200, 60 + s), bx(1, 2, x, 0, 150, 200)];
+        assert_eq!(count(r, at(56, 60)), 1);
+        assert_eq!(count(r, at(57, 60)), 0, "d apart");
+        assert_eq!(count(r, at(56, 101)), 0, "the step is outside the overlap");
+        assert_eq!(count(r, at(56, 100)), 1, "touching it counts");
+        // a stitch on a plain bend of a 34 wide wire: inner and outer corner 48 apart, across the wire
+        let bend = vec![bx(1, 1, 0, 0, 34, 200), bx(1, 1, 34, 166, 200, 200), bx(1, 2, 0, 80, 34, 200)];
+        assert_eq!(count(r, bend), 0, "a bend is no step");
     }
 
     /// Rule (oddcycle): three shapes each closer than d to the other two cannot be two-coloured,

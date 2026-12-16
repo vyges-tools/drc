@@ -21,7 +21,7 @@ pub const MAX_PER_RULE: usize = vyges_events::logger::MAX_MESSAGE_PRINT as usize
 /// Where a rule kind stands in the debug order, causes before effects:
 /// 1. two masks too close (no colouring helps, and it closes false odd cycles);
 /// 2. a notch within one polygon (the same);
-/// 3. the two masks meeting: a stitch, or a shape given both colours;
+/// 3. the two masks meeting: a stitch (or its geometry), or a shape given both colours;
 /// 4. an odd cycle;
 /// 5. shapes of one mask too close, which an uncolourable group leaves behind;
 /// 6. everything else: the shape of the metal on one mask, and colour balance.
@@ -29,7 +29,7 @@ pub fn debug_rank(kind: &str) -> u8 {
     match kind {
         "space2" => 1,
         "notch" => 2,
-        "stitch" => 3,
+        "stitch" | "stitchenc" | "kiss" | "stitchvertex" | "stitchstep" => 3,
         "oddcycle" => 4,
         "space" | "eol" | "endside" | "widespace" | "joint" | "sandwich" => 5,
         _ => 6,

@@ -54,11 +54,16 @@ use std::rc::Rc;
 
 use crate::any_measure;
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
+use crate::drc::bbox_edge;
 use crate::layout::boolean::{self, Op};
 use crate::layout::boolean_any::{self as ba, Polygon};
 use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
 use crate::layout::geom::Rect;
-use crate::mask_rules::{bbox_of, components, corner_touches, every_polygon, ext_pairs_lim, grown, narrow_lim, wide_part, within_lim, within_through, Marker, Merged};
+use crate::layout::index::RegionIndex;
+use crate::mask_rules::{
+    axis_span, bbox_of, components, corner_touches, covered_runs, every_polygon, ext_pairs_lim, grown, narrow_lim, open_parts, open_runs, wide_part, within_lim,
+    within_through, Marker, Merged,
+};
 
 /// The forms that run (per parenthesis level, groups as `L`, values as `n`).
 pub const FORMS: &[&str] = &[
@@ -1210,6 +1215,18 @@ impl Ctx<'_> {
         Ok(vs.iter().any(|v| matches!(v, Value::Angled(_) | Value::AngledEdges(_))).then_some(vs))
     }
 
+    /// The polygon layer an operand is, when it is one on orthogonal shapes.
+    fn cover(&mut self, it: &Item) -> Result<Option<Rc<Merged>>, String> {
+        let v = match it {
+            Item::Bracket(g) => self.expr(g)?,
+            it => self.value(it)?,
+        };
+        Ok(match v {
+            Value::Poly(m) => Some(m),
+            _ => None,
+        })
+    }
+
     /// `EXT|INT a [b] cmp n [cmp n] OPPOSITE [PROJ >= p]`, where an operand in brackets makes the output the
     /// measured parts of its edges (an edge layer) and no bracket makes it the measured pairs. OPPOSITE: only
     /// edges that project onto each other, measured square across.
@@ -1281,8 +1298,23 @@ impl Ctx<'_> {
         if ops.len() > 1 && matches!(ops[1], Item::Bracket(_)) {
             return Err(format!("form not run: {head} with the second operand in brackets"));
         }
-        let ea = self.edges(ops[0])?;
-        let eb = if ops.len() > 1 { Some(self.edges(ops[1])?) } else { None };
+        let Some(&first) = ops.first() else {
+            return Err(format!("form not run: {head} with no layer operand"));
+        };
+        let mut ea = self.edges(first)?;
+        let mut eb = if ops.len() > 1 { Some(self.edges(ops[1])?) } else { None };
+        // EXT of two layers: an edge one layer has inside the other faces metal, not space (see [`open_parts`]).
+        // Only a polygon layer can cover: an edge layer no longer says where its shape lies. MEASURE ALL is
+        // left as it was, every edge measured.
+        if let (false, false, Some(b)) = (internal, opts.iter().any(|o| o == "MEASURE"), eb.as_mut()) {
+            let cover = [self.cover(first)?, self.cover(ops[1])?];
+            if let Some(m) = &cover[1] {
+                ea = Rc::new(uncovered(&ea, m, ext > 0));
+            }
+            if let Some(m) = &cover[0] {
+                *b = Rc::new(uncovered(b, m, ext > 0));
+            }
+        }
         let pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
         if bracketed && region {
             return Err(format!("form not run: {head} REGION with an operand in brackets"));
@@ -1854,7 +1886,7 @@ impl Ctx<'_> {
                     let n = e
                         .iter()
                         .filter(|x| {
-                            let q = crate::drc::bbox_edge(x);
+                            let q = bbox_edge(x);
                             q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1
                                 && !edges_and(std::slice::from_ref(*x), &bnd).is_empty()
                         })
@@ -2219,7 +2251,7 @@ impl Ctx<'_> {
                     within_lim(&a, &*self.poly(ops[1])?, d, incl)
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
-                    let mut r = ext_pairs_lim(&a.edges(), &b.edges(), d, incl, &a, &b, None);
+                    let mut r = ext_pairs_lim(&open_parts(&a, &b), &open_parts(&b, &a), d, incl, &a, &b, None);
                     r.extend(touches(&a, &b));
                     if abut {
                         r.extend(abutting(&a.edges(), &b.edges()));
@@ -3271,8 +3303,23 @@ fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -
     let same = eb.is_none();
     let eb = eb.unwrap_or(ea);
     let mut out = Vec::new();
+    // the edges of eb that can be in range of a: an upper limit bounds both how far apart the two lines are and,
+    // with the widening, how far past each other their ends may lie. No limit: all of them.
+    let idx = r.hi.map(|(hi, _)| {
+        let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
+        (RegionIndex::build(&boxes), i32::try_from(hi.max(2 * r.ext) + 1).unwrap_or(i32::MAX / 4))
+    });
     for (i, a) in ea.iter().enumerate() {
-        for (j, b) in eb.iter().enumerate() {
+        let near: Vec<usize> = match &idx {
+            Some((x, reach)) => {
+                let mut v: Vec<usize> = x.overlaps(&grown(&bbox_edge(a), *reach)).into_iter().map(|j| j as usize).collect();
+                v.sort_unstable();
+                v
+            }
+            None => (0..eb.len()).collect(),
+        };
+        for j in near {
+            let b = &eb[j];
             if (same && j <= i) || a.axis() != b.axis() || a.dir() == b.dir() {
                 continue;
             }
@@ -3303,6 +3350,17 @@ fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -
 fn seg_of(e: &Edge, lo: i32, hi: i32) -> [i32; 4] {
     let p = part(e, lo, hi);
     [p.a.0, p.a.1, p.b.0, p.b.1]
+}
+
+/// The parts of `edges` that `m` leaves open on their outer side. `whole`: an edge open anywhere stays as it is
+/// (an edge to be widened at its ends is widened from its own ends, not from where a cover stops).
+fn uncovered(edges: &[Edge], m: &Merged, whole: bool) -> Vec<Edge> {
+    let open = edges.iter().map(|e| (e, open_runs(e, m))).filter(|(_, v)| !v.is_empty());
+    if whole {
+        open.map(|(e, _)| *e).collect()
+    } else {
+        open.flat_map(|(e, v)| v.into_iter().map(move |(lo, hi)| part(e, lo, hi))).collect()
+    }
 }
 
 /// Clipped to the edge itself: a run found with EXTENDED edges can reach past the edge's ends.
@@ -3947,32 +4005,8 @@ fn is_manhattan(pts: &[(i32, i32)]) -> bool {
 /// The parts of edge `e` with `b` on both sides of it (`inside`) or on neither side (not `inside`); `neg` the
 /// rest of `e` instead. Sides are the rows one database unit either side of the edge.
 fn edge_parts_by_sides(e: &Edge, b: &Merged, inside: bool, neg: bool) -> Vec<Edge> {
-    let h = e.axis() == Axis::Horizontal;
-    let (lo, hi) = if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
-    let c = if h { e.a.1 } else { e.a.0 };
-    // the runs along the edge where b covers the row on one side
-    let covered = |side: i32| -> Vec<(i32, i32)> {
-        let (r0, r1) = if side > 0 { (c, c + 1) } else { (c - 1, c) };
-        let row = if h { Rect { x0: lo, y0: r0, x1: hi, y1: r1 } } else { Rect { x0: r0, y0: lo, x1: r1, y1: hi } };
-        let mut v: Vec<(i32, i32)> = b
-            .idx
-            .overlaps(&row)
-            .into_iter()
-            .map(|j| b.tiles[j as usize])
-            .filter(|t| t.x0.max(row.x0) < t.x1.min(row.x1) && t.y0.max(row.y0) < t.y1.min(row.y1))
-            .map(|t| if h { (t.x0.max(lo), t.x1.min(hi)) } else { (t.y0.max(lo), t.y1.min(hi)) })
-            .collect();
-        v.sort_unstable();
-        let mut m: Vec<(i32, i32)> = Vec::new();
-        for (x, y) in v {
-            match m.last_mut() {
-                Some(l) if x <= l.1 => l.1 = l.1.max(y),
-                _ => m.push((x, y)),
-            }
-        }
-        m
-    };
-    let (up, dn) = (covered(1), covered(-1));
+    let (lo, hi) = axis_span(e);
+    let (up, dn) = (covered_runs(e, 1, b), covered_runs(e, -1, b));
     // walk the breakpoints; a run is kept when its sides meet the test
     let mut cuts: Vec<i32> = vec![lo, hi];
     for &(x, y) in up.iter().chain(&dn) {
@@ -6215,6 +6249,43 @@ mod tests {
         assert_eq!(simple, [("EA", Some(1)), ("IA", Some(1)), ("EAB", Some(1)), ("ED", Some(1)), ("EL", Some(0))], "{got:?}");
     }
 
+    /// The pairs of a limited range are those of the same range without its upper limit that keep it: the
+    /// index that limit allows leaves none out, at any widening, for one layer and for two.
+    #[test]
+    fn the_indexed_opposite_pairs_are_all_of_them() {
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % n) as i32
+        };
+        let mut layer = |k: usize| -> Vec<Edge> {
+            let tiles: Vec<Rect> = (0..k)
+                .map(|_| {
+                    let (x, y) = (next(400), next(400));
+                    Rect { x0: x, y0: y, x1: x + 5 + next(60), y1: y + 5 + next(60) }
+                })
+                .collect();
+            Merged::from_tiles(&tiles).edges()
+        };
+        let (a, b) = (layer(40), layer(40));
+        let mut found = 0;
+        for (hi, incl) in [(1, true), (7, false), (30, true), (90, false)] {
+            for ext in [0, 4, 60] {
+                for internal in [false, true] {
+                    for eb in [None, Some(&b[..])] {
+                        let all = Range { ext, ..Range::default() };
+                        let r = Range { hi: Some((hi, incl)), ext, ..Range::default() };
+                        let key = |v: Vec<Pair>| v.into_iter().map(|p| (p.a, p.b, p.lo, p.hi, p.dist)).collect::<Vec<_>>();
+                        let want: Vec<_> = key(opposite_pairs(&a, eb, internal, &all)).into_iter().filter(|p| r.holds(p.4)).collect();
+                        found += want.len();
+                        assert_eq!(key(opposite_pairs(&a, eb, internal, &r)), want, "< {hi} ({incl}), ext {ext}");
+                    }
+                }
+            }
+        }
+        assert!(found > 1000, "{found} pairs looked at");
+    }
+
     /// Rule (sandwich, the deck's three steps): the edges of A facing B within 37 across (OPPOSITE, run >= 100)
     /// are kept as an edge layer; of those, the pairs 32..33 apart across A (INT) are kept; each of those faces
     /// A again 100..140 away, measured through the B between (the reference measures through a shielding shape).
@@ -6258,6 +6329,33 @@ mod tests {
         assert_eq!(case(40, true, 120), 0, "wire too wide");
         assert_eq!(case(32, false, 120), 0, "B on one side only");
         assert_eq!(case(32, true, 150), 0, "A too far beyond");
+    }
+
+    /// Rule: external spacing is measured across space. The end of B lies inside A's foot (a stitch); A's riser
+    /// starts 6 past that end, level with its top. Widened at its ends the two edges face, but the end of B
+    /// faces A's own metal. One unit of the end showing is enough for the pair, and for the widened form the
+    /// whole end then counts.
+    #[test]
+    fn a_line_end_inside_the_other_layer_faces_no_space() {
+        let deck = "LAYER A 1\nLAYER B 2\nE = CONVEX EDGE B ANGLE1 == 90 ANGLE2 == 90 WITH LENGTH < 0.08\n\
+                    LE { EXT E A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.032 }\n\
+                    MA { EXT E A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.032 MEASURE ALL }\n\
+                    AB { EXT A B < 0.04 ABUT < 90 OPPOSITE }\n";
+        let case = |top: i32| {
+            let r = go(deck, &[((1, 0), rect(0, 0, 98, 32)), ((1, 0), rect(66, 32, 98, 149)), ((2, 0), rect(-140, 0, 60, top))]);
+            r.iter().map(|x| (x.1.clone(), x.2)).collect::<Vec<_>>()
+        };
+        assert_eq!(case(32), [(None, 0), (None, 1), (None, 0)], "buried; MEASURE ALL still measures it");
+        assert_eq!(case(33), [(None, 1), (None, 1), (None, 1)], "one unit shows");
+    }
+
+    /// A form the reader does not know is that rule's result, never the end of the run: here the operand is
+    /// missing. The rule after it still runs.
+    #[test]
+    fn a_check_with_no_layer_is_not_run_and_stops_nothing() {
+        let r = go("LAYER A 1\nBAD { EXT < 0.04 OPPOSITE }\nGOOD { INT A < 0.04 }\n", &[((1, 0), rect(0, 0, 100, 30))]);
+        assert!(r[0].1.as_deref().is_some_and(|w| w.starts_with("form not run")), "{:?}", r[0].1);
+        assert_eq!((r[1].1.clone(), r[1].2), (None, 1));
     }
 
     /// Rule (rule-local layers): a layer defined inside a rule check belongs to that rule. Rules that reuse a
