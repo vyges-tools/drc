@@ -5591,12 +5591,13 @@ mod tests {
         assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (true, 1), (true, 0)], "{got:?}");
     }
 
-    /// Rule: an expression nested deeply is computed once per level, not once per way its operand is asked for: 60
-    /// levels finish at once (they did not finish before).
+    /// Rule: an expression nested deeply is computed once per level, not once per way its operand is asked for: 24
+    /// levels finish at once (three ways each, 3^24 steps, before). More would overflow a test thread's stack in a
+    /// debug build.
     #[test]
     fn deep_nesting_is_not_exponential() {
         let mut e = "A".to_string();
-        for k in 0..60 {
+        for k in 0..24 {
             e = format!("({e} {} B)", if k % 2 == 0 { "NOT INTERACT" } else { "OR" });
         }
         let got = go(&format!("LAYER A 1\nLAYER B 2\nR1 {{ {e} }}\n"), &[((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(500, 0, 600, 100))]);
