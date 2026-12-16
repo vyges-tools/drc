@@ -651,6 +651,9 @@ fn deck_compare(args: &[String]) {
     }
 }
 
+/// `deck-check GDS --deck TOP --devices MODEL[,MODEL]...`: instead of the rules, the transistors the deck's DEVICE
+/// statements of those models find and the net of each pin, as a SPICE netlist. Exit 4 when any is not settled.
+///
 /// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
 /// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
@@ -722,6 +725,32 @@ fn deck_check(args: &[String]) {
     // text labels: the top cell's own (TEXT DEPTH PRIMARY)
     let texts = lib.cells.iter().find(|c| c.name == top).map(|c| vyges_drc::deck_eval::texts_of(&c.elements)).unwrap_or_default();
     let per_um = 1e-6 / lib.db_unit;
+    if let Some(m) = opt(args, "--devices") {
+        let models: Vec<String> = m.split(',').map(String::from).collect();
+        let d = vyges_drc::deck_eval::devices(&stmts, &drawn, &texts, per_um, &models);
+        let name = |n: usize| d.labels.get(&n).cloned().unwrap_or_else(|| format!("n{n}"));
+        let ports: Vec<&str> = d.labels.values().map(String::as_str).collect();
+        println!("* devices found by the deck in {top}\n.subckt {top} {}", ports.join(" "));
+        for (i, x) in d.found.iter().enumerate() {
+            // MOS order D G S B where the pins are named so, otherwise the statement's order
+            let of = |p: &str| x.pins.iter().find(|q| q.0.eq_ignore_ascii_case(p)).map(|q| q.1);
+            let nets: Vec<usize> = match (of("D"), of("G"), of("S"), of("B")) {
+                (Some(d), Some(g), Some(s), Some(b)) => vec![d, g, s, b],
+                _ => x.pins.iter().map(|q| q.1).collect(),
+            };
+            let nets: Vec<String> = nets.iter().map(|&n| name(n)).collect();
+            println!("M{i} {} {} $ at {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0);
+        }
+        println!(".ends {top}");
+        for w in &d.left_out {
+            diag!("warning: layer left out of the connectivity: {w}");
+        }
+        for w in &d.unsettled {
+            diag!("error: device not settled: {w}");
+        }
+        diag!("{} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), d.unsettled.len(), d.left_out.len());
+        exit(if d.unsettled.is_empty() { 0 } else { 4 });
+    }
     let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
