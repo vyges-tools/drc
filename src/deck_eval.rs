@@ -72,6 +72,13 @@ pub const FORMS: &[&str] = &[
     "L OR L",
     "OR L L...",
     "COPY L",
+    "PUSH L [LOCATE L] (the layout is flat: the same shapes)",
+    "DFM COPY L [L]... (polygon layers)",
+    "EXTENT",
+    "VERTEX L cmp n [cmp n] (polygons with no hole, no angled edge)",
+    "L WITH WIDTH == n, WITH WIDTH L == n (rectangles, and polygons with no part that wide)",
+    "EXTENTS L CENTERS n (where the square lands on the grid)",
+    "MERGE L BY - n (rectangles)",
     "L INTERACT L",
     "L INTERACT L SINGULAR ALSO",
     "L NOT INTERACT L",
@@ -508,6 +515,8 @@ pub(crate) struct Ctx<'a> {
     /// the definitions of the rule being evaluated, and their values (cleared per rule)
     pub locals: HashMap<String, Vec<Tok>>,
     pub local_memo: HashMap<String, Result<Value, String>>,
+    /// parenthesised expressions computed under the local names in force, by connectivity seen and text
+    pub group_memo: HashMap<(usize, String), Result<Value, String>>,
     /// CONNECT statements in deck order (their words), and how many of them the current evaluation sees:
     /// with DRC INCREMENTAL CONNECT YES those before the statement evaluated, otherwise all
     pub connects: Vec<Vec<String>>,
@@ -644,12 +653,14 @@ impl Ctx<'_> {
         // a deck-level layer is the same for every rule: it never sees a rule's local names, and it sees the
         // connectivity at its own place in the deck
         let locals = std::mem::take(&mut self.locals);
+        let groups = std::mem::take(&mut self.group_memo);
         let conn = self.conn;
         if let Some(&c) = self.def_conn.get(name) {
             self.conn = c;
         }
         let v = self.deck_layer(name);
         self.locals = locals;
+        self.group_memo = groups;
         self.conn = conn;
         v
     }
@@ -1146,10 +1157,26 @@ impl Ctx<'_> {
     }
 
     /// An operand's value as it is (a layer or a parenthesised expression).
+    /// A parenthesised expression, computed once. A form asks for the same operand more than once (for its angled
+    /// shapes, its regions, its polygons); without this, each level of nesting multiplied the work, and a
+    /// definition twenty levels deep did not finish.
+    fn group(&mut self, g: &[Item]) -> Result<Value, String> {
+        let key = (self.conn, format!("{g:?}"));
+        if let Some(v) = self.group_memo.get(&key) {
+            return v.clone();
+        }
+        let v = self.expr(g);
+        // an ACCUMULATE output is also left beside the value: such a group is computed each time
+        if self.last_acc.is_none() {
+            self.group_memo.insert(key, v.clone());
+        }
+        v
+    }
+
     fn value(&mut self, it: &Item) -> Result<Value, String> {
         match it {
             Item::Layer(n) => self.layer(n),
-            Item::Group(g) => self.expr(g),
+            Item::Group(g) => self.group(g),
             _ => Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
         }
     }
@@ -1166,7 +1193,7 @@ impl Ctx<'_> {
     fn poly(&mut self, it: &Item) -> Result<Rc<Merged>, String> {
         let v = match it {
             Item::Layer(n) => self.layer(n)?,
-            Item::Group(g) => self.expr(g)?,
+            Item::Group(g) => self.group(g)?,
             _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
         };
         as_poly(v)
@@ -1186,7 +1213,7 @@ impl Ctx<'_> {
     fn edges(&mut self, it: &Item) -> Result<Rc<Vec<Edge>>, String> {
         let v = match it {
             Item::Layer(n) => self.layer(n)?,
-            Item::Group(g) | Item::Bracket(g) => self.expr(g)?,
+            Item::Group(g) | Item::Bracket(g) => self.group(g)?,
             _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
         };
         match v {
@@ -1400,10 +1427,10 @@ impl Ctx<'_> {
                 return self.expr_forms(&v);
             }
         }
-        // `INSIDE EDGE A B` / `OUTSIDE EDGE A B` (and NOT): the operation written first, the same as `A INSIDE EDGE B`
+        // `INSIDE EDGE A B`, `OUTSIDE EDGE`, `COIN EDGE`, `TOUCH EDGE` (and NOT): the operation written first, the same as `A INSIDE EDGE B`
         if let [Item::Words(w), a @ (Item::Layer(_) | Item::Group(_)), b @ (Item::Layer(_) | Item::Group(_))] = its {
             let k = w.join(" ");
-            if ["INSIDE EDGE", "OUTSIDE EDGE", "NOT INSIDE EDGE", "NOT OUTSIDE EDGE"].contains(&k.as_str()) {
+            if ["INSIDE EDGE", "OUTSIDE EDGE", "COIN EDGE", "TOUCH EDGE"].contains(&k.strip_prefix("NOT ").unwrap_or(&k)) {
                 return self.expr_forms(&[a.clone(), Item::Words(w.clone()), b.clone()]);
             }
         }
@@ -1459,7 +1486,7 @@ impl Ctx<'_> {
         match form.as_str() {
             "L" => match its.first() {
                 Some(Item::Layer(n)) => self.layer(n),
-                Some(Item::Group(g)) => self.expr(g),
+                Some(Item::Group(g)) => self.group(g),
                 _ => Err("empty expression".into()),
             },
             // `NOT a b` is the prefix spelling of `a NOT b` (as `OR a b` is of `a OR b`, `AND a b` of `a AND b`,
@@ -1477,11 +1504,65 @@ impl Ctx<'_> {
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(Merged::from_tiles(&boolean::boolean(&a.tiles, &b.tiles, op)))
             }
-            "COPY L" => match self.value(ops[0])? {
+            // PUSH places the same shapes lower in the cell hierarchy (LOCATE: guided by another layer). The layout is
+            // read flat here, so the shapes are all there is.
+            "COPY L" | "PUSH L" | "PUSH L LOCATE L" => match self.value(ops[0])? {
                 v @ Value::Angled(_) => Ok(v),
                 v => Ok(Value::Poly(as_poly(v)?)),
             },
-            f if f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L") => {
+            // MERGE a BY -d: no public source says what the negative distance does. A deck that derives its
+            // transistors this way gives a distance many times their size, so it does not remove what is narrower: that
+            // would leave none. Rectangles are kept as they are (an interpretation, to be confirmed by a layout
+            // whose devices are known); with any other polygon the form does not run.
+            "MERGE L BY - n" => {
+                let m = self.poly(ops[0])?;
+                let plain = components(&m).iter().all(|g| is_rectangle(&g.iter().map(|&i| m.tiles[i]).collect::<Vec<_>>()));
+                if plain { Ok(Value::Poly(m)) } else { Err(format!("form not run: {form} with a polygon that is not a rectangle")) }
+            }
+            // the polygons with that many corners
+            f if f.strip_prefix("VERTEX L ").is_some_and(|t| t.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { w != "n" } else { w == "n" }))
+                && !nums.is_empty() =>
+            {
+                let cmps: Vec<&str> = f.split(' ').skip(2).step_by(2).collect();
+                if cmps.len() != nums.len() || cmps.iter().any(|c| !["<", "<=", ">", ">=", "=="].contains(c)) {
+                    return Err(format!("form not run: {form}"));
+                }
+                let a = self.poly(ops[0])?;
+                let corners = |ts: &[Rect]| -> Vec<usize> { crate::layout::contour::trace_contours(ts).iter().map(|r| ring_corners(r)).collect() };
+                for g in components(&a) {
+                    if corners(&g.iter().map(|&i| a.tiles[i]).collect::<Vec<_>>()).len() != 1 {
+                        return Err(format!("form not run: {form} on a polygon with a hole"));
+                    }
+                }
+                poly(select(&a, |ts| cmps.iter().zip(&nums).all(|(c, n)| compare(corners(ts)[0] as i64, c, n.round() as i64))))
+            }
+            // a square of side n at the centre of each polygon's bounding box
+            "EXTENTS L CENTERS n" => {
+                let side = (nums[0] * self.per_um).round() as i32;
+                let m = self.poly(ops[0])?;
+                let mut sq = Vec::new();
+                for k in every_polygon(&m) {
+                    let Marker::Shape { rect: b, .. } = k else { continue };
+                    let (x, y) = (b.x0 + b.x1 - side, b.y0 + b.y1 - side);
+                    if side <= 0 || x % 2 != 0 || y % 2 != 0 {
+                        return Err(format!("form not run: {form} with a square off the grid"));
+                    }
+                    sq.push(Rect::new(x / 2, y / 2, x / 2 + side, y / 2 + side));
+                }
+                poly(Merged::from_tiles(&sq))
+            }
+            // the box around everything the layout holds, mapped to a layer or not
+            "EXTENT" => {
+                let b = self.drawn.values().flatten().flatten().fold(None, |b: Option<(i32, i32, i32, i32)>, &(x, y)| {
+                    Some(b.map_or((x, y, x, y), |(x0, y0, x1, y1)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y))))
+                });
+                let r: Vec<Rect> = b.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1, y1)).into_iter().collect();
+                poly(Merged::from_tiles(&r))
+            }
+            // DFM COPY a b ...: the shapes of every layer named, on one layer (an edge layer is refused)
+            f if (f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L"))
+                || (f.starts_with("DFM COPY L") && f.split(' ').skip(2).all(|t| t == "L")) =>
+            {
                 if let Some(v) = self.angled_operands(&ops)? {
                     let all: Vec<Polygon> = v.iter().flat_map(|p| p.iter().cloned()).collect();
                     return ba::boolean_polygons(&all, &[], Op::Or).map(angled_value).map_err(refused);
@@ -2579,7 +2660,22 @@ impl Ctx<'_> {
             // WITH WIDTH (reading D3, mp-signoff-scope): `> w` is the wide PART of the union, an opening by a w
             // square (a strip exactly w wide is not wider); in whole DB units `>= w` is the opening by w - 1. The
             // narrow side is the rest of the union: `<= w` = union NOT (> w), `< w` = union NOT (>= w). Either
-            // operand order; `==` has no reading and does not run.
+            // operand order. `==`: a rectangle is as wide as its short side, under every reading; a polygon that
+            // holds no part w wide holds none; with any other polygon there is no settled reading and it does not run.
+            "L WITH WIDTH == n" | "WITH WIDTH L == n" => {
+                let w = self.um(nums[0]);
+                let a = self.poly(ops[0])?;
+                let wide = wide_part(&a, w - 1);
+                if components(&a).iter().any(|g| {
+                    let ts: Vec<Rect> = g.iter().map(|&i| a.tiles[i]).collect();
+                    !is_rectangle(&ts) && !boolean::boolean(&ts, &wide.tiles, Op::And).is_empty()
+                }) {
+                    return Err(format!("form not run: {form} with a polygon that is not a rectangle and holds a part that wide"));
+                }
+                poly(select(&a, |ts| {
+                    is_rectangle(ts) && bbox_of(ts).is_some_and(|b| i64::from((b.x1 - b.x0).min(b.y1 - b.y0)) == w)
+                }))
+            }
             "L WITH WIDTH > n" | "L WITH WIDTH >= n" | "L WITH WIDTH < n" | "L WITH WIDTH <= n" | "WITH WIDTH L > n"
             | "WITH WIDTH L >= n" | "WITH WIDTH L < n" | "WITH WIDTH L <= n" => {
                 let w = self.um(nums[0]);
@@ -4041,6 +4137,18 @@ fn regions_poly(rs: &[Region]) -> Result<Rc<Merged>, String> {
 }
 
 /// `v cmp lim` for a deck comparison word.
+/// The corners of an outline: the points where it turns (the first may be repeated at the end).
+fn ring_corners(r: &[(i32, i32)]) -> usize {
+    let r = if r.len() > 1 && r.first() == r.last() { &r[..r.len() - 1] } else { r };
+    let n = r.len();
+    (0..n)
+        .filter(|&i| {
+            let (a, b, c) = (r[(i + n - 1) % n], r[i], r[(i + 1) % n]);
+            !((a.0 == b.0 && b.0 == c.0) || (a.1 == b.1 && b.1 == c.1))
+        })
+        .count()
+}
+
 fn compare(v: i64, cmp: &str, lim: i64) -> bool {
     match cmp {
         "<" => v < lim,
@@ -4238,6 +4346,7 @@ fn select(m: &Merged, keep: impl Fn(&[Rect]) -> bool) -> Merged {
 pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun {
     cx.locals = body.iter().filter_map(|t| assignment(t)).map(|(n, rhs)| (n.clone(), rhs.to_vec())).collect();
     cx.local_memo.clear();
+    cx.group_memo.clear();
     let mut markers = Vec::new();
     for toks in body {
         if assignment(toks).is_some() {
@@ -4326,11 +4435,75 @@ pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
     d
 }
 
+/// `CMACRO name args...` at deck level, replaced by the macro's body: each parameter word becomes its argument, so
+/// the layer an argument names for an output is defined there. A name the body defines that is no parameter is
+/// the call's own (`name@k` for the k-th call): two calls do not share it. A call that cannot be expanded stays as
+/// it is, with the reason in the list.
+fn expand_deck_macros(stmts: &[Stmt]) -> (Vec<Stmt>, Vec<String>) {
+    let macros: HashMap<&str, (&[String], &[Vec<Tok>])> = stmts
+        .iter()
+        .filter_map(|st| if let Stmt::Macro { name, params, body, .. } = st { Some((name.as_str(), (&params[..], &body[..]))) } else { None })
+        .collect();
+    let call = |toks: &[Tok]| match (toks.first(), toks.get(1)) {
+        (Some(Tok::Word(c)), Some(Tok::Word(m))) if c.eq_ignore_ascii_case("CMACRO") => Some(m.clone()),
+        _ => None,
+    };
+    let (mut out, mut problems, mut k) = (Vec::new(), Vec::new(), 0);
+    for st in stmts {
+        let Stmt::Plain { toks, at } = st else {
+            out.push(st.clone());
+            continue;
+        };
+        if call(toks).is_none() {
+            out.push(st.clone());
+            continue;
+        }
+        // a body may call another macro: a stack, with a bound that only a macro calling itself reaches
+        let (mut todo, mut steps) = (vec![toks.clone()], 0);
+        while let Some(t) = todo.pop() {
+            let Some(m) = call(&t) else {
+                out.push(Stmt::Plain { toks: t, at: at.clone() });
+                continue;
+            };
+            steps += 1;
+            let args = &t[2..];
+            match macros.get(m.as_str()) {
+                Some((ps, body)) if ps.len() == args.len() && steps <= 1000 => {
+                    k += 1;
+                    let own: Vec<&String> = body.iter().filter_map(|b| assignment(b).map(|a| a.0)).filter(|n| !ps.contains(n)).collect();
+                    for b in body.iter().rev() {
+                        todo.push(
+                            b.iter()
+                                .map(|x| match x {
+                                    Tok::Word(w) => match ps.iter().position(|p| p == w) {
+                                        Some(i) => args[i].clone(),
+                                        None if own.contains(&w) => Tok::Word(format!("{w}@{k}")),
+                                        None => x.clone(),
+                                    },
+                                    _ => x.clone(),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                _ => {
+                    problems.push(format!("{}:{} CMACRO {m} not expanded: no such macro, or another number of arguments", at.0, at.1));
+                    out.push(Stmt::Plain { toks: t, at: at.clone() });
+                }
+            }
+        }
+    }
+    (out, problems)
+}
+
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
+    let (stmts, unexpanded) = expand_deck_macros(stmts);
+    let stmts = &stmts[..];
     let tmap = text_map(stmts);
     let sy = crate::deck::symbols(stmts);
-    let (map, problems) = layer_map(stmts);
+    let (map, mut problems) = layer_map(stmts);
+    problems.extend(unexpanded);
     let defs = definitions(stmts);
     let mut vars = HashMap::new();
     for st in stmts {
@@ -4381,6 +4554,7 @@ pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[St
         memo: HashMap::new(),
         locals: HashMap::new(),
         local_memo: HashMap::new(),
+        group_memo: HashMap::new(),
         connects,
         conn: total,
         def_conn,
@@ -5358,6 +5532,108 @@ mod tests {
         assert!(why("R4").contains("RECTANGLE ENC") && why("R5").contains("DFM SPACE"), "{got:?}");
     }
 
+    /// Rule: a macro called at deck level defines the layer its output argument names; a name its body defines that
+    /// is no parameter belongs to the call, so a second call does not change the first one's layer.
+    #[test]
+    fn a_macro_called_at_deck_level_defines_its_output() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\n\
+                    DMACRO CUTBY POUT PIN PBY {\n TMP = PIN AND PBY\n POUT = PIN NOT TMP\n}\n\
+                    CMACRO CUTBY X A B\nCMACRO CUTBY Y A C\n\
+                    R1 { COPY X }\nR2 { COPY Y }\nR3 { X AND B }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 300, 100)), ((2, 0), rect(100, 0, 200, 100)), ((3, 0), rect(200, 0, 300, 100))];
+        let got = go(deck, &shapes);
+        assert_eq!(got.iter().map(|g| (g.0.as_str(), g.1.is_none(), g.2)).collect::<Vec<_>>(), [("R1", true, 2), ("R2", true, 1), ("R3", true, 0)], "{got:?}");
+    }
+
+    /// Rule: an edge selection written first (`COIN EDGE A B`) is the same as between its operands (`A COIN EDGE B`),
+    /// the edges being A's: here one side of A's 100 x 20 box lies on B.
+    #[test]
+    fn an_edge_selection_written_first() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { COIN EDGE A B }\nR2 { A COIN EDGE B }\nR3 { NOT COIN EDGE A B }\nR4 { A NOT COIN EDGE B }\n\
+                    R5 { (COIN EDGE A B) NOT COIN EDGE (A COIN EDGE B) }\nR6 { TOUCH EDGE A B }\nR7 { A TOUCH EDGE B }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 100, 20)), ((2, 0), rect(0, 20, 100, 60))]);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 1), (true, 1), (true, 3), (true, 3), (true, 0), (true, 1), (true, 1)], "{got:?}");
+    }
+
+    /// Rule: VERTEX keeps the polygons with that many corners, counted on the merged polygon (two boxes that share a
+    /// side are one rectangle); a polygon with a hole does not run.
+    #[test]
+    fn vertex_counts_the_merged_polygons_corners() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { VERTEX A == 4 }\nR2 { VERTEX A == 6 }\nR3 { VERTEX A > 4 <= 8 }\nR4 { VERTEX B == 4 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 20)), ((1, 0), rect(0, 20, 20, 100)), ((1, 0), rect(300, 0, 350, 50)), ((1, 0), rect(350, 0, 400, 50)),
+            ((1, 0), rect(500, 0, 600, 20)), ((1, 0), rect(540, 20, 560, 90)),
+            ((2, 0), rect(0, 0, 100, 10)), ((2, 0), rect(0, 90, 100, 100)), ((2, 0), rect(0, 10, 10, 90)), ((2, 0), rect(90, 10, 100, 90)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 1), (true, 1), (true, 2), (false, 0)], "{got:?}");
+    }
+
+    /// Rule: EXTENTS CENTERS puts a square of the given side at the centre of each polygon's box, for any polygon
+    /// (here an L and a bar); one that cannot be centred on the grid does not run.
+    #[test]
+    fn extents_centers_marks_each_polygons_middle() {
+        let deck = "LAYER A 1\nLAYER M 2\nLAYER B 3\nR1 { EXTENTS A CENTERS 0.01 }\nR2 { (EXTENTS A CENTERS 0.01) NOT M }\n\
+                    R3 { M NOT (EXTENTS A CENTERS 0.01) }\nR4 { EXTENTS B CENTERS 0.01 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 20)), ((1, 0), rect(0, 20, 20, 100)), ((1, 0), rect(300, 0, 400, 50)),
+            ((2, 0), rect(45, 45, 55, 55)), ((2, 0), rect(345, 20, 355, 30)), ((3, 0), rect(0, 0, 101, 100)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (true, 0), (false, 0)], "{got:?}");
+    }
+
+    /// Rule (interpretation): MERGE BY a negative distance keeps rectangles, narrower than the distance or not, and
+    /// does not run on any other polygon.
+    #[test]
+    fn merge_by_a_negative_distance_runs_on_rectangles_only() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { MERGE A BY -1 }\nR2 { (MERGE A BY -1) XOR A }\nR3 { MERGE B BY -1 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 21, 100)), ((1, 0), rect(100, 0, 200, 100)), ((2, 0), rect(0, 0, 100, 100)), ((2, 0), rect(100, 0, 200, 50)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 0), (false, 0)], "{got:?}");
+    }
+
+    /// Rule: an expression nested deeply is computed once per level, not once per way its operand is asked for: 60
+    /// levels finish at once (they did not finish before).
+    #[test]
+    fn deep_nesting_is_not_exponential() {
+        let mut e = "A".to_string();
+        for k in 0..60 {
+            e = format!("({e} {} B)", if k % 2 == 0 { "NOT INTERACT" } else { "OR" });
+        }
+        let got = go(&format!("LAYER A 1\nLAYER B 2\nR1 {{ {e} }}\n"), &[((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(500, 0, 600, 100))]);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2)], "{got:?}");
+    }
+
+    /// Rule: PUSH changes where shapes sit in the hierarchy and not the shapes: on a flat layout it is the layer.
+    #[test]
+    fn push_keeps_the_shapes() {
+        let deck = "LAYER A 1\nLAYER B 2\nP = PUSH A\nQ = PUSH A LOCATE B\nR1 { P XOR A }\nR2 { Q XOR A }\nR3 { COPY Q }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 100, 20)), ((2, 0), rect(0, 0, 10, 10))]);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 0), (true, 0), (true, 1)], "{got:?}");
+    }
+
+    /// Rule: DFM COPY puts the shapes of all its layers on one layer; EXTENT is the box of the whole layout, a layer
+    /// the deck does not name included.
+    #[test]
+    fn dfm_copy_of_layers_and_the_extent() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\n\
+                    R1 { DFM COPY A B }\nR2 { C INTERACT (DFM COPY A B) }\nR3 { C NOT INTERACT (DFM COPY A B) }\n\
+                    R4 { EXTENT }\nE = EXTENT\nR5 { C NOT INSIDE E }\nR6 { E NOT INTERACT C }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(500, 0, 600, 100)), ((3, 0), rect(50, 50, 80, 80)),
+            ((3, 0), rect(550, 50, 580, 80)), ((3, 0), rect(300, 0, 400, 100)), ((77, 0), rect(5000, 5000, 5100, 5100)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!(
+            got.iter().map(|g| (g.0.as_str(), g.1.is_none(), g.2)).collect::<Vec<_>>(),
+            [("R1", true, 2), ("R2", true, 2), ("R3", true, 1), ("R4", true, 1), ("R5", true, 0), ("R6", true, 0)],
+            "{got:?}"
+        );
+    }
+
     /// Rule (POLYres_W_1 `(DFM PROPERTY Y1 L1 W1 OVERLAP ABUT ALSO [SQUARES = LENGTH(L1)/LENGTH(W1)] < 1) NOT INSIDE
     /// NODRC`): DFM PROPERTY's output is polygons of its first layer carrying the computed properties, so with
     /// that layer empty there is none whatever the property; with a polygon it stays not run (question 17).
@@ -6018,7 +6294,7 @@ mod tests {
     fn with_width_keeps_the_wide_or_narrow_part() {
         let deck = "LAYER A 1\nLAYER B 2\nG { A WITH WIDTH > 0.04 }\nGE { A WITH WIDTH >= 0.04 }\n\
                     LT { A WITH WIDTH < 0.041 }\nLE { A WITH WIDTH <= 0.041 }\nALL { A WITH WIDTH <= 0.1 }\n\
-                    NONE { A WITH WIDTH > 0.1 }\nPRE { WITH WIDTH A >= 0.04 }\nEQ { A WITH WIDTH == 0.04 }\n\
+                    NONE { A WITH WIDTH > 0.1 }\nPRE { WITH WIDTH A >= 0.04 }\nEQ { A WITH WIDTH == 0.04 }\nEQB { B WITH WIDTH == 0.04 }\nEQN { B WITH WIDTH == 0.2 }\n\
                     PART { AREA (B WITH WIDTH > 0.05) < 0.0101 }\nARM { B WITH WIDTH < 0.05 }\n\
                     ARMA { AREA (B WITH WIDTH < 0.05) < 0.0081 }\n";
         let shapes = vec![
@@ -6041,7 +6317,9 @@ mod tests {
                 ("ALL", Some(3)),
                 ("NONE", Some(0)),
                 ("PRE", Some(3)),
-                ("EQ", None),
+                ("EQ", Some(1)),
+                ("EQB", None),
+                ("EQN", Some(0)),
                 ("PART", Some(1)),
                 ("ARM", Some(1)),
                 ("ARMA", Some(1)),
