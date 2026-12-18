@@ -713,9 +713,10 @@ fn deck_check(args: &[String]) {
     for p in problems.iter().take(10) {
         diag!("deck problem: {p}");
     }
-    if let Some(first) = un.inactive_script_problems.first() {
-        diag!("note: {} script command(s) the reader does not have are in rule text the options leave out for this run, so nothing they give is read (first: {first})",
-              un.inactive_script_problems.len());
+    // each set-aside command on its own line, with where it is and what leaves it out, so a reader of the
+    // log can judge whether it matters (an option turned on later makes it a deck problem)
+    for p in &un.inactive_script_problems {
+        diag!("note: not read in this run (its rule text is switched off): {p}");
     }
     for f in &un.scripts {
         diag!("note: deck script read by running it (Tcl): {f}");
@@ -868,6 +869,9 @@ fn deck_scan(args: &[String]) {
     }
     if !un.inactive_script_problems.is_empty() {
         println!("script commands in rule text the options leave out (not read): {}", un.inactive_script_problems.len());
+        for p in &un.inactive_script_problems {
+            println!("  {p}");
+        }
     }
     if !by_options.is_empty() {
         println!("uses of names defined only on lines the options leave out: {}", by_options.len());
