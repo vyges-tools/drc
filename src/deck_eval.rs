@@ -4630,6 +4630,11 @@ pub struct Devices {
     pub found: Vec<Device>,
     /// The label of each net that carries one (`ATTACH textlayer layer`).
     pub labels: BTreeMap<usize, String>,
+    /// Every label on each net that carries any: for a check that labels many pins per net (each placed cell's
+    /// pins named `instance/pin`), where more than one label on a net is the design and not a short.
+    pub named: BTreeMap<usize, BTreeSet<String>>,
+    /// The label conflicts (two labels on a net, a label on two nets), also in `unsettled`.
+    pub label_conflicts: Vec<String>,
     /// Seed shapes whose pins are not settled, and statements that did not evaluate: none may be left for a
     /// netlist to be complete.
     pub unsettled: Vec<String>,
@@ -4837,15 +4842,17 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
     let mut seen: BTreeMap<&String, usize> = BTreeMap::new();
     for (n, ts) in &named {
         if ts.len() > 1 {
-            out.unsettled.push(format!("one net labelled {}: a short", ts.iter().cloned().collect::<Vec<_>>().join(" and ")));
+            out.label_conflicts.push(format!("one net labelled {}: a short", ts.iter().cloned().collect::<Vec<_>>().join(" and ")));
         }
         for t in ts {
             if seen.insert(t, *n).is_some() {
-                out.unsettled.push(format!("label {t} on two nets: an open, or joined outside this cell"));
+                out.label_conflicts.push(format!("label {t} on two nets: an open, or joined outside this cell"));
             }
         }
     }
+    out.unsettled.extend(out.label_conflicts.iter().cloned());
     out.labels = named.iter().filter_map(|(n, ts)| Some((*n, ts.iter().next()?.clone()))).collect();
+    out.named = named;
     for d in &rules {
         let seed = match cx.layer(&d.seed).and_then(as_poly) {
             Ok(m) => m,
@@ -6092,6 +6099,13 @@ mod tests {
         assert!(d.unsettled.is_empty(), "{d:?}");
         let d = devices(&st, &drawn, &on(&[(105, 160, "X"), (440, 50, "Y")]), 1000.0, &["nx".to_string()]);
         assert!(d.unsettled.len() == 1 && d.unsettled[0].contains("a short"), "{d:?}");
+        // every label of the net is kept, and the conflict is also given apart, for a check that labels many pins
+        let n = d.found[0].pins[0].1;
+        assert_eq!(d.named.get(&n).map(|s| s.iter().map(String::as_str).collect::<Vec<_>>()), Some(vec!["X", "Y"]), "{d:?}");
+        assert_eq!(d.label_conflicts, d.unsettled, "{d:?}");
+        // no device model asked for: the connectivity and its labels alone
+        let d = devices(&st, &drawn, &on(&[(105, 160, "X"), (440, 50, "Y")]), 1000.0, &[]);
+        assert!(d.found.is_empty() && d.named.values().any(|s| s.len() == 2), "{d:?}");
         // CONNECT a b joins shapes sharing a length of side, not a corner: the gate and the poly beside it
         let side = "LAYER A 1\nLAYER B 2\nLAYER S 3\nCONNECT A B\nDEVICE D(d) S A(P) B(Q)\n";
         std::fs::write(dir.join("a.cal"), side).unwrap();

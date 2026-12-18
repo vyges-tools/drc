@@ -662,6 +662,9 @@ fn deck_compare(args: &[String]) {
 /// transistors the deck's DEVICE statements of those models find and the net of each pin, as a SPICE netlist.
 /// `--measure` names the deck's measurement statements (`NAME = DFM PROPERTY ...`); each transistor carries their
 /// properties, from the measured polygon under it, as netlist parameters. Exit 4 when any is not settled.
+/// `--nets`: also every label on each labelled net, one `* net NAME label...` line per net, for a check that labels
+/// many pins per net (`--devices none` gives the connectivity alone); several labels on a net are then not a short,
+/// and the exit status counts only what else is not settled.
 ///
 /// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
@@ -740,7 +743,8 @@ fn deck_check(args: &[String]) {
     let texts = lib.cells.iter().find(|c| c.name == top).map(|c| vyges_drc::deck_eval::texts_of(&c.elements)).unwrap_or_default();
     let per_um = 1e-6 / lib.db_unit;
     if let Some(m) = opt(args, "--devices") {
-        let models: Vec<String> = m.split(',').map(String::from).collect();
+        let models: Vec<String> = if m.eq_ignore_ascii_case("none") { Vec::new() } else { m.split(',').map(String::from).collect() };
+        let all_labels = args.iter().any(|a| a == "--nets");
         // --measure a,b: the deck's measurement statements (DFM PROPERTY) whose values each device carries
         let measures: Vec<String> = opt(args, "--measure").map(|m| m.split(',').map(String::from).collect()).unwrap_or_default();
         let d = vyges_drc::deck_eval::devices_measured(&stmts, &drawn, &texts, per_um, &models, &measures);
@@ -759,15 +763,22 @@ fn deck_check(args: &[String]) {
             let props: String = x.props.iter().map(|(k, v)| format!(" {k}={:e}", format!("{v:.5e}").parse::<f64>().unwrap_or(*v))).collect();
             println!("M{i} {} {}{props} $ at {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0);
         }
+        if all_labels {
+            for (n, ts) in &d.named {
+                println!("* net {} {}", name(*n), ts.iter().cloned().collect::<Vec<_>>().join(" "));
+            }
+        }
         println!(".ends {top}");
         for w in &d.left_out {
             diag!("warning: layer left out of the connectivity: {w}");
         }
-        for w in &d.unsettled {
+        // with --nets, several labels on a net are the point of the check: not counted as unsettled
+        let unsettled: Vec<&String> = d.unsettled.iter().filter(|w| !(all_labels && d.label_conflicts.contains(w))).collect();
+        for w in &unsettled {
             diag!("error: device not settled: {w}");
         }
-        diag!("{} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), d.unsettled.len(), d.left_out.len());
-        exit(if d.unsettled.is_empty() { 0 } else { 4 });
+        diag!("{} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
+        exit(if unsettled.is_empty() { 0 } else { 4 });
     }
     let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
     for p in mp.iter().take(10) {
