@@ -21,9 +21,16 @@ fn diag_line(msg: String) {
         Some((h, rest)) => (h.to_string(), Some(rest.to_string())),
         None => (msg, None),
     };
-    let warn = head.starts_with("warning: ");
-    let text = head.strip_prefix("error: ").or_else(|| head.strip_prefix("warning: ")).unwrap_or(&head).to_string();
-    let (severity, code) = if warn { (vyges_events::Severity::Warn, "DRC-WARNING") } else { (vyges_events::Severity::Error, "DRC-ERROR") };
+    let (warn, note) = (head.starts_with("warning: "), head.starts_with("note: "));
+    let text = ["error: ", "warning: ", "note: "].iter().find_map(|p| head.strip_prefix(p)).unwrap_or(&head).to_string();
+    // `note: ` is a fact about the run, not a fault (an info event); anything else unprefixed is an error
+    let (severity, code) = if note {
+        (vyges_events::Severity::Info, "DRC-NOTE")
+    } else if warn {
+        (vyges_events::Severity::Warn, "DRC-WARNING")
+    } else {
+        (vyges_events::Severity::Error, "DRC-ERROR")
+    };
     vyges_events::emit(&vyges_events::Event::new("vyges-drc", severity, text).with_code(code));
     if let Some(h) = help {
         eprintln!("{h}");
@@ -706,8 +713,12 @@ fn deck_check(args: &[String]) {
     for p in problems.iter().take(10) {
         diag!("deck problem: {p}");
     }
+    if let Some(first) = un.inactive_script_problems.first() {
+        diag!("note: {} script command(s) the reader does not have are in rule text the options leave out for this run, so nothing they give is read (first: {first})",
+              un.inactive_script_problems.len());
+    }
     for f in &un.scripts {
-        diag!("deck script read by running it (Tcl): {f}");
+        diag!("note: deck script read by running it (Tcl): {f}");
     }
     let lib = Library::load_any(gds).unwrap_or_else(|e| {
         diag!("error: {gds}: {e}");
@@ -854,6 +865,9 @@ fn deck_scan(args: &[String]) {
     }
     for f in &un.scripts {
         println!("script file (read by running it): {f}");
+    }
+    if !un.inactive_script_problems.is_empty() {
+        println!("script commands in rule text the options leave out (not read): {}", un.inactive_script_problems.len());
     }
     if !by_options.is_empty() {
         println!("uses of names defined only on lines the options leave out: {}", by_options.len());
