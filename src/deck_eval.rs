@@ -57,7 +57,7 @@ use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
 use crate::drc::bbox_edge;
 use crate::layout::boolean::{self, Op};
 use crate::layout::boolean_any::{self as ba, Polygon};
-use crate::layout::edges::{edges_and, edges_not, Axis, Edge};
+use crate::layout::edges::{edges_and, edges_not, Axis, Edge, EdgeCover};
 use crate::layout::geom::Rect;
 use crate::layout::index::RegionIndex;
 use crate::mask_rules::{
@@ -3235,8 +3235,9 @@ impl Ctx<'_> {
                     return Ok(edges_value(kept));
                 }
                 let (a, be) = (self.edges(ops[0])?, self.edges(ops[1])?);
-                let kept: Vec<Edge> =
-                    a.iter().filter(|e| edges_and(std::slice::from_ref(*e), &be).is_empty() != want).copied().collect();
+                // B's cover built once (per edge of A it was quadratic: hours on a block)
+                let cov = EdgeCover::new(&be);
+                let kept: Vec<Edge> = a.iter().filter(|e| cov.and(e).is_empty() != want).copied().collect();
                 Ok(Value::Edges(Rc::new(kept)))
             }
             // OR EDGE: the edges of either layer; where both hold an edge, it is taken once (A's)
@@ -3253,15 +3254,18 @@ impl Ctx<'_> {
                 let same = form.contains("INSIDE");
                 let neg = form.starts_with("L NOT");
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
-                let out: Vec<Edge> = a
-                    .iter()
-                    .flat_map(|e| {
-                        let (dx, dy) = e.dir();
-                        let want = if same { (dx, dy) } else { (-dx, -dy) };
+                // B's edges by direction, each direction's cover built once, not per edge of A
+                let mut covers: std::collections::HashMap<(i32, i32), EdgeCover> = std::collections::HashMap::new();
+                let mut out: Vec<Edge> = Vec::new();
+                for e in a.iter() {
+                    let (dx, dy) = e.dir();
+                    let want = if same { (dx, dy) } else { (-dx, -dy) };
+                    let cov = covers.entry(want).or_insert_with(|| {
                         let side: Vec<Edge> = b.iter().filter(|f| f.dir() == want).copied().collect();
-                        if neg { edges_not(std::slice::from_ref(e), &side) } else { edges_and(std::slice::from_ref(e), &side) }
-                    })
-                    .collect();
+                        EdgeCover::new(&side)
+                    });
+                    out.extend(if neg { cov.not(e) } else { cov.and(e) });
+                }
                 Ok(Value::Edges(Rc::new(out)))
             }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
