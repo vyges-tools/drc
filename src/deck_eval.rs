@@ -4704,14 +4704,20 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String]) -> Devices {
             let mut pins: Vec<(String, usize)> = Vec::new();
             let mut why = None;
             for (k, (layer, pin)) in d.pins.iter().enumerate() {
-                let Some((_, polys, net, _)) = nets.layers.get(layer) else {
+                let Some((m, polys, net, of)) = nets.layers.get(layer) else {
                     why = Some(format!("pin {pin} on a layer not in the connectivity"));
                     break;
                 };
-                let mut on: Vec<(Rect, usize)> = (0..polys.len())
-                    .filter(|&j| polys[j].iter().any(|t| ts.iter().any(|u| meet(t, u))))
-                    .map(|j| (bbox_of(&polys[j]).expect("a polygon has a tile"), net[j]))
+                // The polygons with a tile that meets the device, ascending, as a scan of every polygon gives them: the
+                // layer's tile index asked one unit wider (it answers overlap with area only), then the closed test.
+                // A scan of every polygon per device took hours on a block of 10^5 devices.
+                let hit: std::collections::BTreeSet<usize> = ts
+                    .iter()
+                    .flat_map(|u| m.idx.overlaps(&grown(u, 1)).into_iter().filter(move |&i| meet(&m.tiles[i as usize], u)))
+                    .map(|i| of[i as usize])
                     .collect();
+                let mut on: Vec<(Rect, usize)> =
+                    hit.into_iter().map(|j| (bbox_of(&polys[j]).expect("a polygon has a tile"), net[j])).collect();
                 on.sort_by_key(|(b, _)| (b.x0, b.y0));
                 let same: Vec<usize> = (0..d.pins.len()).filter(|&j| d.pins[j].0 == *layer).collect();
                 let nth = same.iter().position(|&j| j == k).expect("the pin itself");
