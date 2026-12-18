@@ -4511,6 +4511,120 @@ pub fn compare_counts(theirs: &vyges_loom::deck_results::Results, ours_tsv: &str
     rows
 }
 
+/// A waiver: the results of `rule` (`*`: every rule) that touch `rect` (DB units) are set aside after the
+/// check. `line` is its line in the waiver file, for the report of waivers that matched nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiver {
+    pub rule: String,
+    pub rect: Rect,
+    pub line: usize,
+}
+
+/// Read a waiver file: one `RULE X0 Y0 X1 Y1` per line, corners in microns in any order, `#` comments and blank
+/// lines ignored. Any other line is an error naming its line; nothing is skipped.
+pub fn parse_waivers(text: &str, per_um: f64) -> Result<Vec<Waiver>, String> {
+    let mut out = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let l = raw.split('#').next().unwrap_or("").trim();
+        if l.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let nums: Vec<f64> = f.iter().skip(1).filter_map(|s| s.parse().ok()).collect();
+        if f.len() != 5 || nums.len() != 4 || nums.iter().any(|v| !v.is_finite()) {
+            return Err(format!("line {}: expected RULE X0 Y0 X1 Y1 (microns), got `{l}`", n + 1));
+        }
+        let d = |v: f64| (v * per_um).round() as i32;
+        let (xa, ya, xb, yb) = (d(nums[0]), d(nums[1]), d(nums[2]), d(nums[3]));
+        out.push(Waiver { rule: f[0].to_string(), rect: Rect { x0: xa.min(xb), y0: ya.min(yb), x1: xa.max(xb), y1: ya.max(yb) }, line: n + 1 });
+    }
+    Ok(out)
+}
+
+/// The box around a result, DB units.
+pub fn marker_box(m: &Marker) -> Rect {
+    let span = |xs: &[i32], ys: &[i32]| Rect {
+        x0: *xs.iter().min().expect("a marker has points"),
+        y0: *ys.iter().min().expect("a marker has points"),
+        x1: *xs.iter().max().expect("a marker has points"),
+        y1: *ys.iter().max().expect("a marker has points"),
+    };
+    match m {
+        Marker::Edges { a, b, .. } => span(&[a[0], a[2], b[0], b[2]], &[a[1], a[3], b[1], b[3]]),
+        Marker::Cycle { boxes } => {
+            let xs: Vec<i32> = boxes.iter().flat_map(|r| [r.x0, r.x1]).collect();
+            let ys: Vec<i32> = boxes.iter().flat_map(|r| [r.y0, r.y1]).collect();
+            span(&xs, &ys)
+        }
+        Marker::Window { rect, .. } | Marker::Shape { rect, .. } => *rect,
+    }
+}
+
+/// What the waivers set aside: per rule run (same order), its waived results; and the waivers that matched no
+/// result (by index), which are reported so a stale waiver is seen.
+#[derive(Debug, Default)]
+pub struct Waived {
+    pub per_rule: Vec<Vec<Marker>>,
+    pub unused: Vec<usize>,
+}
+
+/// Apply waivers AFTER the check: a result of a rule that ran is set aside whole when its box touches (edges
+/// included) the region of a waiver for that rule or for `*`. The geometry is never cut: removing the waived
+/// region before checking would make new edges and change what the rule finds next to it. A rule that did not
+/// run keeps its NOT RUN; a waiver never turns it into a result.
+pub fn apply_waivers(runs: &mut [RuleRun], w: &[Waiver]) -> Waived {
+    let touches = |a: &Rect, b: &Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+    let mut used = vec![false; w.len()];
+    let mut per_rule = Vec::with_capacity(runs.len());
+    for r in runs.iter_mut() {
+        let mut waived = Vec::new();
+        if r.not_run.is_none() {
+            let mine: Vec<usize> = (0..w.len()).filter(|&i| w[i].rule == "*" || w[i].rule == r.name).collect();
+            let mut kept = Vec::with_capacity(r.markers.len());
+            for m in r.markers.drain(..) {
+                let b = marker_box(&m);
+                let hit: Vec<usize> = mine.iter().copied().filter(|&i| touches(&b, &w[i].rect)).collect();
+                if hit.is_empty() {
+                    kept.push(m);
+                } else {
+                    for i in hit {
+                        used[i] = true;
+                    }
+                    waived.push(m);
+                }
+            }
+            r.markers = kept;
+        }
+        per_rule.push(waived);
+    }
+    Waived { per_rule, unused: (0..w.len()).filter(|&i| !used[i]).collect() }
+}
+
+/// One result as a tab-separated line: rule, `kept` or `waived`, what was measured, its box in microns, and the
+/// measured value in microns (distance, length), square microns (area) or as a fraction (density). `region` and
+/// `cycle` results carry no value (`-`).
+pub fn marker_line(rule: &str, m: &Marker, waived: bool, per_um: f64) -> String {
+    let b = marker_box(m);
+    // six decimals, trailing zeros dropped: the DB unit is 1e-6 um at the finest, and a scale such as
+    // 1e-6 / 1e-9 is not exactly 1000 in binary, which would otherwise print as 1.0000000000000002
+    let fmt = |v: f64| {
+        let t = format!("{v:.6}");
+        let t = t.trim_end_matches('0').trim_end_matches('.');
+        if t == "-0" { "0".to_string() } else { t.to_string() }
+    };
+    let um = |v: i64| fmt(v as f64 / per_um);
+    let (kind, value) = match m {
+        Marker::Edges { a, b, value } if a == b => ("length", um(*value)),
+        Marker::Edges { value, .. } => ("distance", um(*value)),
+        Marker::Shape { value: 0, .. } => ("region", "-".to_string()),
+        Marker::Shape { value, .. } => ("area", fmt(*value as f64 / (per_um * per_um))),
+        Marker::Window { ppm, .. } => ("density", fmt(*ppm as f64 / 1e6)),
+        Marker::Cycle { .. } => ("cycle", "-".to_string()),
+    };
+    let st = if waived { "waived" } else { "kept" };
+    format!("{rule}\t{st}\t{kind}\t{}\t{}\t{}\t{}\t{value}", um(b.x0 as i64), um(b.y0 as i64), um(b.x1 as i64), um(b.y1 as i64))
+}
+
 /// The drawn polygons of a flattened cell by (layer, datatype): boundaries, and paths as their outlines.
 pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
     use crate::layout::gds::Element;
@@ -7283,6 +7397,68 @@ mod tests {
         let v: Vec<(&str, &str)> = rows.iter().map(|r| (r.name.as_str(), r.verdict)).collect();
         assert_eq!(v, [("A", "agree"), ("B", "differ"), ("C", "not-run"), ("D", "agree"), ("O", "only-ours"), ("T", "only-theirs")]);
         assert_eq!((rows[2].theirs, rows[2].ours), (Some(2), None), "a rule we did not run keeps their count");
+    }
+
+    /// Rule: a waiver file is one `RULE X0 Y0 X1 Y1` per line in microns, corners in any order; comments and
+    /// blank lines are ignored; any other line is an error naming its line, never skipped.
+    #[test]
+    fn waiver_file_lines() {
+        let w = parse_waivers("# header\n\nM1.S.1 2 3 0.5 1.25  # sram edge\n* 0 0 1 1\n", 1000.0).unwrap();
+        assert_eq!(w[0], Waiver { rule: "M1.S.1".into(), rect: Rect { x0: 500, y0: 1250, x1: 2000, y1: 3000 }, line: 3 });
+        assert_eq!((w[1].rule.as_str(), w[1].line), ("*", 4));
+        for bad in ["R 1 2 3\n", "R 1 2 3 x\n", "R 1 2 3 4 5\n", "R 1 2 3 inf\n"] {
+            let e = parse_waivers(&format!("# c\n{bad}"), 1000.0).unwrap_err();
+            assert!(e.starts_with("line 2:"), "{bad:?} -> {e}");
+        }
+    }
+
+    /// Rule (waivers are applied after the check): a result whose box touches a waiver's region, edges
+    /// included, is set aside WHOLE (it is not clipped), for the named rule or `*` only; results elsewhere and
+    /// other rules' results stay; a NOT RUN rule stays NOT RUN with nothing waived; a waiver that matched nothing
+    /// is reported.
+    #[test]
+    fn waivers_set_results_aside_after_the_check() {
+        let sh = |x0, y0, x1, y1| Marker::Shape { rect: Rect { x0, y0, x1, y1 }, value: 4 };
+        let mut runs = vec![
+            RuleRun { name: "A".into(), not_run: None, markers: vec![sh(0, 0, 10, 10), sh(95, 95, 200, 200), sh(300, 300, 310, 310)] },
+            RuleRun { name: "B".into(), not_run: None, markers: vec![sh(0, 0, 10, 10)] },
+            RuleRun { name: "C".into(), not_run: Some("form not run: X".into()), markers: vec![] },
+            RuleRun { name: "D".into(), not_run: None, markers: vec![sh(500, 500, 510, 510)] },
+        ];
+        let w = [
+            Waiver { rule: "A".into(), rect: Rect { x0: 100, y0: 100, x1: 150, y1: 150 }, line: 1 },
+            Waiver { rule: "A".into(), rect: Rect { x0: 10, y0: 10, x1: 20, y1: 20 }, line: 2 },
+            Waiver { rule: "*".into(), rect: Rect { x0: 505, y0: 505, x1: 600, y1: 600 }, line: 3 },
+            Waiver { rule: "C".into(), rect: Rect { x0: 0, y0: 0, x1: 1000, y1: 1000 }, line: 4 },
+            Waiver { rule: "A".into(), rect: Rect { x0: 900, y0: 900, x1: 901, y1: 901 }, line: 5 },
+        ];
+        let got = apply_waivers(&mut runs, &w);
+        let n = |r: &RuleRun| r.markers.len();
+        assert_eq!(runs.iter().map(n).collect::<Vec<_>>(), [1, 1, 0, 0], "A keeps only the far result; B untouched");
+        assert_eq!(got.per_rule.iter().map(Vec::len).collect::<Vec<_>>(), [2, 0, 0, 1]);
+        assert_eq!(got.per_rule[0][1], sh(95, 95, 200, 200), "a result partly inside is waived whole, not clipped");
+        assert_eq!(runs[2].not_run.as_deref(), Some("form not run: X"));
+        assert_eq!(got.unused, [3, 4], "the waiver of a NOT RUN rule and the one far away matched nothing");
+    }
+
+    /// Rule: each result is written with what it measured and the value in microns: an edge pair is a distance,
+    /// a lone edge a length, a measured polygon an area (square microns), a window a density fraction; a region
+    /// with no measured value and an odd cycle carry `-`.
+    #[test]
+    fn result_lines_carry_the_measured_value() {
+        let e = Marker::Edges { a: [0, 0, 100, 0], b: [0, 40, 100, 40], value: 40 };
+        assert_eq!(marker_line("S", &e, false, 1000.0), "S\tkept\tdistance\t0\t0\t0.1\t0.04\t0.04");
+        let l = Marker::Edges { a: [0, 0, 250, 0], b: [0, 0, 250, 0], value: 250 };
+        assert_eq!(marker_line("L", &l, true, 1000.0), "L\twaived\tlength\t0\t0\t0.25\t0\t0.25");
+        let s = Marker::Shape { rect: Rect { x0: 0, y0: 0, x1: 2000, y1: 1000 }, value: 2_000_000 };
+        assert!(marker_line("A", &s, false, 1000.0).ends_with("\tarea\t0\t0\t2\t1\t2"));
+        let r = Marker::Shape { rect: Rect { x0: 0, y0: 0, x1: 1, y1: 1 }, value: 0 };
+        assert!(marker_line("R", &r, false, 1000.0).ends_with("\tregion\t0\t0\t0.001\t0.001\t-"));
+        let d = Marker::Window { rect: Rect { x0: 0, y0: 0, x1: 1000, y1: 1000 }, ppm: 250_000 };
+        assert!(marker_line("D", &d, false, 1000.0).ends_with("\tdensity\t0\t0\t1\t1\t0.25"));
+        // a scale that is not exact in binary (1e-6 / 1e-9) prints as the decimal it stands for
+        let per_um = 1e-6 / 1e-9;
+        assert_eq!(marker_line("S", &e, false, per_um), "S\tkept\tdistance\t0\t0\t0.1\t0.04\t0.04");
     }
 
     /// Rule (robustness): a layer with an angled polygon is not read as rectilinear; a rule reading it in a form

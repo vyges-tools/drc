@@ -666,10 +666,14 @@ fn deck_compare(args: &[String]) {
 /// many pins per net (`--devices none` gives the connectivity alone); several labels on a net are then not a short,
 /// and the exit status counts only what else is not settled.
 ///
-/// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
+/// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE] [--waive FILE] [--markers FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
 /// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
 /// rule asked for ran, 4 when any did not.
+/// `--waive FILE` (`RULE X0 Y0 X1 Y1` in microns per line, `*` for every rule): after the check, a result that
+/// touches a waiver's region is set aside whole; the count column is then what is left and a fourth column
+/// `waived N` says how many were set aside. A waiver that matched nothing is a warning. `--markers FILE` writes
+/// every result, kept and waived, with what it measured and the value in microns (see `marker_line`).
 fn deck_check(args: &[String]) {
     let Some(gds) = args.get(1).filter(|a| !a.starts_with('-')) else {
         diag!("error: `deck-check` needs a GDS path");
@@ -781,13 +785,52 @@ fn deck_check(args: &[String]) {
         diag!("note: {} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
         exit(if unsettled.is_empty() { 0 } else { 4 });
     }
-    let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
+    let (mut runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
     }
+    // waivers are applied after the check, to whole results; the geometry is never cut
+    let waived = match opt(args, "--waive") {
+        Some(f) => {
+            let t = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+                diag!("error: {f}: {e}");
+                exit(1);
+            });
+            let w = vyges_drc::deck_eval::parse_waivers(&t, per_um).unwrap_or_else(|e| {
+                diag!("error: {f}: {e}");
+                exit(2);
+            });
+            let got = vyges_drc::deck_eval::apply_waivers(&mut runs, &w);
+            for &i in &got.unused {
+                diag!("warning: {f}: line {}: waiver for {} matched no result", w[i].line, w[i].rule);
+            }
+            let n: usize = got.per_rule.iter().map(Vec::len).sum();
+            diag!("note: {n} result(s) waived by {} waiver(s), {} of which matched nothing", w.len(), got.unused.len());
+            got.per_rule
+        }
+        None => vec![Vec::new(); runs.len()],
+    };
+    if let Some(f) = opt(args, "--markers") {
+        let mut s = String::from("# rule\tstatus\tmeasured\tx0_um\ty0_um\tx1_um\ty1_um\tvalue\n");
+        for (r, w) in runs.iter().zip(&waived) {
+            for m in &r.markers {
+                s += &vyges_drc::deck_eval::marker_line(&r.name, m, false, per_um);
+                s.push('\n');
+            }
+            for m in w {
+                s += &vyges_drc::deck_eval::marker_line(&r.name, m, true, per_um);
+                s.push('\n');
+            }
+        }
+        if let Err(e) = std::fs::write(&f, s) {
+            diag!("error: {f}: {e}");
+            exit(1);
+        }
+    }
     let mut not_run = 0;
-    for r in &runs {
+    for (r, w) in runs.iter().zip(&waived) {
         match &r.not_run {
+            None if !w.is_empty() => println!("{}\tran\t{}\twaived {}", r.name, r.markers.len(), w.len()),
             None => println!("{}\tran\t{}", r.name, r.markers.len()),
             Some(why) => {
                 not_run += 1;
