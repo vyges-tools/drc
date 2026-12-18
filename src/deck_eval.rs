@@ -781,7 +781,11 @@ impl Ctx<'_> {
                 if !layers.iter().any(|x| x == l) {
                     return Err(format!("form not run: {form} reading {l}, not a listed layer"));
                 }
-                Ok(st.get(l).map_or(0.0, |x| if f == "AREA" { x.0 } else { x.1 }))
+                match f {
+                    "AREA" => Ok(st.get(l).map_or(0.0, |x| x.0)),
+                    "PERIMETER" => Ok(st.get(l).map_or(0.0, |x| x.1)),
+                    _ => Err(format!("form not run: {form} reading {f}({l})")),
+                }
             };
             let mut v = match &expr {
                 Some(e) => ratio_expr(e, &get).map_err(|w| format!("form not run: {form} ({w})"))?,
@@ -4340,8 +4344,8 @@ fn first_measured(e: &[Item]) -> Option<String> {
     None
 }
 
-/// A NET AREA RATIO expression: numbers, AREA(l), PERIMETER(l), + - * /, unary - and ! (1 for zero, else 0),
-/// parentheses; usual precedence.
+/// A NET AREA RATIO or DFM PROPERTY expression: numbers, AREA(l), PERIMETER(l), LENGTH(l), COUNT(l), + - * /,
+/// unary - and ! (1 for zero, else 0), parentheses; usual precedence. `get` refuses a function its form has not.
 fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
     fn sum(e: &[Item], i: &mut usize, get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
         let mut v = prod(e, i, get)?;
@@ -4390,7 +4394,7 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
                 }
                 Ok(v)
             }
-            Some(Item::Words(w)) if w.len() == 1 && (w[0] == "AREA" || w[0] == "PERIMETER") => {
+            Some(Item::Words(w)) if w.len() == 1 && ["AREA", "PERIMETER", "LENGTH", "COUNT"].contains(&w[0].as_str()) => {
                 let f = w[0].clone();
                 match e.get(*i + 1) {
                     Some(Item::Group(g)) if g.len() == 1 => {
@@ -4610,15 +4614,18 @@ fn device_rule(toks: &[Tok]) -> Option<DeviceRule> {
 }
 
 /// A device found in the layout: its model, its seed shape's box and the net of each pin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Device {
     pub model: String,
     pub at: Rect,
     pub pins: Vec<(String, usize)>,
+    /// The values of the deck's measurement statements asked for (`DFM PROPERTY`), in the order asked, each
+    /// property in its statement's order: those of the statement's polygon under the device's seed.
+    pub props: Vec<(String, f64)>,
 }
 
 /// The devices a deck finds in a layout, and what it could not decide.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Devices {
     pub found: Vec<Device>,
     /// The label of each net that carries one (`ATTACH textlayer layer`).
@@ -4639,8 +4646,157 @@ fn meet(a: &Rect, b: &Rect) -> bool {
 /// The devices of the DEVICE statements whose model is in `models`. Each polygon of the seed layer is one device. A
 /// pin is the polygon of its layer that meets the seed (overlaps it or shares a length of side); pins on one layer
 /// (source and drain) share out the polygons that meet it, left to right and bottom up, and a single one is all of them.
-fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String]) -> Devices {
+/// One measurement statement evaluated: its primary layer's polygons, and per polygon the values of its properties.
+struct Measured {
+    name: String,
+    prim: Rc<Merged>,
+    /// the polygon of each tile of `prim`
+    poly_of: Vec<usize>,
+    values: Vec<Vec<(String, f64)>>,
+}
+
+impl Measured {
+    /// The values of the primary polygon under a device seed (the tiles `ts`): there must be exactly one, meeting
+    /// the seed with area.
+    fn under(&self, ts: &[Rect]) -> Result<Vec<(String, f64)>, String> {
+        let hit: BTreeSet<usize> = ts
+            .iter()
+            .flat_map(|u| self.prim.idx.overlaps(u).into_iter().filter(move |&i| overlap_area(&self.prim.tiles[i as usize], u)))
+            .map(|i| self.poly_of[i as usize])
+            .collect();
+        match hit.len() {
+            1 => Ok(self.values[*hit.iter().next().expect("one")].clone()),
+            n => Err(format!("{n} polygons of measurement {} under it", self.name)),
+        }
+    }
+}
+
+/// Two boxes with an area in common.
+fn overlap_area(a: &Rect, b: &Rect) -> bool {
+    a.x0.max(b.x0) < a.x1.min(b.x1) && a.y0.max(b.y0) < a.y1.min(b.y1)
+}
+
+impl Ctx<'_> {
+    /// `name = DFM PROPERTY primary other... OVERLAP ABUT ALSO MULTI [prop = expression]...`, per primary polygon.
+    /// Rules read (interpretation, no public text): a secondary counts for every primary polygon it overlaps or
+    /// abuts (OVERLAP ABUT), for several primaries at once (MULTI), and a primary with none still carries its
+    /// properties (ALSO). LENGTH(edge layer) sums the lengths of that layer's edges lying on or inside the polygon,
+    /// in microns; COUNT(polygon layer) counts that layer's polygons meeting it with an area or a length of side.
+    /// Any other option, function or form is refused by name rather than read some other way. Property names are
+    /// given in lower case, as netlists write them (the deck's names are not case sensitive).
+    fn measure(&mut self, name: &str) -> Result<Measured, String> {
+        let toks = self.defs.get(name).cloned().ok_or("no such statement")?;
+        let its = items(&toks, self.sy);
+        let mut it = its.iter();
+        match it.next() {
+            Some(Item::Words(w)) if w.len() == 2 && w[0] == "DFM" && w[1] == "PROPERTY" => {}
+            _ => return Err("not a DFM PROPERTY statement".into()),
+        }
+        let (mut ops, mut opts): (Vec<&Item>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut props: Vec<(String, Vec<Item>)> = Vec::new();
+        for x in it {
+            match x {
+                Item::Layer(_) | Item::Group(_) if opts.is_empty() && props.is_empty() => ops.push(x),
+                Item::Words(w) if props.is_empty() => opts.extend(w.iter().cloned()),
+                Item::Bracket(b) => match b.as_slice() {
+                    [Item::Layer(p) | Item::Var(p), Item::Sym(eq), e @ ..] if eq == "=" && !e.is_empty() => props.push((p.clone(), e.to_vec())),
+                    [Item::Words(p), Item::Sym(eq), e @ ..] if p.len() == 1 && eq == "=" && !e.is_empty() => props.push((p[0].clone(), e.to_vec())),
+                    _ => return Err(format!("property block {}", level_form(b))),
+                },
+                other => return Err(format!("item {}", level_form(std::slice::from_ref(other)))),
+            }
+        }
+        if opts != ["OVERLAP", "ABUT", "ALSO", "MULTI"] {
+            return Err(format!("options {:?} (only OVERLAP ABUT ALSO MULTI is read)", opts.join(" ")));
+        }
+        let (Some(first), true) = (ops.first(), !props.is_empty()) else { return Err("no primary layer or no property".into()) };
+        let prim = as_poly(self.value(first)?)?;
+        let polys = components(&prim);
+        let mut poly_of = vec![0; prim.tiles.len()];
+        for (k, g) in polys.iter().enumerate() {
+            for &i in g {
+                poly_of[i] = k;
+            }
+        }
+        let pu = self.per_um;
+        let pr: &Merged = &prim;
+        // per secondary layer and primary polygon: the edge length on it (edge layers) or the polygons meeting it
+        let mut length: HashMap<String, Vec<f64>> = HashMap::new();
+        let mut count: HashMap<String, Vec<f64>> = HashMap::new();
+        for x in &ops[1..] {
+            let Item::Layer(l) = x else { return Err("a secondary that is not a named layer".into()) };
+            match self.value(x)? {
+                Value::Edges(es) => {
+                    let mut v = vec![0.0; polys.len()];
+                    for e in es.iter() {
+                        // the edge's middle, at twice the resolution, on or inside a tile of the polygon
+                        let (mx, my) = (e.a.0 as i64 + e.b.0 as i64, e.a.1 as i64 + e.b.1 as i64);
+                        let near = Rect { x0: (mx / 2) as i32 - 1, y0: (my / 2) as i32 - 1, x1: (mx / 2) as i32 + 1, y1: (my / 2) as i32 + 1 };
+                        let on: BTreeSet<usize> = prim
+                            .idx
+                            .overlaps(&near)
+                            .into_iter()
+                            .filter(|&i| {
+                                let t = &prim.tiles[i as usize];
+                                2 * t.x0 as i64 <= mx && mx <= 2 * t.x1 as i64 && 2 * t.y0 as i64 <= my && my <= 2 * t.y1 as i64
+                            })
+                            .map(|i| poly_of[i as usize])
+                            .collect();
+                        let len = ((e.b.0 - e.a.0) as f64).hypot((e.b.1 - e.a.1) as f64) / pu;
+                        for k in on {
+                            v[k] += len;
+                        }
+                    }
+                    length.insert(l.clone(), v);
+                }
+                Value::Poly(m) => {
+                    let mut v = vec![0.0; polys.len()];
+                    for g in components(&m) {
+                        let on: BTreeSet<usize> = g
+                            .iter()
+                            .flat_map(|&j| {
+                                let u = m.tiles[j];
+                                pr.idx.overlaps(&grown(&u, 1)).into_iter().filter(move |&i| meet(&pr.tiles[i as usize], &u))
+                            })
+                            .map(|i| poly_of[i as usize])
+                            .collect();
+                        for k in on {
+                            v[k] += 1.0;
+                        }
+                    }
+                    count.insert(l.clone(), v);
+                }
+                _ => return Err(format!("secondary {l}: neither rectilinear edges nor polygons")),
+            }
+        }
+        let mut values = Vec::with_capacity(polys.len());
+        for k in 0..polys.len() {
+            let get = |f: &str, l: &str| -> Result<f64, String> {
+                let table = match f {
+                    "LENGTH" => &length,
+                    "COUNT" => &count,
+                    _ => return Err(format!("{f}({l}) not read")),
+                };
+                table.get(l).map(|v| v[k]).ok_or_else(|| format!("{f}({l}): not a secondary of that kind"))
+            };
+            values.push(props.iter().map(|(p, e)| Ok((p.to_ascii_lowercase(), ratio_expr(e, &get)?))).collect::<Result<Vec<_>, String>>()?);
+        }
+        Ok(Measured { name: name.to_string(), prim, poly_of, values })
+    }
+}
+
+fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[String]) -> Devices {
     let mut out = Devices::default();
+    let mut measured = Vec::new();
+    for m in measures {
+        match cx.measure(m) {
+            Ok(x) => measured.push(x),
+            Err(why) => {
+                out.unsettled.push(format!("measurement {m}: {why}"));
+                return out;
+            }
+        }
+    }
     let rules = stmts.iter().filter_map(|s| if let Stmt::Plain { toks, .. } = s { device_rule(toks) } else { None });
     let rules: Vec<DeviceRule> = rules.filter(|d| models.iter().any(|m| m.eq_ignore_ascii_case(&d.model))).collect();
     cx.conn = cx.connects.len();
@@ -4731,7 +4887,10 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String]) -> Devices {
                 }
             }
             match why {
-                None => out.found.push(Device { model: d.model.clone(), at, pins }),
+                None => match measured.iter().map(|m| m.under(&ts)).collect::<Result<Vec<_>, String>>() {
+                    Ok(v) => out.found.push(Device { model: d.model.clone(), at, pins, props: v.concat() }),
+                    Err(w) => out.unsettled.push(format!("{} at ({}, {}): {w}", d.model, at.x0, at.y0)),
+                },
                 Some(w) => out.unsettled.push(format!("{} at ({}, {}): {w}", d.model, at.x0, at.y0)),
             }
         }
@@ -4743,16 +4902,23 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String]) -> Devices {
 
 /// The devices of the models named in a layout, by the deck's own DEVICE and CONNECT statements.
 pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String]) -> Devices {
-    drive(stmts, drawn, texts, per_um, &[], Some(models)).2
+    drive(stmts, drawn, texts, per_um, &[], Some(models), &[]).2
+}
+
+/// [`devices`], each device also carrying the values of the deck's measurement statements named in `measures`
+/// (`name = DFM PROPERTY primary other... [prop = expression]...`), from the primary polygon under its seed.
+/// A device with no such polygon, or with more than one, is not settled.
+pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
+    drive(stmts, drawn, texts, per_um, &[], Some(models), measures).2
 }
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
-    let (runs, problems, _) = drive(stmts, drawn, texts, per_um, only, None);
+    let (runs, problems, _) = drive(stmts, drawn, texts, per_um, only, None, &[]);
     (runs, problems)
 }
 
-fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>) -> (Vec<RuleRun>, Vec<String>, Devices) {
+fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String]) -> (Vec<RuleRun>, Vec<String>, Devices) {
     let (stmts, unexpanded) = expand_deck_macros(stmts);
     let stmts = &stmts[..];
     let tmap = text_map(stmts);
@@ -4837,7 +5003,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         last_acc: None,
     };
     if let Some(models) = devices {
-        let d = find_devices(&mut cx, stmts, models);
+        let d = find_devices(&mut cx, stmts, models, measures);
         return (Vec::new(), problems, d);
     }
     // macros: CMACRO name args... in a rule body is the macro's body with each parameter word replaced by its
@@ -5831,6 +5997,56 @@ mod tests {
                     R5 { (COIN EDGE A B) NOT COIN EDGE (A COIN EDGE B) }\nR6 { TOUCH EDGE A B }\nR7 { A TOUCH EDGE B }\n";
         let got = go(deck, &[((1, 0), rect(0, 0, 100, 20)), ((2, 0), rect(0, 20, 100, 60))]);
         assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 1), (true, 1), (true, 3), (true, 3), (true, 0), (true, 1), (true, 1)], "{got:?}");
+    }
+
+    /// Rule (interpretation, see `Ctx::measure`): a device carries the properties of the measured polygon under its
+    /// seed. Gate length = half the length of the gate's edges on poly beyond it, width = half that of its edges on
+    /// active beyond it, fins = the fin polygons inside it. Two gates: 50 and 80 units long (0.05 and 0.08 um at
+    /// 1000 per um), both 100 wide; four fins under the first, one under the second. A form not read is refused.
+    #[test]
+    fn devices_carry_the_measured_properties_of_their_gate() {
+        let deck = "LAYER AA 1\nLAYER PO 2\nLAYER FIN 3\nGATE = AA AND PO\nSD = AA NOT PO\nCONNECT PO\nCONNECT SD\n\
+                    LE = GATE TOUCH EDGE (PO NOT GATE)\nWE = GATE TOUCH EDGE (AA NOT GATE)\nFI = FIN AND GATE\n\
+                    LW = DFM PROPERTY GATE LE WE OVERLAP ABUT ALSO MULTI\n[l = (LENGTH(LE)/2) * 1e-6]\n[w = LENGTH(WE)/2 * 1e-6]\n\
+                    NF = DFM PROPERTY GATE FI OVERLAP ABUT ALSO MULTI\n[nfin = COUNT(FI)]\n\
+                    BAD = DFM PROPERTY GATE FI OVERLAP\n[nfin = COUNT(FI)]\n\
+                    DEVICE MN(nx) GATE PO(G) SD(S) SD(D)\n";
+        let dir = std::env::temp_dir().join(format!("deck-meas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn: Drawn = BTreeMap::new();
+        for (l, r) in [
+            (1, rect(0, 0, 500, 100)),
+            (2, rect(100, -50, 150, 200)),
+            (2, rect(300, -50, 380, 200)),
+            (3, rect(0, 10, 200, 20)), (3, rect(0, 40, 200, 50)), (3, rect(0, 70, 200, 80)), (3, rect(0, 85, 500, 95)),
+        ] {
+            drawn.entry((l, 0)).or_default().push(r);
+        }
+        let m = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = devices_measured(&st, &drawn, &Texts::new(), 1000.0, &m(&["nx"]), &m(&["LW", "NF"]));
+        assert!(d.unsettled.is_empty(), "{d:?}");
+        let mut got: Vec<(i32, Vec<(String, f64)>)> = d.found.iter().map(|x| (x.at.x0, x.props.clone())).collect();
+        got.sort_by_key(|g| g.0);
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+        let want = [(100, [5e-8, 1e-7, 4.0]), (300, [8e-8, 1e-7, 1.0])];
+        assert_eq!(got.len(), 2, "{got:?}");
+        for ((x, p), (wx, w)) in got.iter().zip(want) {
+            assert_eq!(*x, wx);
+            let names: Vec<&str> = p.iter().map(|q| q.0.as_str()).collect();
+            assert_eq!(names, ["l", "w", "nfin"]);
+            assert!(p.iter().zip(w).all(|(q, v)| near(q.1, v)), "{p:?} vs {w:?}");
+        }
+        // an option outside the read form: not read, and the run says which
+        let d = devices_measured(&st, &drawn, &Texts::new(), 1000.0, &m(&["nx"]), &m(&["BAD"]));
+        assert!(d.found.is_empty() && d.unsettled.len() == 1 && d.unsettled[0].contains("options"), "{d:?}");
+        // COUNT of an edge layer is not a reading of the form
+        let wrong = deck.replace("[nfin = COUNT(FI)]\nBAD", "[nfin = COUNT(LE)]\nBAD").replace("GATE FI OVERLAP ABUT", "GATE LE OVERLAP ABUT");
+        std::fs::write(dir.join("w.cal"), wrong).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("w.cal"), &HashMap::new()).unwrap();
+        let d = devices_measured(&st, &drawn, &Texts::new(), 1000.0, &m(&["nx"]), &m(&["NF"]));
+        assert!(d.unsettled.len() == 1 && d.unsettled[0].contains("COUNT(LE)"), "{d:?}");
     }
 
     /// Rule: each polygon of a DEVICE seed is one device; a pin is the shape of its layer that meets the seed, with that

@@ -658,8 +658,10 @@ fn deck_compare(args: &[String]) {
     }
 }
 
-/// `deck-check GDS --deck TOP --devices MODEL[,MODEL]...`: instead of the rules, the transistors the deck's DEVICE
-/// statements of those models find and the net of each pin, as a SPICE netlist. Exit 4 when any is not settled.
+/// `deck-check GDS --deck TOP --devices MODEL[,MODEL]... [--measure NAME[,NAME]...]`: instead of the rules, the
+/// transistors the deck's DEVICE statements of those models find and the net of each pin, as a SPICE netlist.
+/// `--measure` names the deck's measurement statements (`NAME = DFM PROPERTY ...`); each transistor carries their
+/// properties, from the measured polygon under it, as netlist parameters. Exit 4 when any is not settled.
 ///
 /// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
@@ -739,7 +741,9 @@ fn deck_check(args: &[String]) {
     let per_um = 1e-6 / lib.db_unit;
     if let Some(m) = opt(args, "--devices") {
         let models: Vec<String> = m.split(',').map(String::from).collect();
-        let d = vyges_drc::deck_eval::devices(&stmts, &drawn, &texts, per_um, &models);
+        // --measure a,b: the deck's measurement statements (DFM PROPERTY) whose values each device carries
+        let measures: Vec<String> = opt(args, "--measure").map(|m| m.split(',').map(String::from).collect()).unwrap_or_default();
+        let d = vyges_drc::deck_eval::devices_measured(&stmts, &drawn, &texts, per_um, &models, &measures);
         let name = |n: usize| d.labels.get(&n).cloned().unwrap_or_else(|| format!("n{n}"));
         let ports: Vec<&str> = d.labels.values().map(String::as_str).collect();
         println!("* devices found by the deck in {top}\n.subckt {top} {}", ports.join(" "));
@@ -751,7 +755,9 @@ fn deck_check(args: &[String]) {
                 _ => x.pins.iter().map(|q| q.1).collect(),
             };
             let nets: Vec<String> = nets.iter().map(|&n| name(n)).collect();
-            println!("M{i} {} {} $ at {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0);
+            // each measured value to six significant digits, as a netlist parameter
+            let props: String = x.props.iter().map(|(k, v)| format!(" {k}={:e}", format!("{v:.5e}").parse::<f64>().unwrap_or(*v))).collect();
+            println!("M{i} {} {}{props} $ at {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0);
         }
         println!(".ends {top}");
         for w in &d.left_out {
