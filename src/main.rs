@@ -777,7 +777,8 @@ fn deck_check(args: &[String]) {
         for w in &unsettled {
             diag!("error: device not settled: {w}");
         }
-        diag!("{} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
+        // the run's summary is a fact, not a fault: a note (an info event), not an error
+        diag!("note: {} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
         exit(if unsettled.is_empty() { 0 } else { 4 });
     }
     let (runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
