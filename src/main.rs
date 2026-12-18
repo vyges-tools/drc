@@ -666,14 +666,17 @@ fn deck_compare(args: &[String]) {
 /// many pins per net (`--devices none` gives the connectivity alone); several labels on a net are then not a short,
 /// and the exit status counts only what else is not settled.
 ///
-/// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE] [--waive FILE] [--markers FILE]`: run a rule
+/// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE] [--waive FILE]
+/// [--waiver-report FILE] [--markers FILE]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
 /// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
 /// rule asked for ran, 4 when any did not.
-/// `--waive FILE` (`RULE X0 Y0 X1 Y1` in microns per line, `*` for every rule): after the check, a result that
-/// touches a waiver's region is set aside whole; the count column is then what is left and a fourth column
-/// `waived N` says how many were set aside. A waiver that matched nothing is a warning. `--markers FILE` writes
-/// every result, kept and waived, with what it measured and the value in microns (see `marker_line`).
+/// `--waive FILE` (Tcl `waive_drc` commands, see `vyges_drc::waive`): after the check, a result a waiver covers
+/// (by rule, region, cell placement or waiver layer) is set aside whole; the count column is then what is left
+/// and a fourth column `waived N` says how many were set aside. A waiver that is stale, expired, has no reason, is
+/// a duplicate or is malformed is a warning. `--waiver-report FILE` writes each waiver's status as JSON (the
+/// report every Vyges waiver reader gives). `--markers FILE` writes every result, kept and waived, with what it
+/// measured and the value in microns (see `marker_line`).
 fn deck_check(args: &[String]) {
     let Some(gds) = args.get(1).filter(|a| !a.starts_with('-')) else {
         diag!("error: `deck-check` needs a GDS path");
@@ -796,17 +799,32 @@ fn deck_check(args: &[String]) {
                 diag!("error: {f}: {e}");
                 exit(1);
             });
-            let w = vyges_drc::deck_eval::parse_waivers(&t, per_um).unwrap_or_else(|e| {
-                diag!("error: {f}: {e}");
-                exit(2);
-            });
-            let got = vyges_drc::deck_eval::apply_waivers(&mut runs, &w);
-            for &i in &got.unused {
-                diag!("warning: {f}: line {}: waiver for {} matched no result", w[i].line, w[i].rule);
+            let file = vyges_drc::waive::parse(&t, &f);
+            let today = vyges_loom::waiver_rules::utc_today();
+            let mut ledger = vyges_loom::waiver_rules::Ledger::new(&file.records, file.malformed.clone(), "drc", &f, &today);
+            let mut areas = Vec::with_capacity(ledger.usable.len());
+            for k in 0..ledger.usable.len() {
+                let r = ledger.record(k);
+                areas.push(vyges_drc::waive::area(r, &lib, &top, &drawn, per_um).unwrap_or_else(|e| {
+                    diag!("warning: {f}: waiver `{}` (command {}): {e}; it waives nothing", r.id, r.index);
+                    vyges_drc::waive::Area::Polygons(Vec::new())
+                }));
             }
-            let n: usize = got.per_rule.iter().map(Vec::len).sum();
-            diag!("note: {n} result(s) waived by {} waiver(s), {} of which matched nothing", w.len(), got.unused.len());
-            got.per_rule
+            let got = vyges_drc::waive::apply(&mut runs, &mut ledger, &areas);
+            for n in ledger.notes("result") {
+                diag!("warning: {f}: {}", n.message);
+            }
+            let n: usize = got.iter().map(Vec::len).sum();
+            let stale = (0..ledger.usable.len()).filter(|&k| ledger.hits(k) == 0).count();
+            diag!("note: {n} result(s) waived by {} waiver(s), {stale} of which matched nothing", ledger.usable.len());
+            if let Some(o) = opt(args, "--waiver-report") {
+                let json = vyges_loom::waiver_rules::report_json(&ledger.report());
+                if let Err(e) = std::fs::write(&o, json + "\n") {
+                    diag!("error: {o}: {e}");
+                    exit(1);
+                }
+            }
+            got
         }
         None => vec![Vec::new(); runs.len()],
     };

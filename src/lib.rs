@@ -35,6 +35,8 @@ pub mod mask_log;
 pub mod mask_rules;
 pub mod rules;
 pub mod views;
+/// `deck-check --waive`: `waive_drc` waivers, on loom's shared waiver rules.
+pub mod waive;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COPYRIGHT: &str = "© 2026 Vyges. All Rights Reserved.  https://vyges.com";
