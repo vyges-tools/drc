@@ -1042,6 +1042,17 @@ impl Ctx<'_> {
             }
             None => None,
         };
+        // both looked up once per net: a search through every gate there made a whole-block deck quadratic
+        let mut gates_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (j, n) in gnet.iter().enumerate() {
+            gates_of.entry(*n).or_default().push(j);
+        }
+        let key = |r: &Rect| (r.x0, r.y0, r.x1, r.y1);
+        let mut prior_at: HashMap<_, f64> = HashMap::new();
+        for (r, x) in prior_vals.iter().flat_map(|pv| pv.iter()) {
+            prior_at.entry(key(r)).or_insert(*x); // the first value given to a box
+        }
+        // in rising order, as `stats` is walked
         let mut kept_nets: Vec<usize> = Vec::new();
         let mut keep_vals: Vec<(Rect, f64)> = Vec::new();
         for (net, st) in &stats {
@@ -1071,12 +1082,12 @@ impl Ctx<'_> {
                 },
                 None => get("AREA", &layers[0])? / g,
             };
-            let gates: Vec<usize> = (0..gbox.len()).filter(|&j| gnet[j] == *net).collect();
-            if let Some(pv) = &prior_vals {
+            let gates: &[usize] = gates_of.get(net).map_or(&[], |g| g);
+            if prior_vals.is_some() {
                 let mut seen: Vec<f64> = Vec::new();
-                for &j in &gates {
-                    match pv.iter().find(|(r, _)| *r == gbox[j]) {
-                        Some((_, x)) if !seen.iter().any(|y| (y - x).abs() < 1e-9) => seen.push(*x),
+                for &j in gates {
+                    match prior_at.get(&key(&gbox[j])) {
+                        Some(x) if !seen.iter().any(|y| (y - x).abs() < 1e-9) => seen.push(*x),
                         Some(_) => {}
                         None => return Err(format!("form not run: {form} with a gate the prior output did not see")),
                     }
@@ -1113,13 +1124,13 @@ impl Ctx<'_> {
             self.last_acc = Some(Rc::new(keep_vals));
         }
         if let Some((ps, fnet)) = nets.angled.get(&layers[0]) {
-            let keep: Vec<Polygon> = ps.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).map(|(_, p)| p.clone()).collect();
+            let keep: Vec<Polygon> = ps.iter().enumerate().filter(|(j, _)| kept_nets.binary_search(&fnet[*j]).is_ok()).map(|(_, p)| p.clone()).collect();
             return Ok(angled_value(keep));
         }
         let Some((_, fts, fnet, _)) = nets.layers.get(&layers[0]) else {
             return Err(nets.absent(form, &layers[0]));
         };
-        let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.contains(&fnet[*j])).flat_map(|(_, t)| t.iter().copied()).collect();
+        let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.binary_search(&fnet[*j]).is_ok()).flat_map(|(_, t)| t.iter().copied()).collect();
         Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
     }
 
@@ -1261,9 +1272,15 @@ impl Ctx<'_> {
         if !values.listed.contains(a) {
             return Err(format!("form not run: {form} ({p} does not list {a})"));
         }
+        let mut value_of: HashMap<usize, f64> = HashMap::new();
+        for (ns, x) in &values.by_net {
+            for n in ns {
+                value_of.entry(*n).or_insert(*x); // the first group a net is in
+            }
+        }
         let keep: Vec<bool> = net
             .iter()
-            .map(|n| compare_f(values.by_net.iter().find(|(ns, _)| ns.contains(n)).map_or(values.last, |x| x.1), cmp, lim))
+            .map(|n| compare_f(value_of.get(n).copied().unwrap_or(values.last), cmp, lim))
             .collect();
         let tiles: Vec<Rect> = m.tiles.iter().zip(of).filter(|(_, k)| keep[**k]).map(|(t, _)| *t).collect();
         Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&tiles)))))
@@ -4163,11 +4180,18 @@ impl Ctx<'_> {
                 }
                 if abut {
                     let turned = |e: &Edge| Edge { a: e.b, b: e.a };
-                    let same = |e: &Edge, f: &Edge| e.axis() == f.axis() && e.dir().0.signum() == f.dir().0.signum() && e.dir().1.signum() == f.dir().1.signum();
-                    // EXT: the two solids on opposite sides; ENC: on the same side
+                    // the signs of a direction say its axis too
+                    let way = |e: &Edge| (e.dir().0.signum(), e.dir().1.signum());
+                    // EXT: the two solids on opposite sides; ENC: on the same side. One cover per direction, not per edge
+                    let mut by_way: HashMap<_, Vec<Edge>> = HashMap::new();
+                    for f in eb.iter() {
+                        by_way.entry(way(&if kind == "ENC" { *f } else { turned(f) })).or_default().push(*f);
+                    }
+                    let covers: HashMap<_, EdgeCover> = by_way.iter().map(|(k, v)| (*k, EdgeCover::new(v))).collect();
                     for e in on {
-                        let hit = eb.iter().filter(|f| same(&e, &if kind == "ENC" { **f } else { turned(f) })).copied().collect::<Vec<_>>();
-                        parts.extend(edges_and(&[e], &hit));
+                        if let Some(c) = covers.get(&way(&e)) {
+                            parts.extend(c.and(&e));
+                        }
                     }
                 }
             }
@@ -6343,7 +6367,7 @@ pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models
 pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
     let run = |less_island| {
         let (_, _, d, met) =
-            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }));
+            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }), &|_, _| {});
         (d, met)
     };
     let (first, met) = run(false);
@@ -6412,12 +6436,18 @@ fn agreed(a: Devices, b: Devices) -> Devices {
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
-    let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None);
+    run_told(stmts, drawn, texts, per_um, only, &|_, _| {})
+}
+
+/// `run`, with each rule and the seconds it took told as it ends: a whole deck on a whole block is long, and a
+/// silent run cannot be told from a stuck one.
+pub fn run_told(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], done: &dyn Fn(&RuleRun, f64)) -> (Vec<RuleRun>, Vec<String>) {
+    let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None, done);
     (runs, problems)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
+fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>, done: &dyn Fn(&RuleRun, f64)) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
     let (stmts, unexpanded) = expand_deck_macros(stmts);
     let stmts = &stmts[..];
     let tmap = text_map(stmts);
@@ -6558,10 +6588,13 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
             cx.conn = at[k];
             k += 1;
             if only.is_empty() || only.iter().any(|o| o == name) {
-                match expand(body) {
-                    Ok(b) => out.push(eval_rule(&mut cx, name, &b)),
-                    Err(why) => out.push(RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] }),
-                }
+                let t0 = std::time::Instant::now();
+                let r = match expand(body) {
+                    Ok(b) => eval_rule(&mut cx, name, &b),
+                    Err(why) => RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] },
+                };
+                done(&r, t0.elapsed().as_secs_f64());
+                out.push(r);
             }
         }
     }

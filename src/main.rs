@@ -667,7 +667,7 @@ fn deck_compare(args: &[String]) {
 /// and the exit status counts only what else is not settled.
 ///
 /// `deck-check GDS --deck TOP [--env-file F] [--set NAME=VALUE]... [--top CELL] [--rules FILE] [--waive FILE]
-/// [--waiver-report FILE] [--markers FILE]`: run a rule
+/// [--waiver-report FILE] [--markers FILE] [--progress]`: run a rule
 /// deck's checks over a layout. `--rules` lists the rule names to run, one per line (all when absent). One
 /// line per rule: name, `ran` or `NOT RUN`, result count, and the reason a rule did not run. Exit 0 when every
 /// rule asked for ran, 4 when any did not.
@@ -676,7 +676,8 @@ fn deck_compare(args: &[String]) {
 /// and a fourth column `waived N` says how many were set aside. A waiver that is stale, expired, has no reason, is
 /// a duplicate or is malformed is a warning. `--waiver-report FILE` writes each waiver's status as JSON (the
 /// report every Vyges waiver reader gives). `--markers FILE` writes every result, kept and waived, with what it
-/// measured and the value in microns (see `marker_line`).
+/// measured and the value in microns (see `marker_line`). `--progress` tells on stderr how far the deck is and
+/// names every rule that took a second or more.
 fn deck_check(args: &[String]) {
     let Some(gds) = args.get(1).filter(|a| !a.starts_with('-')) else {
         diag!("error: `deck-check` needs a GDS path");
@@ -795,7 +796,17 @@ fn deck_check(args: &[String]) {
         diag!("note: {} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
         exit(if unsettled.is_empty() { 0 } else { 4 });
     }
-    let (mut runs, mp) = vyges_drc::deck_eval::run(&stmts, &drawn, &texts, per_um, &only);
+    // --progress: every rule that took a second or more, and a line per 1000 rules
+    let t0 = std::time::Instant::now();
+    let told = args.iter().any(|a| a == "--progress");
+    let count = std::cell::Cell::new(0usize);
+    let tell = |r: &vyges_drc::deck_eval::RuleRun, s: f64| {
+        count.set(count.get() + 1);
+        if told && (s >= 1.0 || count.get() % 1000 == 0) {
+            eprintln!("  .. {:7.1} s  rule {}: {} took {s:.1} s", t0.elapsed().as_secs_f64(), count.get(), r.name);
+        }
+    };
+    let (mut runs, mp) = vyges_drc::deck_eval::run_told(&stmts, &drawn, &texts, per_um, &only, &tell);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
     }
