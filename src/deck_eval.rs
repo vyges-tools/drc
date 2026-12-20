@@ -3402,19 +3402,7 @@ impl Ctx<'_> {
                 if d / st > 100_000 {
                     return Err(format!("form not run: {form} with more than 100000 steps"));
                 }
-                let mut cur = Merged::from_tiles(&a.tiles);
-                let mut left = d;
-                while left > 0 {
-                    let k = st.min(left) as i32;
-                    let g = grow(&cur, k);
-                    let next = Merged::from_tiles(&boolean::boolean(&g.tiles, &b.tiles, Op::And));
-                    left -= i64::from(k);
-                    if next.tiles == cur.tiles {
-                        break;
-                    }
-                    cur = next;
-                }
-                poly(cur)
+                poly(grow_inside(&a, &b, d, st))
             }
             // `L SIZE BY n`: the layer written first, the same SIZE
             "SIZE L BY n" | "SIZE L BY - n" | "L SIZE BY n" | "L SIZE BY - n" => {
@@ -4731,6 +4719,47 @@ fn convex_edges(m: &Merged, spec: &ConvexSpec, swap: bool) -> Vec<Edge> {
 fn grow(a: &Merged, d: i32) -> Merged {
     let t: Vec<Rect> = a.tiles.iter().map(|t| grown(t, d)).collect();
     Merged::from_tiles(&t)
+}
+
+/// `a` grown by `d` in steps of `st`, cut back to `b` after each. The growth crosses a gap of `b` only when it is
+/// smaller than a step, so parts of `b` further apart than that are done one by one, each until nothing changes:
+/// on a block a wire is full after a few of the steps, and only the long ones need them all.
+fn grow_inside(a: &Merged, b: &Merged, d: i64, st: i64) -> Merged {
+    // half a step on each side: parts a whole step or more apart stay apart (wires closer than two steps are common)
+    let near = grow(b, ((st.min(d).max(0) + 1) / 2) as i32);
+    let idx = RegionIndex::build(&near.tiles);
+    let mut part = vec![0usize; near.tiles.len()];
+    let groups = components(&near);
+    for (g, c) in groups.iter().enumerate() {
+        for &i in c {
+            part[i] = g;
+        }
+    }
+    // a tile lies in one part as a whole: the parts are `b` grown
+    let split = |tiles: &[Rect]| {
+        let mut out = vec![Vec::new(); groups.len()];
+        for t in tiles {
+            let at = idx.overlaps(t).into_iter().next().expect("a shape within b lies in b grown");
+            out[part[at as usize]].push(*t);
+        }
+        out
+    };
+    let mut done: Vec<Rect> = Vec::new();
+    for (sa, sb) in split(&a.tiles).into_iter().zip(split(&b.tiles)).filter(|(sa, _)| !sa.is_empty()) {
+        let mut cur = Merged::from_tiles(&sa);
+        let mut left = d;
+        while left > 0 {
+            let k = st.min(left);
+            let next = Merged::from_tiles(&boolean::boolean(&grow(&cur, k as i32).tiles, &sb, Op::And));
+            left -= k;
+            if next.tiles == cur.tiles {
+                break;
+            }
+            cur = next;
+        }
+        done.extend(cur.tiles);
+    }
+    Merged::from_tiles(&done)
 }
 
 /// SIZE BY -d: every edge moved in by `d`; parts narrower than 2d vanish. The complement of the complement grown.
@@ -7481,6 +7510,24 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(2)], "{r:?}");
+    }
+
+    /// Growing part by part is growing the whole: also where the step jumps a gap of `b` (8, under the step of 10) and
+    /// where it must not (12), at a corner, and for a last step that is the rest.
+    #[test]
+    fn growth_inside_part_by_part_is_that_of_the_whole() {
+        let r = |x0, y0, x1, y1| Rect { x0, y0, x1, y1 };
+        let b = Merged::from_tiles(&[r(0, 0, 100, 20), r(108, 0, 200, 20), r(212, 0, 300, 20), r(300, 20, 340, 90), r(0, 60, 30, 300)]);
+        let a = Merged::from_tiles(&[r(80, 0, 90, 20), r(290, 5, 295, 10), r(5, 70, 10, 75)]);
+        for (d, st) in [(0, 10), (7, 10), (8, 8), (9, 9), (10, 10), (35, 10), (145, 10), (500, 10), (60, 11), (60, 13)] {
+            let (mut whole, mut left) = (Merged::from_tiles(&a.tiles), d);
+            while left > 0 {
+                let k = st.min(left);
+                whole = Merged::from_tiles(&boolean::boolean(&grow(&whole, k as i32).tiles, &b.tiles, Op::And));
+                left -= k;
+            }
+            assert_eq!(grow_inside(&a, &b, d, st).tiles, whole.tiles, "by {d} in steps of {st}");
+        }
     }
 
     /// Looking edges up by place finds every edge whose box meets the box asked about, also one that only touches it
