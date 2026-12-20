@@ -704,6 +704,9 @@ pub(crate) struct Nets {
     angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)>,
 }
 
+/// How the error for a definition met again while it is being evaluated ends, after the name.
+const READS_ITSELF: &str = " reads itself";
+
 /// The values a DFM PROPERTY NET statement gives the nets: those of the first entry holding the net, else `last`.
 struct NetValues {
     listed: BTreeSet<String>,
@@ -812,7 +815,7 @@ impl Ctx<'_> {
             if let Some(v) = self.local_memo.get(name) {
                 return v.clone();
             }
-            self.local_memo.insert(name.to_string(), Err(format!("{name} reads itself")));
+            self.local_memo.insert(name.to_string(), Err(format!("{name}{READS_ITSELF}")));
             let its = items(&toks, self.sy);
             self.last_acc = None;
             let v = self.expr(&its);
@@ -1286,6 +1289,19 @@ impl Ctx<'_> {
         stamps.retain(|(sname, b)| {
             names.contains(b) && !names.contains(sname) && self.def_conn.get(sname).is_none_or(|c| from <= *c && *c <= k)
         });
+        // A stamped layer takes nets and joins none, so the nets stand without it: one being made from these very nets
+        // is left out this time (and this answer is not kept).
+        let mut whole = true;
+        stamps.retain(|(sname, _)| {
+            let kept = !matches!(self.layer(sname), Err(why) if why.ends_with(READS_ITSELF));
+            whole &= kept;
+            kept
+        });
+        if !whole {
+            // what failed on the way only for that reason is made again when next asked for
+            self.group_memo.retain(|_, v| !matches!(v, Err(why) if why.ends_with(READS_ITSELF)));
+            self.memo.retain(|k, v| !matches!(v, Err(why) if why.ends_with(READS_ITSELF) && *why != format!("{k}{READS_ITSELF}")));
+        }
         for (sname, _) in &stamps {
             names.push(sname.clone());
         }
@@ -1472,7 +1488,9 @@ impl Ctx<'_> {
             l.1 = (0..l.0.len()).map(|j| find(&mut parent, base[name] + j)).collect();
         }
         let r = Rc::new(Nets { layers, angled });
-        self.nets.insert(k, r.clone());
+        if whole {
+            self.nets.insert(k, r.clone());
+        }
         Ok(r)
     }
 
@@ -1481,7 +1499,7 @@ impl Ctx<'_> {
             return v.clone();
         }
         // a guard against a definition that reads itself
-        self.memo.insert(name.to_string(), Err(format!("{name} reads itself")));
+        self.memo.insert(name.to_string(), Err(format!("{name}{READS_ITSELF}")));
         let v = if let Some(toks) = self.defs.get(name) {
             let its = items(toks, self.sy);
             self.last_acc = None;
@@ -7009,7 +7027,9 @@ mod tests {
                     R1 { M AND N NOT CONNECTED }\nR2 { NET AREA RATIO M (N INTERACT K) > 0 }\n\
                     BIGW = W OR MK\nMK = NET AREA RATIO M N > 0\nDISCONNECT\nCONNECT M\nCONNECT N\nSW = STAMP BIGW BY M\n\
                     R3 { M AND N NOT CONNECTED }\n\
-                    CUTM = M AND W\nPART = CUTM NOT OUTSIDE V\nR4 { NET AREA RATIO PART M > 0 }\nR5 { NET AREA RATIO M PART > 0 }\n";
+                    CUTM = M AND W\nPART = CUTM NOT OUTSIDE V\nR4 { NET AREA RATIO PART M > 0 }\nR5 { NET AREA RATIO M PART > 0 }\n\
+                    CONNECT M N BY V\nWARM = NET AREA RATIO M N > 0\nHOT = M INTERACT WARM\nSH = STAMP HOT BY M\nCOOL = NET AREA RATIO HOT N > 0\n\
+                    R6 { NET AREA RATIO SH M > 0 }\nR7 { COPY COOL }\n";
         let dir = std::env::temp_dir().join(format!("deck-andnc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("d.cal"), deck).unwrap();
@@ -7021,7 +7041,7 @@ mod tests {
         }
         let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
         let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
-        assert_eq!(n, [(None, 1), (None, 1), (None, 2), (None, 1), (None, 1)]);
+        assert_eq!(n, [(None, 1), (None, 1), (None, 2), (None, 1), (None, 1), (None, 1), (None, 1)]);
     }
 
     /// DENSITY of an area with no window is of the whole layout; EXTENT of a layer is the box around it.
