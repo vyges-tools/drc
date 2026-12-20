@@ -556,6 +556,39 @@ pub fn definitions(stmts: &[Stmt]) -> HashMap<String, Vec<Tok>> {
     d
 }
 
+/// The items of a form that does not run, each word that is a layer's name in other capitals (`Rx` for `RX`) read
+/// as that layer: names do not differ by case alone. Only a form refused as written is read so, so a keyword that
+/// is also some layer's name in other capitals stays the keyword. `None`: no such word, or one that fits two names.
+fn respelt(its: &[Item], layers: &std::collections::HashSet<String>) -> Option<Vec<Item>> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut any = false;
+    for it in its {
+        let Item::Words(ws) = it else {
+            out.push(it.clone());
+            continue;
+        };
+        let mut phrase: Vec<String> = Vec::new();
+        for w in ws {
+            let mut fits = layers.iter().filter(|l| l.eq_ignore_ascii_case(w));
+            match (fits.next(), fits.next()) {
+                (Some(l), None) => {
+                    any = true;
+                    if !phrase.is_empty() {
+                        out.push(Item::Words(std::mem::take(&mut phrase)));
+                    }
+                    out.push(Item::Layer(l.clone()));
+                }
+                (Some(_), Some(_)) => return None,
+                _ => phrase.push(w.clone()),
+            }
+        }
+        if !phrase.is_empty() {
+            out.push(Item::Words(phrase));
+        }
+    }
+    any.then_some(out)
+}
+
 /// A reading of HOLES for a hole holding an island of the layer, which no public source settles: whether INNER
 /// leaves such a hole out (else only one holding another hole of the layer), and whether the output is the filled
 /// hole or the hole less its island. [`devices_measured`] runs every reading and keeps what they agree on; a rule
@@ -1549,8 +1582,15 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        let got = match self.expr_forms(its) {
+            Err(e) if e.starts_with("form not run: ") => match respelt(its, &self.sy.layers) {
+                Some(again) => self.expr_forms(&again).map_err(|_| e),
+                None => Err(e),
+            },
+            got => got,
+        };
         // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
-        self.expr_forms(its).map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+        got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
     }
 
     /// HOLES L, with INNER, EMPTY or an area: see the form's place in [`Self::expr_forms`]. Its own function: that
@@ -6336,6 +6376,17 @@ mod tests {
         drawn.entry((5, 0)).or_default().push(rect(100, 140, 350, 180)); // the strap that joins the fingers
         let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["cx".to_string()]);
         assert!(d.unsettled.is_empty() && d.found.len() == 1 && d.found[0].pins.len() == 2, "{d:?}");
+    }
+
+    /// Rule: layer names do not differ by case alone. A word that fits two names is
+    /// not guessed.
+    #[test]
+    fn a_layer_named_in_other_capitals_is_that_layer() {
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(50, 0, 150, 100))];
+        let got = go("LAYER RX 1\nLAYER B 2\nR1 { COPY (Rx AND B) }\nR2 { COPY (B NOT rx) }\nR3 { COPY (RX AND B) }\n", &shapes);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 1), (true, 1), (true, 1)], "{got:?}");
+        let got = go("LAYER RX 1\nLAYER rx 2\nLAYER B 2\nR1 { COPY (Rx AND B) }\n", &shapes);
+        assert!(got[0].1.is_some(), "{got:?}");
     }
 
     /// Rule: HOLES of a hole holding an island of the layer has no settled output. Devices are found under every
