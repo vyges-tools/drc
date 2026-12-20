@@ -168,7 +168,7 @@ impl Region {
 /// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
 /// The connected layer whose net the pieces of a CONNECTED operand take: a layer in the connectivity itself; for
 /// `A AND B` (either spelling) the one of A and B that is (a piece lies inside it, so inside one of its polygons);
-/// for `A NOT B` A. `None` where no single layer is settled: both operands of AND connected, neither, or another
+/// for `A NOT B` A, as for what selects whole polygons of A. `None` where no single layer is settled: both operands of AND connected, neither, or another
 /// operation.
 fn net_source(it: &Item, nets: &Nets) -> Option<String> {
     match it {
@@ -182,6 +182,14 @@ fn net_source(it: &Item, nets: &Nets) -> Option<String> {
                     (s.len() == 1).then(|| s[0].clone())
                 }
                 "L NOT L" | "NOT L L" => net_source(ops[0], nets),
+                // whole polygons of the first layer
+                f if f.starts_with("NET AREA RATIO L ") && !f.contains("ACCUMULATE") => net_source(ops[0], nets),
+                f if ["INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT"].iter().any(|w| {
+                    f.strip_prefix("L ").is_some_and(|r| r.strip_prefix("NOT ").unwrap_or(r).strip_prefix(w).is_some_and(|r| r.starts_with(" L")))
+                }) =>
+                {
+                    net_source(ops[0], nets)
+                }
                 _ => None,
             }
         }
@@ -663,6 +671,8 @@ pub(crate) struct Ctx<'a> {
     pub acc: HashMap<String, Rc<Vec<(Rect, f64)>>>,
     /// the values an ACCUMULATE statement just produced, kept under the name it is assigned to
     pub last_acc: Option<Rc<Vec<(Rect, f64)>>>,
+    /// the values of DFM PROPERTY NET statements, by connectivity seen, name and property
+    net_values: HashMap<(usize, String, String), Rc<NetValues>>,
 }
 
 /// Connectivity from a prefix of the CONNECT statements: per layer, its polygons and each polygon's net.
@@ -671,6 +681,13 @@ pub(crate) struct Nets {
     layers: HashMap<String, NetLayer>,
     /// a layer holding angled shapes -> its exact polygons and the net of each
     angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)>,
+}
+
+/// The values a DFM PROPERTY NET statement gives the nets: those of the first entry holding the net, else `last`.
+struct NetValues {
+    listed: BTreeSet<String>,
+    by_net: Vec<(BTreeSet<usize>, f64)>,
+    last: f64,
 }
 
 impl Nets {
@@ -821,6 +838,8 @@ impl Ctx<'_> {
                     i += 1;
                 }
                 Item::Bracket(b) => expr = Some(b.clone()),
+                // the rest names a report and the layers written to it
+                Item::Words(w) if w[0] == "RDB" && cmp.is_some() => break,
                 _ => return Err(format!("form not run: {form}")),
             }
             i += 1;
@@ -976,6 +995,12 @@ impl Ctx<'_> {
     /// and the other selections): each polygon keeps the net of the polygon of X it is. None when the layer is
     /// not such a selection.
     fn selected_net_layer(&mut self, name: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
+        self.net_layer_of(name, nets, false)
+    }
+
+    /// As [`Self::selected_net_layer`]; with `parts`, also what AND and NOT leave of one layer's polygons: each piece
+    /// lies in one of them and is on its net.
+    fn net_layer_of(&mut self, name: &str, nets: &Nets, parts: bool) -> Result<Option<SelNet>, String> {
         let toks = match self.locals.get(name).or_else(|| self.defs.get(name)) {
             Some(t) => t.clone(),
             None => return Ok(None),
@@ -983,15 +1008,17 @@ impl Ctx<'_> {
         let word = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.to_ascii_uppercase()) } else { None };
         let sel = ["INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT", "WITH"];
         let op_ok = match (word(1), word(2)) {
-            (Some(a), _) if sel.contains(&a.as_str()) => true,
+            (Some(a), _) if sel.contains(&a.as_str()) || (parts && (a == "AND" || a == "NOT")) => true,
             (Some(n), Some(b)) if n == "NOT" && sel.contains(&b.as_str()) => true,
             _ => false,
         };
         // NET AREA RATIO X ...: whole polygons of its first layer, X
         let nar = word(0).as_deref() == Some("NET") && word(1).as_deref() == Some("AREA") && word(2).as_deref() == Some("RATIO");
-        let first = if nar { 3 } else { 0 };
+        // DFM PROPERTY X Y NODAL ...: whole polygons of X
+        let nodal = word(0).as_deref() == Some("DFM") && word(1).as_deref() == Some("PROPERTY") && word(4).as_deref() == Some("NODAL");
+        let first = if nar { 3 } else if nodal { 2 } else { 0 };
         let Some(x) = (if let Some(Tok::Word(w)) = toks.get(first) { Some(w.clone()) } else { None }) else { return Ok(None) };
-        if !op_ok && !nar {
+        if !op_ok && !nar && !nodal {
             return Ok(None);
         }
         // angled shapes on either side: each polygon takes the one net of the pieces of X it shares area with
@@ -1037,6 +1064,120 @@ impl Ctx<'_> {
         }
         let tiles: Vec<Vec<Rect>> = cs.iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect();
         Ok(Some(SelNet::Tiles((m, tiles, netv, of))))
+    }
+
+    /// The nets holding a shape of a layer: one in the connectivity, or taken from one that is by selecting or cutting
+    /// its polygons (`GATE = PC AND RX`, `THICK = GATE INTERACT EG`, as deep as the deck goes). `None`: not known.
+    fn nets_holding(&mut self, name: &str, nets: &Nets) -> Result<Option<BTreeSet<usize>>, String> {
+        if let Some((_, _, net, _)) = nets.layers.get(name) {
+            return Ok(Some(net.iter().copied().collect()));
+        }
+        if let Some((_, net)) = nets.angled.get(name) {
+            return Ok(Some(net.iter().copied().collect()));
+        }
+        if self.is_empty(&Item::Layer(name.to_string())) {
+            return Ok(Some(BTreeSet::new()));
+        }
+        // the layers it comes from, down to one in the connectivity
+        let mut chain = vec![name.to_string()];
+        while chain.len() <= 12 {
+            let last = chain.last().expect("the name itself");
+            let Some(Tok::Word(x)) = self.locals.get(last).or_else(|| self.defs.get(last)).and_then(|t| t.first()) else { return Ok(None) };
+            if nets.layers.contains_key(x) || nets.angled.contains_key(x) {
+                break;
+            }
+            chain.push(x.clone());
+        }
+        let mut below: Option<Nets> = None;
+        for l in chain.iter().rev() {
+            let Some(got) = self.net_layer_of(l, below.as_ref().unwrap_or(nets), true)? else { return Ok(None) };
+            let mut one = Nets { layers: HashMap::new(), angled: HashMap::new() };
+            match got {
+                SelNet::Tiles(x) => {
+                    one.layers.insert(l.clone(), x);
+                }
+                SelNet::Exact(ps, net) => {
+                    one.angled.insert(l.clone(), (ps, net));
+                }
+            }
+            below = Some(one);
+        }
+        let of = below.expect("the chain holds the name");
+        Ok(of.layers.get(name).map(|x| &x.2).or_else(|| of.angled.get(name).map(|x| &x.1)).map(|n| n.iter().copied().collect()))
+    }
+
+    /// DFM PROPERTY A P NODAL MULTI [- = PROPERTY(P, v)] cmp n, with
+    /// `P = DFM PROPERTY NET a b ... [v = (COUNT(a) > 0) ? x : (COUNT(b) > 0) ? y : ... z]`: P gives each net a value, that of
+    /// the first listed layer in the chain with a shape on the net (the decks mark a net's voltage so); the result is
+    /// A's polygons on the nets whose value meets the limit. `None`: not of this kind.
+    fn net_property(&mut self, its: &[Item], form: &str) -> Result<Option<Value>, String> {
+        let [Item::Words(_), Item::Layer(a), Item::Layer(p), Item::Words(_), Item::Bracket(b), Item::Cmp(cmp), lim] = its else { return Ok(None) };
+        let (Some(lim), [Item::Sym(_), Item::Sym(_), Item::Words(w), Item::Group(g)]) = (self.num(lim), &b[..]) else { return Ok(None) };
+        let (true, [Item::Layer(q), Item::Sym(_), prop]) = (w[..] == ["PROPERTY"], &g[..]) else { return Ok(None) };
+        let named = |i: &Item| match i {
+            Item::Words(w) if w.len() == 1 => Some(w[0].to_ascii_uppercase()),
+            Item::Var(v) | Item::Layer(v) => Some(v.to_ascii_uppercase()),
+            _ => None,
+        };
+        let (true, Some(prop)) = (p == q, named(prop)) else { return Ok(None) };
+        if self.def_conn.get(p).is_some_and(|c| *c != self.conn) {
+            return Err(format!("form not run: {form} ({p} was made with other CONNECT statements in force)"));
+        }
+        let nets = self.nets()?;
+        let Some((m, _, net, of)) = nets.layers.get(a) else { return Err(nets.absent(form, a)) };
+        let key = (self.conn, p.clone(), prop.clone());
+        let values = match self.net_values.get(&key) {
+            Some(v) => v.clone(),
+            None => {
+                let v = Rc::new(self.net_values_of(p, &prop, &nets).map_err(|why| format!("form not run: {form} ({p}: {why})"))?);
+                self.net_values.insert(key, v.clone());
+                v
+            }
+        };
+        if !values.listed.contains(a) {
+            return Err(format!("form not run: {form} ({p} does not list {a})"));
+        }
+        let keep: Vec<bool> = net
+            .iter()
+            .map(|n| compare_f(values.by_net.iter().find(|(ns, _)| ns.contains(n)).map_or(values.last, |x| x.1), cmp, lim))
+            .collect();
+        let tiles: Vec<Rect> = m.tiles.iter().zip(of).filter(|(_, k)| keep[**k]).map(|(t, _)| *t).collect();
+        Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&tiles)))))
+    }
+
+    fn net_values_of(&mut self, p: &str, prop: &str, nets: &Nets) -> Result<NetValues, String> {
+        let toks = self.defs.get(p).cloned().ok_or("no such statement")?;
+        let its = items(&toks, self.sy);
+        if !matches!(its.first(), Some(Item::Words(w)) if w[..] == ["DFM", "PROPERTY", "NET"]) {
+            return Err("not a DFM PROPERTY NET statement".into());
+        }
+        let listed: BTreeSet<String> = its.iter().filter_map(|i| if let Item::Layer(l) = i { Some(l.clone()) } else { None }).collect();
+        let body = its.iter().find_map(|i| match i {
+            Item::Bracket(b) => match &b[..] {
+                [Item::Words(w), Item::Sym(e), rest @ ..] if e == "=" && w.len() == 1 && w[0].eq_ignore_ascii_case(prop) => Some(rest.to_vec()),
+                _ => None,
+            },
+            _ => None,
+        });
+        let body = body.ok_or_else(|| format!("no property {prop}"))?;
+        let mut by_net = Vec::new();
+        let mut at = &body[..];
+        while let [Item::Group(g), Item::Sym(q), v, Item::Sym(c), rest @ ..] = at {
+            let (true, true, Some(v)) = (q == "?", c == ":", self.num(v)) else { return Err("a choice not read".into()) };
+            let [Item::Words(w), Item::Group(l), Item::Cmp(gt), zero] = &g[..] else { return Err("a condition not read".into()) };
+            let [Item::Layer(l)] = &l[..] else { return Err("a count not of a layer".into()) };
+            if w[..] != ["COUNT"] || gt != ">" || self.num(zero) != Some(0.0) || !listed.contains(l) {
+                return Err(format!("a condition on {l} not read"));
+            }
+            let on = self.nets_holding(l, nets)?.ok_or_else(|| format!("the nets of {l} are not known"))?;
+            if !on.is_empty() {
+                by_net.push((on, v));
+            }
+            at = rest;
+        }
+        let [last] = at else { return Err("a choice not read".into()) };
+        let last = self.num(last).ok_or("a choice not read")?;
+        Ok(NetValues { listed, by_net, last })
     }
 
     /// The net of each polygon of `ps`, the polygons of the connected layer `name` (any angle): the one net of the
@@ -1609,7 +1750,7 @@ impl Ctx<'_> {
         // a measurement with a layer's bare name in parentheses gives that layer's edges which are NOT measured
         // (a limit written as a sum is folded first, below, and comes back here)
         if its.iter().any(bare_group) && measurement(its).is_some() && !its.iter().any(|i| matches!(i, Item::Sym(_))) {
-            return self.edge_directed(its);
+            return self.edge_directed(its).or_else(|e| self.of_nothing(its).ok_or(e));
         }
         let got = match self.expr_forms(its) {
             Err(e) if e.starts_with("form not run: ") && measurement(its).is_some() && (its.iter().any(|i| matches!(i, Item::Bracket(_))) || e.contains("outer edge layer")) && !e.contains("angled") => {
@@ -1632,8 +1773,32 @@ impl Ctx<'_> {
             },
             got => got,
         };
+        let got = match got {
+            Err(e) if e.starts_with("form not run: ") => self.of_nothing(its).ok_or(e),
+            got => got,
+        };
         // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
         got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+    }
+
+    /// A measurement between two layers one of which holds nothing: no pair of edges under any option, so nothing;
+    /// for a bare name in parentheses (the edges not measured), all of that layer's edges.
+    fn of_nothing(&mut self, its: &[Item]) -> Option<Value> {
+        let (_, ops) = measurement(its)?;
+        let [a, b] = ops[..] else { return None };
+        // ENC ... OUTSIDE ALSO would give a shape with nothing around it
+        if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "OUTSIDE" || x == "OUT"))) {
+            return None;
+        }
+        let inner = |i: &Item| if let Item::Bracket(g) = i { Item::Group(g.clone()) } else { i.clone() };
+        if !self.is_empty(&inner(a)) && !self.is_empty(&inner(b)) {
+            return None;
+        }
+        match [a, b].into_iter().find(|i| bare_group(i)) {
+            Some(x) => self.edges(x).ok().map(|e| Value::Edges(Rc::new(e.to_vec()))),
+            None if [a, b].iter().any(|i| matches!(i, Item::Bracket(_))) => Some(Value::Edges(Rc::new(Vec::new()))),
+            None => Some(Value::Results(Rc::new(Vec::new()))),
+        }
     }
 
     /// Whether an operation is asked for INSIDE OF a LAYER that holds nothing.
@@ -3582,6 +3747,10 @@ impl Ctx<'_> {
             {
                 Ok(Value::Edges(Rc::new(Vec::new())))
             }
+            f if f.starts_with("DFM PROPERTY L L NODAL MULTI [..] ") => match self.net_property(its, &form)? {
+                Some(v) => Ok(v),
+                None => Err(format!("form not run: {form}")),
+            },
             _ => self.composed(its, &form, &ops, &nums),
         }
     }
@@ -6014,6 +6183,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         nets: HashMap::new(),
         acc: HashMap::new(),
         last_acc: None,
+        net_values: HashMap::new(),
     };
     if let Some(models) = devices {
         let d = find_devices(&mut cx, stmts, models, measures);
@@ -6664,6 +6834,52 @@ mod tests {
         let b = [rect(0, 0, 100, 200)];
         assert_eq!(one("ENC [A] B <= 0.009 ABUT == 0 OPPOSITE", &[rect(0, 50, 32, 82)], &b), Ok(1));
         assert_eq!(one("C = B WITH WIDTH >= 1\nDENSITY A B [AREA(A)/AREA(B)] < 0.2 WINDOW 1 STEP 0.5 BACKUP INSIDE OF LAYER C BY POLYGON", &a, &b), Ok(0));
+    }
+
+    /// Rule: DFM PROPERTY NET gives each net the value of the first layer in its chain with a shape on the net; a layer
+    /// cut or selected from a connected one is on its nets. Here: a line marked MARK is at 1.2, one joined to a thick
+    /// gate at 1.8, any other at 100.
+    #[test]
+    fn a_net_takes_its_value_from_the_layers_on_it() {
+        let deck = "LAYER M 1\nLAYER MARK 2\nLAYER PC 3\nLAYER RX 4\nLAYER THICK 5\nLAYER V 6\nCONNECT M PC BY V\n\
+                    MHI = M INTERACT MARK\nGATE = PC AND RX\nGT = GATE INTERACT THICK\n\
+                    LNP = DFM PROPERTY NET M PC MHI GT\n\n[volt=(COUNT(GT)>0) ? 1.8 : \n (COUNT(MHI)>0) ? 1.2 : \n 100]\n\
+                    M12 = DFM PROPERTY M LNP NODAL MULTI [-=PROPERTY(LNP,volt)] == 1.2\n\
+                    R1 { COPY M12 }\nR2 { DFM PROPERTY M LNP NODAL MULTI [-=PROPERTY(LNP,volt)] == 1.8 }\n\
+                    R3 { DFM PROPERTY M LNP NODAL MULTI [-=PROPERTY(LNP,volt)] > 50 }\n\
+                    R4 { EXT (NET AREA RATIO PC M12 > 0) PC < 0.03 ABUT < 90 SINGULAR NOT CONNECTED }\n";
+        let dir = std::env::temp_dir().join(format!("deck-netv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn = Drawn::new();
+        let mut put = |l: i16, x0, y0, x1, y1| drawn.entry((l, 0)).or_default().push(rect(x0, y0, x1, y1));
+        for x in [0, 1000, 2000, 3000] {
+            put(1, x, 0, x + 100, 100);
+        }
+        put(2, 1000, 0, 1100, 100);
+        // a poly line on the marked net, one beside it on no line's net, and a gate of a thick device on the third line
+        put(3, 1000, 50, 1020, 400);
+        put(6, 1005, 55, 1015, 65);
+        put(3, 1040, 50, 1060, 400);
+        put(3, 2000, 50, 2020, 400);
+        put(6, 2005, 55, 2015, 65);
+        put(4, 1900, 200, 2100, 300);
+        put(5, 1900, 200, 2100, 300);
+        let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+        for (r, n) in [("R1", 1), ("R2", 1), ("R3", 2), ("R4", 1)] {
+            let x = &got.iter().find(|g| g.name == r).unwrap_or_else(|| panic!("{r}"));
+            assert_eq!((x.not_run.clone(), x.markers.len()), (None, n), "{r}");
+        }
+    }
+
+    /// A measurement against a layer with nothing finds nothing, whatever its options; the edges not measured are all.
+    #[test]
+    fn a_measurement_against_nothing() {
+        let a = [rect(0, 0, 100, 100)];
+        assert_eq!(one("A ENC B < 0.01 SQUARE ABUT < 90 SINGULAR", &a, &[]), Ok(0));
+        assert_eq!(one("ENC (A) B < 0.01", &a, &[]), Ok(4));
+        assert_eq!(one("ENC [A] B < 0.01", &a, &[]), Ok(0));
     }
 
     /// OFFGRID counts in the deck's PRECISION (10000 here: 10 is one nanometre); a quoted name is a layer.
