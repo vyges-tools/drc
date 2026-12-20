@@ -886,12 +886,18 @@ impl Ctx<'_> {
                 let got = match made.iter().find(|m| m.0 == *l) {
                     Some((_, g)) => {
                         let v = self.expr(g)?;
-                        let x = net_origin(g).filter(|x| nets.layers.contains_key(x) || nets.angled.contains_key(x));
+                        let x = net_origin(g).and_then(|x| self.origin_in(&x, &nets));
                         let x = x.ok_or_else(|| format!("form not run: {form} of an expression whose nets are not known"))?;
                         let got = self.pieces_of(v, &x, &nets)?;
                         Some(got.ok_or_else(|| format!("form not run: {form} of an expression with a shape not on one net"))?)
                     }
-                    None => self.selected_net_layer(l, &nets)?,
+                    None => match (self.selected_net_layer(l, &nets)?, self.origin_in(l, &nets)) {
+                        (None, Some(x)) => {
+                            let v = self.layer(l)?;
+                            self.pieces_of(v, &x, &nets)?
+                        }
+                        (got, _) => got,
+                    },
                 };
                 match got {
                     Some(SelNet::Tiles(x)) => {
@@ -1116,21 +1122,24 @@ impl Ctx<'_> {
         if self.is_empty(&Item::Layer(name.to_string())) {
             return Ok(Some(BTreeSet::new()));
         }
-        // the layers it comes from, down to one in the connectivity
-        let mut from = name.to_string();
+        let Some(x) = self.origin_in(name, nets) else { return Ok(None) };
+        let v = self.layer(name)?;
+        Ok(self.pieces_of(v, &x, nets)?.map(|got| match got {
+            SelNet::Tiles((_, _, net, _)) => net.into_iter().collect(),
+            SelNet::Exact(_, net) => net.into_iter().collect(),
+        }))
+    }
+
+    /// The layer of the connectivity a layer is selected from or cut out of, through any number of definitions.
+    fn origin_in(&self, name: &str, nets: &Nets) -> Option<String> {
+        let mut at = name.to_string();
         for _ in 0..12 {
-            let Some(toks) = self.locals.get(&from).or_else(|| self.defs.get(&from)) else { return Ok(None) };
-            let Some(x) = net_origin(&items(toks, self.sy)) else { return Ok(None) };
-            if nets.layers.contains_key(&x) || nets.angled.contains_key(&x) {
-                let v = self.layer(name)?;
-                return Ok(self.pieces_of(v, &x, nets)?.map(|got| match got {
-                    SelNet::Tiles((_, _, net, _)) => net.into_iter().collect(),
-                    SelNet::Exact(_, net) => net.into_iter().collect(),
-                }));
+            if nets.layers.contains_key(&at) || nets.angled.contains_key(&at) {
+                return Some(at);
             }
-            from = x;
+            at = net_origin(&items(self.locals.get(&at).or_else(|| self.defs.get(&at))?, self.sy))?;
         }
-        Ok(None)
+        None
     }
 
     /// DFM PROPERTY A P NODAL MULTI [- = PROPERTY(P, v)] cmp n, with
@@ -6999,19 +7008,20 @@ mod tests {
         let deck = "LAYER M 1\nLAYER N 2\nLAYER V 3\nLAYER K 4\nLAYER W 5\nDRC INCREMENTAL CONNECT YES\nCONNECT M N BY V\n\
                     R1 { M AND N NOT CONNECTED }\nR2 { NET AREA RATIO M (N INTERACT K) > 0 }\n\
                     BIGW = W OR MK\nMK = NET AREA RATIO M N > 0\nDISCONNECT\nCONNECT M\nCONNECT N\nSW = STAMP BIGW BY M\n\
-                    R3 { M AND N NOT CONNECTED }\n";
+                    R3 { M AND N NOT CONNECTED }\n\
+                    CUTM = M AND W\nPART = CUTM NOT OUTSIDE V\nR4 { NET AREA RATIO PART M > 0 }\nR5 { NET AREA RATIO M PART > 0 }\n";
         let dir = std::env::temp_dir().join(format!("deck-andnc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("d.cal"), deck).unwrap();
         let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
         // a line of M under two of N, joined to the first
         let mut drawn = Drawn::new();
-        for (l, x0, y0, x1, y1) in [(1, 0, 0, 300, 20), (2, 50, -50, 70, 50), (2, 150, -50, 170, 50), (3, 55, 5, 65, 15), (4, 50, 40, 70, 50)] {
+        for (l, x0, y0, x1, y1) in [(1, 0, 0, 300, 20), (2, 50, -50, 70, 50), (2, 150, -50, 170, 50), (3, 55, 5, 65, 15), (4, 50, 40, 70, 50), (5, 40, 0, 80, 20), (5, 200, 0, 210, 20)] {
             drawn.entry((l, 0)).or_default().push(rect(x0, y0, x1, y1));
         }
         let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
         let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
-        assert_eq!(n, [(None, 1), (None, 1), (None, 2)]);
+        assert_eq!(n, [(None, 1), (None, 1), (None, 2), (None, 1), (None, 1)]);
     }
 
     /// DENSITY of an area with no window is of the whole layout; EXTENT of a layer is the box around it.
