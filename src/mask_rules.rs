@@ -828,15 +828,30 @@ pub(crate) fn grown(t: &Rect, r: i32) -> Rect {
 /// wide erodes to a line, which has no area, so it is not wide; one DB unit wider is. The one-sided
 /// square makes any whole `w` work, odd or even. This is the wide part of a polygon, not the whole
 /// polygon that has one.
+///
+/// Each connected piece on its own, since a square lies in one piece; one no larger than `w` either way
+/// has no wide part. Over the whole plane at once, a block took minutes per rule.
 pub(crate) fn wide_part(m: &Merged, w: i64) -> Merged {
-    let r = w as i32;
-    let Some(bb) = bbox_of(&m.tiles) else { return Merged::from_tiles(&[]) };
-    let outside = boolean::boolean(&[grown(&bb, r + 1)], &m.tiles, Op::Not);
+    let mut out: Vec<Rect> = Vec::new();
+    for comp in components(m) {
+        let tiles: Vec<Rect> = comp.iter().map(|&i| m.tiles[i]).collect();
+        if let Some(b) = bbox_of(&tiles) {
+            if i64::from(b.x1) - i64::from(b.x0) > w && i64::from(b.y1) - i64::from(b.y0) > w {
+                out.extend(opened(&tiles, &b, w as i32));
+            }
+        }
+    }
+    Merged::from_tiles(&out)
+}
+
+/// The opening of `tiles`, with bounding box `bb`, by the square `[0, r]^2`.
+fn opened(tiles: &[Rect], bb: &Rect, r: i32) -> Vec<Rect> {
+    let outside = boolean::boolean(&[grown(bb, r + 1)], tiles, Op::Not);
     // a point is lost when some outside point lies in its square: grow the outside left and down
     let reach: Vec<Rect> = outside.iter().map(|t| Rect { x0: t.x0 - r, y0: t.y0 - r, x1: t.x1, y1: t.y1 }).collect();
-    let core = boolean::boolean(&m.tiles, &reach, Op::Not);
+    let core = boolean::boolean(tiles, &reach, Op::Not);
     let back: Vec<Rect> = core.iter().map(|t| Rect { x0: t.x0, y0: t.y0, x1: t.x1 + r, y1: t.y1 + r }).collect();
-    Merged::from_tiles(&boolean::boolean(&back, &m.tiles, Op::And))
+    boolean::boolean(&back, tiles, Op::And)
 }
 
 /// Side-to-side pairs of the wide part `a` and `b` closer than `d`, no shielding, where the gap
@@ -1639,7 +1654,7 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             Kind::Neighbors { a, b, .. } => std::iter::once(a).chain(b.as_ref()).collect(),
             _ => vec![],
         };
-        for ls in sets.into_iter().filter(|ls| ls.len() > 1) {
+        for ls in sets.into_iter().chain([&r.interacting]).filter(|ls| ls.len() > 1) {
             if !unions.contains_key(ls) {
                 unions.insert(ls.clone(), union_of(ls));
             }
@@ -1673,19 +1688,15 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
                 continue;
             }
             Kind::Width { layers, .. } | Kind::Area { layers, .. } | Kind::Hole { layers, .. } | Kind::ShortVertex { layers, .. } | Kind::Notch { layers, .. } | Kind::Orthogonal { layers } | Kind::Forbid { layers } | Kind::Rectangle { layers } | Kind::Size { layers, .. } | Kind::MaxWidth { layers, .. } | Kind::WideSpace { layers, .. } | Kind::Joint { layers, .. } => {
-                let m: &Merged = if layers.len() > 1 {
-                    unions.entry(layers.clone()).or_insert_with(|| {
-                        let v: Vec<Vec<(i32, i32)>> = layers.iter().flat_map(|l| polys.get(l).cloned().unwrap_or_default()).collect();
-                        Merged::new(&v)
-                    })
-                } else {
-                    &merged[&layers[0]]
-                };
+                if layers.len() > 1 && !unions.contains_key(layers) {
+                    unions.insert(layers.clone(), union_of(layers));
+                }
+                let get = |ls: &Vec<Layer>| if ls.len() > 1 { &unions[ls] } else { &merged[&ls[0]] };
+                let m = get(layers);
                 if r.interacting.is_empty() {
                     shape_rule(&r.kind, m, layers, &drawn)
                 } else {
-                    let l = union_of(&r.interacting);
-                    shape_rule(&r.kind, &interacting_part(m, &l), layers, &drawn)
+                    shape_rule(&r.kind, &interacting_part(m, get(&r.interacting)), layers, &drawn)
                 }
             }
             Kind::Space { layers, d } => {
@@ -1727,11 +1738,11 @@ pub fn check(lib: &Library, top: Option<&str>, rules: &[MaskRule]) -> Result<Vec
             }
             Kind::Expr { first, steps } => {
                 let get = |ls: &Vec<Layer>| if ls.len() > 1 { &unions[ls] } else { &merged[&ls[0]] };
-                let mut cur = Merged::from_tiles(&get(first).tiles);
+                let mut cur: Option<Merged> = None;
                 for (op, ls) in steps {
-                    cur = bool_step(&cur, *op, get(ls));
+                    cur = Some(bool_step(cur.as_ref().unwrap_or_else(|| get(first)), *op, get(ls)));
                 }
-                (0, every_polygon(&cur))
+                (0, every_polygon(cur.as_ref().unwrap_or_else(|| get(first))))
             }
             Kind::Sandwich { a, b, wlo, whi, s, run, dlo, dhi } => (*dlo, sandwiches(&merged[a], &merged[b], (*wlo, *whi), *s, *run, (*dlo, *dhi))),
             Kind::Eol { layer, d, eol_max, adj_min, ext, len_lt, len_ge, to } => {
@@ -3096,6 +3107,39 @@ mod tests {
         assert_eq!(count(n, vec![bx(1, 1, 0, 0, 260, 260), bx(2, 0, 260, 0, 600, 260)]), 0, "touching, no touch");
         assert!(parse("space2 T 1/1 2/0 170 touch").is_ok());
         assert!(parse("space T 1/1 170 touch").is_err());
+    }
+
+    /// Rule: the wide part of a region is the union of the wide parts of its connected pieces. On scattered
+    /// rectangles, many of them touching or overlapping, the piecewise answer is the region that opening
+    /// everything at once gives.
+    #[test]
+    fn the_wide_part_piece_by_piece_is_that_of_the_whole() {
+        let mut seed = 7u32;
+        let mut next = |n: i32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as i32 % n
+        };
+        let mut found = 0;
+        for _ in 0..80 {
+            let rects: Vec<Rect> = (0..30)
+                .map(|_| {
+                    // a coarse grid, so that edges and corners often meet
+                    let (x, y) = (10 * next(40), 10 * next(40));
+                    Rect { x0: x, y0: y, x1: x + 10 * (1 + next(8)), y1: y + 10 * (1 + next(8)) }
+                })
+                .collect();
+            let m = Merged::from_tiles(&rects);
+            for w in [5, 10, 30, 35, 60] {
+                let bb = bbox_of(&m.tiles).expect("thirty rectangles");
+                let whole = Merged::from_tiles(&opened(&m.tiles, &bb, w as i32));
+                let got = wide_part(&m, w);
+                let mut differ = boolean::boolean(&got.tiles, &whole.tiles, Op::Not);
+                differ.extend(boolean::boolean(&whole.tiles, &got.tiles, Op::Not));
+                assert!(differ.is_empty(), "w {w}: {differ:?}");
+                found += got.tiles.len();
+            }
+        }
+        assert!(found > 1000, "only {found} wide tiles: the test says nothing");
     }
 
     /// Rule (widespace): the part of the union wider than w facing the union side to side closer
