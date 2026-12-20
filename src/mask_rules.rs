@@ -810,7 +810,7 @@ impl Merged {
     /// Does the closed rectangle `q` meet the region: overlap, a shared edge, or a corner point?
     /// The index answers overlap only, so it is asked one unit wider and the closed comparison
     /// decides (a region marker is read by interaction, and a shape on its edge interacts).
-    fn touches(&self, q: &Rect) -> bool {
+    pub(crate) fn touches(&self, q: &Rect) -> bool {
         self.idx.within(q, 1, None).into_iter().any(|i| {
             let t = self.tiles[i as usize];
             t.x0 <= q.x1 && q.x0 <= t.x1 && t.y0 <= q.y1 && q.y0 <= t.y1
