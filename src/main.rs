@@ -733,7 +733,12 @@ fn deck_check(args: &[String]) {
     for f in &un.scripts {
         diag!("note: deck script read by running it (Tcl): {f}");
     }
-    let lib = Library::load_any(gds).unwrap_or_else(|e| {
+    let mut lib = Library::load_any(gds).unwrap_or_else(|e| {
+        diag!("error: {gds}: {e}");
+        exit(1);
+    });
+    // the layout on the deck's own grid: `grid` steps of it to one of the layout's
+    let grid = vyges_drc::deck_eval::to_deck_grid(&stmts, &mut lib).unwrap_or_else(|e| {
         diag!("error: {gds}: {e}");
         exit(1);
     });
@@ -755,6 +760,8 @@ fn deck_check(args: &[String]) {
         // --measure a,b: the deck's measurement statements (DFM PROPERTY) whose values each device carries
         let measures: Vec<String> = opt(args, "--measure").map(|m| m.split(',').map(String::from).collect()).unwrap_or_default();
         let d = vyges_drc::deck_eval::devices_measured(&stmts, &drawn, &texts, per_um, &models, &measures);
+        // places in the layout's own units
+        let at = |v: i32| f64::from(v) / f64::from(grid);
         let name = |n: usize| d.labels.get(&n).cloned().unwrap_or_else(|| format!("n{n}"));
         let ports: Vec<&str> = d.labels.values().map(String::as_str).collect();
         println!("* devices found by the deck in {top}\n.subckt {top} {}", ports.join(" "));
@@ -768,7 +775,7 @@ fn deck_check(args: &[String]) {
             let nets: Vec<String> = nets.iter().map(|&n| name(n)).collect();
             // each measured value to six significant digits, as a netlist parameter
             let props: String = x.props.iter().map(|(k, v)| format!(" {k}={:e}", format!("{v:.5e}").parse::<f64>().unwrap_or(*v))).collect();
-            println!("M{i} {} {}{props} $ at {} {} to {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0, x.at.x1, x.at.y1);
+            println!("M{i} {} {}{props} $ at {} {} to {} {}", nets.join(" "), x.model, at(x.at.x0), at(x.at.y0), at(x.at.x1), at(x.at.y1));
         }
         if all_labels {
             for (n, ts) in &d.named {

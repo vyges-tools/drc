@@ -406,6 +406,77 @@ pub type LayerSources = HashMap<String, Vec<(i16, Option<i16>)>>;
 /// decks set TEXT DEPTH PRIMARY, and labels in placed cells are not read.
 pub type Texts = BTreeMap<(i16, i16), Vec<(i32, i32, String)>>;
 
+/// Brings a layout to the grid the deck works on (`PRECISION n`, steps per user unit): a deck measures and grows by
+/// less than one step of a coarse layout (an edge by 0.0004 um on a 0.001 um grid), and rounding that to the
+/// layout's steps loses it. Everything in the library is multiplied; the factor is returned, 1 when the layout is
+/// as fine already or the deck does not say. `Err` when the statements disagree or a coordinate would not fit.
+pub fn to_deck_grid(stmts: &[Stmt], lib: &mut crate::layout::gds::Library) -> Result<i32, String> {
+    use crate::layout::gds::Element as E;
+    let mut want: BTreeSet<i64> = BTreeSet::new();
+    for s in stmts {
+        let Stmt::Plain { toks, .. } = s else { continue };
+        match &toks[..] {
+            [Tok::Word(w), Tok::Num(n)] if w.eq_ignore_ascii_case("PRECISION") && *n >= 1.0 && n.fract() == 0.0 => {
+                want.insert(*n as i64);
+            }
+            [Tok::Word(w), ..] if w.eq_ignore_ascii_case("PRECISION") => return Err("PRECISION form not read".into()),
+            _ => {}
+        }
+    }
+    let have = (1e-6 / lib.db_unit).round() as i64;
+    let n = match want.len() {
+        0 => return Ok(1),
+        1 => *want.first().expect("one value is in the set"),
+        _ => return Err(format!("the deck gives more than one PRECISION: {want:?}")),
+    };
+    if have < 1 || ((1e-6 / lib.db_unit) - have as f64).abs() > 1e-6 * have as f64 {
+        return Err(format!("the layout has {} steps per micron, not a whole number", 1e-6 / lib.db_unit));
+    }
+    // the smallest grid both lie on
+    let gcd = |mut a: i64, mut b: i64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let k = i32::try_from(n / gcd(n, have)).map_err(|_| format!("PRECISION {n} is too fine"))?;
+    if k == 1 {
+        return Ok(1);
+    }
+    let mut fits = true;
+    let mut up = |v: &mut i32| match v.checked_mul(k) {
+        Some(x) => *v = x,
+        None => fits = false,
+    };
+    for e in lib.cells.iter_mut().flat_map(|c| &mut c.elements) {
+        match e {
+            E::Boundary { pts, .. } | E::Box { pts, .. } | E::Aref { pts, .. } => {
+                for p in pts {
+                    up(&mut p.0);
+                    up(&mut p.1);
+                }
+            }
+            E::Path { width, pts, .. } => {
+                up(width);
+                for p in pts {
+                    up(&mut p.0);
+                    up(&mut p.1);
+                }
+            }
+            E::Sref { x, y, .. } | E::Text { x, y, .. } => {
+                up(x);
+                up(y);
+            }
+        }
+    }
+    if !fits {
+        return Err(format!("the layout does not fit in 32 bits on the deck's grid of {n} steps per micron"));
+    }
+    lib.db_unit /= f64::from(k);
+    lib.user_unit /= f64::from(k);
+    Ok(k)
+}
+
 /// The top cell's own text labels.
 pub fn texts_of(elements: &[crate::layout::gds::Element]) -> Texts {
     use crate::layout::gds::Element;
@@ -7989,6 +8060,31 @@ mod tests {
         let (st, dr) = read("LAYER R 1\nLAYER P 2\nH = HOLES R INNER\nHD = H INTERACT P\nCONNECT P\nDEVICE other HD P(A)\n", &nested);
         let d = devices(&st, &dr, &Texts::new(), 1000.0, &["other".to_string()]);
         assert_eq!((d.found.iter().map(|x| x.at.x0).collect::<Vec<_>>(), d.unsettled.len()), (vec![30], 0), "{d:?}");
+    }
+
+    /// Rule: the deck's PRECISION is the grid it works on. An edge grown by 0.0004 on a layout of 0.001 steps is there
+    /// on the deck's grid of 0.0001; the layout already as fine stays, two different values are refused.
+    #[test]
+    fn a_layout_is_brought_to_the_decks_grid() {
+        use crate::layout::gds::{Cell, Element, Library};
+        let read = |deck: &str, n: usize| {
+            let dir = std::env::temp_dir().join(format!("deck-grid-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("d.cal"), deck).unwrap();
+            crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap().0
+        };
+        let lib = || Library {
+            cells: vec![Cell { name: "T".into(), elements: vec![Element::Boundary { layer: 1, datatype: 0, pts: rect(0, 0, 100, 50) }] }],
+            ..Default::default()
+        };
+        let rule = "LAYER A 1\nR1 { AREA (EXPAND EDGE A INSIDE BY 0.0004) < 0.0002 }\n";
+        for (n, (head, k, found)) in [("PRECISION 10000\n", 10, 1), ("PRECISION 1000\n", 1, 0), ("", 1, 0)].into_iter().enumerate() {
+            let (st, mut l) = (read(&format!("{head}{rule}"), n), lib());
+            assert_eq!(to_deck_grid(&st, &mut l), Ok(k));
+            let got = run(&st, &drawn_of(&l.cells[0].elements), &Texts::new(), 1e-6 / l.db_unit, &[]).0;
+            assert_eq!((got[0].not_run.clone(), got[0].markers.len()), (None, found), "{head}");
+        }
+        assert!(to_deck_grid(&read("PRECISION 10000\nPRECISION 2000\n", 9), &mut lib()).is_err());
     }
 
     /// Rule: a DEVICE pin may be quoted, or have no name; then its place in a built-in element names it. A list of
