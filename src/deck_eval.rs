@@ -4720,6 +4720,7 @@ fn meet(a: &Rect, b: &Rect) -> bool {
 /// The devices of the DEVICE statements whose model is in `models`. Each polygon of the seed layer is one device. A
 /// pin is the polygon of its layer that meets the seed (overlaps it or shares a length of side); pins on one layer
 /// (source and drain) share out the polygons that meet it, left to right and bottom up, and a single one is all of them.
+/// A pin alone on its layer may be several polygons, when they are on one net; on two nets the device is not settled.
 /// One measurement statement evaluated: its primary layer's polygons, and per polygon the values of its properties.
 struct Measured {
     name: String,
@@ -4962,6 +4963,8 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                 match on.len() {
                     1 => pins.push((pin.clone(), on[0].1)),
                     n if n == same.len() => pins.push((pin.clone(), on[nth].1)),
+                    // one pin drawn as several shapes (the fingers of a capacitor): they are one pin when one net
+                    n if n > 1 && same.len() == 1 && on.iter().all(|x| x.1 == on[0].1) => pins.push((pin.clone(), on[0].1)),
                     n => {
                         why = Some(format!("pin {pin}: {n} shapes of its layer meet the device"));
                         break;
@@ -6129,6 +6132,29 @@ mod tests {
         let (st, _, _) = crate::deck::read_deck(&dir.join("w.cal"), &HashMap::new()).unwrap();
         let d = devices_measured(&st, &drawn, &Texts::new(), 1000.0, &m(&["nx"]), &m(&["NF"]));
         assert!(d.unsettled.len() == 1 && d.unsettled[0].contains("COUNT(LE)"), "{d:?}");
+    }
+
+    /// Rule: a pin alone on its layer may be drawn as several shapes, the plates of a capacitor with fingers. On one
+    /// net they are one pin; on two nets the device is not settled, and is said to be so.
+    #[test]
+    fn a_pin_of_several_shapes_on_one_net() {
+        let deck = "LAYER C 1\nLAYER P 2\nLAYER S 3\nLAYER K 4\nLAYER M 5\nCONNECT M P BY K\nCONNECT S\nDEVICE C(cx) C P S NETLIST\n";
+        let dir = std::env::temp_dir().join(format!("deck-dev-fingers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn: Drawn = BTreeMap::new();
+        for (l, r) in [
+            (1, rect(0, 0, 500, 100)), (2, rect(100, -50, 150, 200)), (2, rect(300, -50, 350, 200)), (3, rect(0, 0, 500, 100)),
+            (4, rect(110, 150, 130, 170)), (4, rect(310, 150, 330, 170)),
+        ] {
+            drawn.entry((l, 0)).or_default().push(r);
+        }
+        let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["cx".to_string()]);
+        assert!(d.found.is_empty() && d.unsettled.len() == 1 && d.unsettled[0].contains("pin POS: 2 shapes"), "{d:?}");
+        drawn.entry((5, 0)).or_default().push(rect(100, 140, 350, 180)); // the strap that joins the fingers
+        let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["cx".to_string()]);
+        assert!(d.unsettled.is_empty() && d.found.len() == 1 && d.found[0].pins.len() == 2, "{d:?}");
     }
 
     /// Rule: a DEVICE pin may be quoted, or have no name; then its place in a built-in element names it. A list of
