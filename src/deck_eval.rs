@@ -166,6 +166,15 @@ impl Region {
 
 /// The region of one measured pair (two edges `(x1, y1, x2, y2)` and their distance), for a check measured
 /// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
+/// `INT L cmp n OPPOSITE REGION [CENTERLINE w] [PARA ONLY] [PROJ cmp n [cmp n]]`.
+fn strips_form(form: &str) -> bool {
+    let Some((head, r)) = form.split_once(" OPPOSITE REGION") else { return false };
+    let r = r.strip_prefix(" CENTERLINE n").unwrap_or(r);
+    let r = r.strip_prefix(" PARA ONLY").unwrap_or(r);
+    let limits = |r: &str| r.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { ["<", "<=", ">", ">="].contains(&w) } else { w == "n" });
+    ["INT L == n", "INT L < n", "INT L <= n"].contains(&head) && (r.is_empty() || r.strip_prefix(" PROJ ").is_some_and(limits))
+}
+
 /// The layer whose polygons a definition selects from or cuts, so whose nets its pieces are on: the first operand of
 /// INTERACT, INSIDE, ..., AND, NOT, or of COPY, through parentheses.
 fn net_origin(its: &[Item]) -> Option<String> {
@@ -982,6 +991,10 @@ impl Ctx<'_> {
                 Some(e) => match ratio_expr(e, &get) {
                     // over a limit of more than 0: such a net is not
                     Err(w) if w == ZERO_OVER_ZERO && cmp.starts_with('>') && lim > 0.0 && prior.is_none() && !accumulate => continue,
+                    // a net with no shape of the layer given out: nothing to give
+                    Err(_) if prior.is_none() && !accumulate && st.get(&layers[0]).is_none_or(|x| x.0 <= 0.0) => continue,
+                    // x / 0 is under no limit (`AREA(a) / !!AREA(pad) < n` leaves out the nets with no pad)
+                    Err(w) if w == OVER_ZERO && cmp.starts_with('<') && prior.is_none() && !accumulate => continue,
                     r => r.map_err(|w| format!("form not run: {form} ({w})"))?,
                 },
                 None => get("AREA", &layers[0])? / g,
@@ -1840,6 +1853,22 @@ impl Ctx<'_> {
         got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
     }
 
+    /// The net of each polygon of an operand, in the order of [`components`].
+    fn nets_by_shape(&mut self, o: &Item, form: &str) -> Result<Vec<usize>, String> {
+        let v = self.value(o)?;
+        let nets = self.nets()?;
+        let from = match o {
+            Item::Layer(n) => Some(n.clone()),
+            Item::Group(g) => net_origin(g),
+            _ => None,
+        };
+        let x = from.and_then(|x| self.origin_in(&x, &nets)).ok_or_else(|| format!("form not run: {form} of shapes whose nets are not known"))?;
+        match self.pieces_of(v, &x, &nets)? {
+            Some(SelNet::Tiles((_, _, net, _))) => Ok(net),
+            _ => Err(format!("form not run: {form} with a shape not on one net")),
+        }
+    }
+
     /// `EXT A B < n ...` of every polygon of A with every one of B on its own, with the CONNECTED option read here. Two
     /// shapes that share area are not settled, unless CONNECTED leaves them out.
     fn each_pair(&mut self, its: &[Item], ops: &[&Item], form: &str) -> Result<Value, String> {
@@ -1860,25 +1889,8 @@ impl Ctx<'_> {
         }
         rest.retain(|i| !matches!(i, Item::Words(w) if w.is_empty()));
         let polygons = |m: &Merged| -> Vec<Vec<Rect>> { components(m).iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect() };
-        let nets_of = |cx: &mut Self, o: &Item, v: &Rc<Merged>| -> Result<(Vec<Vec<Rect>>, Vec<usize>), String> {
-            let nets = cx.nets()?;
-            let from = match o {
-                Item::Layer(n) => Some(n.clone()),
-                Item::Group(g) => net_origin(g),
-                _ => None,
-            };
-            let x = from.and_then(|x| cx.origin_in(&x, &nets)).ok_or_else(|| format!("form not run: {form} of shapes whose nets are not known"))?;
-            match cx.pieces_of(Value::Poly(v.clone()), &x, &nets)? {
-                Some(SelNet::Tiles((_, tiles, net, _))) => Ok((tiles, net)),
-                _ => Err(format!("form not run: {form} with a shape not on one net")),
-            }
-        };
-        let (pa, pb, na, nb) = if same.is_some() {
-            let ((pa, na), (pb, nb)) = (nets_of(self, ops[0], &a)?, nets_of(self, ops[1], &b)?);
-            (pa, pb, na, nb)
-        } else {
-            (polygons(&a), polygons(&b), Vec::new(), Vec::new())
-        };
+        let (pa, pb) = (polygons(&a), polygons(&b));
+        let (na, nb) = if same.is_some() { (self.nets_by_shape(ops[0], form)?, self.nets_by_shape(ops[1], form)?) } else { (Vec::new(), Vec::new()) };
         let tiles: Vec<Rect> = pb.iter().flatten().copied().collect();
         let owner: Vec<usize> = pb.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |_| k)).collect();
         let idx = RegionIndex::build(&tiles);
@@ -3954,17 +3966,18 @@ impl Ctx<'_> {
     fn centre_strips(&mut self, its: &[Item], form: &str, ops: &[&Item], nums: &[f64]) -> Result<Value, String> {
         let refuse = |why: &str| Err(format!("form not run: {form} {why}").trim_end().to_string());
         let words = |w: &str| Item::Words(w.split(' ').map(str::to_string).collect());
-        let runs: Vec<(String, i64)> = its
+        let centre = form.contains("CENTERLINE");
+        let cmps: Vec<String> = its.iter().filter_map(|i| if let Item::Cmp(c) = i { Some(c.clone()) } else { None }).collect();
+        let runs: Vec<(String, i64)> = cmps
             .iter()
-            .filter_map(|i| if let Item::Cmp(c) = i { Some(c.clone()) } else { None })
-            .zip(std::iter::once(nums[0]).chain(nums[2..].iter().copied()))
+            .cloned()
+            .zip(std::iter::once(nums[0]).chain(nums[1 + usize::from(centre)..].iter().copied()))
             .skip(1)
             .map(|(c, n)| (c, self.um(n)))
             .collect();
-        let Value::Results(r) = self.expr(&[words("INT"), ops[0].clone(), Item::Cmp("==".into()), Item::Num(nums[0]), words("OPPOSITE")])? else {
+        let Value::Results(r) = self.expr(&[words("INT"), ops[0].clone(), Item::Cmp(cmps[0].clone()), Item::Num(nums[0]), words("OPPOSITE")])? else {
             return refuse("");
         };
-        let w = self.um(nums[1]) as i32;
         let mut out = Vec::new();
         for m in r.iter() {
             let Marker::Edges { a, b, .. } = m else { return refuse("") };
@@ -3972,6 +3985,8 @@ impl Ctx<'_> {
             let k = usize::from(!flat);
             let (lo, hi) = (a[k].min(a[k + 2]).max(b[k].min(b[k + 2])), a[k].max(a[k + 2]).min(b[k].max(b[k + 2])));
             let (p, q) = (a[1 - k].min(b[1 - k]), a[1 - k].max(b[1 - k]));
+            // without CENTERLINE the whole of what lies between
+            let w = if centre { self.um(nums[1]) as i32 } else { q - p };
             if (q - p - w) % 2 != 0 || hi <= lo {
                 return refuse("(the strip lies off the grid, or the edges share no run)");
             }
@@ -4136,6 +4151,10 @@ impl Ctx<'_> {
             }
             return Ok(Some(found));
         }
+        if strips_form(&form) {
+            let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
+            return self.centre_strips(its, &form, &ops, &nums).map(Some);
+        }
         // EXT A B ... MEASURE ALL without OPPOSITE: shape by shape, so nothing between two shapes is in the way
         if has("MEASURE") && has("ALL") && !has("OPPOSITE") && !has("EXTENDED") && !bracket && ops.len() == 2
             && measurement(its).is_some_and(|m| m.0 == "EXT") && (form.starts_with("EXT L L < n ") || form.starts_with("EXT L L <= n ")) {
@@ -4158,7 +4177,7 @@ impl Ctx<'_> {
             };
             let d = (self.um(nums[0]) as i32).max(1);
             let want = if form.starts_with("EXT") { 270.0 } else { 90.0 };
-            let (mut ends, mut boxes) = (Vec::new(), Vec::new());
+            let (mut ends, mut boxes, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
             for ring in m.rings() {
                 for (k, e) in ring.iter().enumerate() {
                     let f = &ring[(k + 1) % ring.len()];
@@ -4173,6 +4192,7 @@ impl Ctx<'_> {
                     let (p, q) = (along(e.dir(), e.len(), -1), along(f.dir(), f.len(), 1));
                     ends.push(Edge { a: p, b: c });
                     ends.push(Edge { a: c, b: q });
+                    triangles.push(Polygon { hull: if want == 90.0 { vec![p, c, q, p] } else { vec![q, c, p, q] }, holes: Vec::new() });
                     boxes.push(Rect { x0: p.0.min(q.0), y0: p.1.min(q.1), x1: p.0.max(q.0), y1: p.1.max(q.1) });
                 }
             }
@@ -4181,6 +4201,7 @@ impl Ctx<'_> {
                 (false, true, true) => Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&boxes))))),
                 (false, false, false) => Ok(Some(Value::Results(Rc::new(boxes.iter().map(|r| Marker::Shape { rect: *r, value: 0 }).collect())))),
                 // REGION alone is the triangle between the two ends
+                (false, true, false) if !triangles.is_empty() => ba::boolean_polygons(&triangles, &[], Op::Or).map(|v| Some(angled_value(v))).map_err(refused),
                 _ if boxes.is_empty() => Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&[]))))),
                 _ => Ok(None),
             };
@@ -4299,16 +4320,10 @@ impl Ctx<'_> {
                 }
                 self.expr(&v)
             }
-            // INT A == n OPPOSITE REGION CENTERLINE w: in the middle between each pair of facing edges, a strip w wide
-            // over their common run
+            // INT A == n (or <) OPPOSITE REGION CENTERLINE w: in the middle between each pair of facing edges, a strip w
+            // wide over their common run; without CENTERLINE all between them
             // (PROJ: with a run of that length)
-            f if f.strip_prefix("INT L == n OPPOSITE REGION CENTERLINE n").is_some_and(|r| {
-                let r = r.strip_prefix(" PARA ONLY").unwrap_or(r);
-                r.is_empty() || r.strip_prefix(" PROJ ").is_some_and(|r| r.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { ["<", "<=", ">", ">="].contains(&w) } else { w == "n" }))
-            }) =>
-            {
-                self.centre_strips(its, form, ops, nums)
-            }
+            f if strips_form(f) => self.centre_strips(its, form, ops, nums),
             // ODD and EVEN: an option not read here, of a layer with nothing
             f if f.starts_with("L ENCLOSE L ") && self.is_empty(ops[0]) => nothing(),
             // a width range: the part at least (over) the one, less what is over (at least) the other
@@ -4357,6 +4372,10 @@ impl Ctx<'_> {
                 }
                 let t: Vec<&str> = f.split(' ').skip(3).collect();
                 let t = if t.first() == Some(&"L") { &t[1..] } else { &t[..] };
+                let (t, apart) = match t {
+                    [t @ .., "NOT", "CONNECTED"] => (t, true),
+                    t => (t, false),
+                };
                 let [c, "n", "SPACE", d, "n", "CENTERS"] = t else { return refuse("") };
                 let mids = |m: &Merged| -> Vec<(i64, i64, Vec<Rect>)> {
                     components(m)
@@ -4371,12 +4390,20 @@ impl Ctx<'_> {
                 let a = self.poly(ops[0])?;
                 let ma = mids(&a);
                 let mb = if ops.len() > 1 { mids(&*self.poly(ops[1])?) } else { ma.clone() };
+                // NOT CONNECTED: only neighbours on another net
+                let (na, nb) = if apart {
+                    let na = self.nets_by_shape(ops[0], &form)?;
+                    let nb = if ops.len() > 1 { self.nets_by_shape(ops[1], &form)? } else { na.clone() };
+                    (na, nb)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 // twice the distance, as the middles are kept twice over; rounded to a thousandth of a unit
                 let lim = (2.0 * nums[1] * self.per_um * 1000.0).round() / 1000.0;
                 let mut by_x: Vec<usize> = (0..mb.len()).collect();
                 by_x.sort_by_key(|&i| mb[i].0);
                 let mut keep = Vec::new();
-                for (x, y, ts) in &ma {
+                for (k, (x, y, ts)) in ma.iter().enumerate() {
                     let from = by_x.partition_point(|&i| ((mb[i].0 - x) as f64) < -lim);
                     let mut n = 0;
                     for &i in by_x[from..].iter().take_while(|&&i| ((mb[i].0 - x) as f64) <= lim) {
@@ -4388,6 +4415,9 @@ impl Ctx<'_> {
                             if mb[i].2 == *ts {
                                 continue;
                             }
+                        }
+                        if apart && na[k] == nb[i] {
+                            continue;
                         }
                         n += i64::from(compare_f(((dx * dx + dy * dy) as f64).sqrt(), d, lim));
                     }
@@ -5518,6 +5548,7 @@ fn first_measured(e: &[Item]) -> Option<String> {
 
 /// What [`ratio_expr`] says of 0 / 0: the decks write `x * !!AREA(g) / (y * !!AREA(g))` to leave a net without g out.
 const ZERO_OVER_ZERO: &str = "division by zero, of zero";
+const OVER_ZERO: &str = "division by zero";
 
 /// A NET AREA RATIO or DFM PROPERTY expression: numbers, AREA(l), PERIMETER(l), LENGTH(l), COUNT(l), + - * /,
 /// unary - and ! (1 for zero, else 0), parentheses; usual precedence. `get` refuses a function its form has not.
@@ -5542,7 +5573,7 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
             }
             *i += 1;
             let r = unary(e, i, get)?;
-            v = if op == "*" { v * r } else if r == 0.0 { return Err(if v == 0.0 { ZERO_OVER_ZERO } else { "division by zero" }.into()) } else { v / r };
+            v = if op == "*" { v * r } else if r == 0.0 { return Err(if v == 0.0 { ZERO_OVER_ZERO } else { OVER_ZERO }.into()) } else { v / r };
         }
         Ok(v)
     }
@@ -6941,7 +6972,9 @@ mod tests {
         // the square lies outside the L at its inner corner, inside at an outer one
         assert_eq!(one("(EXT A <= 0.005 ABUT == 90 INTERSECTING ONLY REGION EXTENTS) AND A", &l, &[]), Ok(0));
         assert_eq!(one("(INT A <= 0.005 ABUT == 90 INTERSECTING ONLY REGION EXTENTS) NOT A", &l, &[]), Ok(0));
-        assert!(one("EXT A < 0.005 ABUT == 90 INTERSECTING ONLY REGION", &l, &[]).is_err());
+        // REGION alone (interpretation): what the two ends span, a triangle, half the square
+        assert_eq!(one("AREA (EXT A <= 0.004 ABUT == 90 INTERSECTING ONLY REGION) == 0.000008", &l, &[]), Ok(1));
+        assert_eq!(one("(EXT A <= 0.005 ABUT == 90 INTERSECTING ONLY REGION) AND A", &l, &[]), Ok(0));
     }
 
     /// ENC with INSIDE ALSO, SYMMETRIC: what is found without them stands; a shape partly outside with no pair found is
@@ -7151,6 +7184,42 @@ mod tests {
         let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
         assert_eq!((got[0].not_run.clone(), got[0].markers.len()), (None, 2));
         assert!(got[1].not_run.as_deref().is_some_and(|w| w.contains("overlap")), "{:?}", got[1].not_run);
+    }
+
+    /// REGION of the corners (INTERSECTING ONLY) is the triangle over the measured ends; of facing edges, all between them.
+    #[test]
+    fn regions_of_corners_and_of_facing_edges() {
+        let a = [rect(0, 0, 100, 100)];
+        let keep = "K = INT A <= 0.02 ABUT == 90 REGION INTERSECTING ONLY\n";
+        // legs 20: the point (5, 5) lies in it, (15, 15) does not
+        assert_eq!(one(&format!("{keep}B AND K"), &a, &[rect(4, 4, 6, 6)]), Ok(1));
+        assert_eq!(one(&format!("{keep}B AND K"), &a, &[rect(14, 14, 16, 16)]), Ok(0));
+        let bars = [rect(0, 0, 14, 100), rect(200, 0, 214, 10)];
+        assert_eq!(one("INT A == 0.014 OPPOSITE REGION PARA ONLY PROJ >= 0.014", &bars, &[]), Ok(1));
+        assert_eq!(one("AREA (INT A < 0.02 OPPOSITE REGION PARA ONLY PROJ < 0.05) == 0.00014", &bars, &[]), Ok(1));
+    }
+
+    /// Rule: WITH NEIGHBOR ... NOT CONNECTED counts neighbours on other nets only; a net with none of the layer a ratio
+    /// gives out gives nothing, and x / 0 is under no limit.
+    #[test]
+    fn neighbours_on_other_nets_and_ratios_over_nothing() {
+        let deck = "LAYER V 1\nLAYER M 2\nCONNECT V M\n\
+                    R1 { WITH NEIGHBOR V >= 1 SPACE < 0.05 CENTERS NOT CONNECTED }\n\
+                    R2 { WITH NEIGHBOR V >= 1 SPACE < 0.05 CENTERS }\n\
+                    R3 { NET AREA RATIO V M < 9 [AREA(V)/!!AREA(M)] }\n";
+        let dir = std::env::temp_dir().join(format!("deck-nbr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        // vias 30 apart: two on one line, the third alone
+        let mut drawn = Drawn::new();
+        for x in [0, 30, 60] {
+            drawn.entry((1, 0)).or_default().push(rect(x, 0, x + 10, 10));
+        }
+        drawn.entry((2, 0)).or_default().push(rect(0, 0, 40, 10));
+        let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+        let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
+        assert_eq!(n, [(None, 2), (None, 3), (None, 2)]);
     }
 
     /// A measurement against a layer with nothing finds nothing, whatever its options; the edges not measured are all.
