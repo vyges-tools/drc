@@ -768,7 +768,7 @@ fn deck_check(args: &[String]) {
             let nets: Vec<String> = nets.iter().map(|&n| name(n)).collect();
             // each measured value to six significant digits, as a netlist parameter
             let props: String = x.props.iter().map(|(k, v)| format!(" {k}={:e}", format!("{v:.5e}").parse::<f64>().unwrap_or(*v))).collect();
-            println!("M{i} {} {}{props} $ at {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0);
+            println!("M{i} {} {}{props} $ at {} {} to {} {}", nets.join(" "), x.model, x.at.x0, x.at.y0, x.at.x1, x.at.y1);
         }
         if all_labels {
             for (n, ts) in &d.named {
