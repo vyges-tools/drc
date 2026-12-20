@@ -1840,6 +1840,79 @@ impl Ctx<'_> {
         got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
     }
 
+    /// `EXT A B < n ...` of every polygon of A with every one of B on its own, with the CONNECTED option read here. Two
+    /// shapes that share area are not settled, unless CONNECTED leaves them out.
+    fn each_pair(&mut self, its: &[Item], ops: &[&Item], form: &str) -> Result<Value, String> {
+        let (a, b) = (as_poly(self.value(ops[0])?)?, as_poly(self.value(ops[1])?)?);
+        let at = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("a measurement has a comparison");
+        let d = its.get(at + 1).and_then(|i| self.num(i)).map(|v| self.um(v)).ok_or_else(|| format!("form not run: {form}"))?;
+        // the words after the limit, less [NOT] CONNECTED
+        let mut same = None;
+        let mut rest: Vec<Item> = its[at..].to_vec();
+        for i in &mut rest {
+            if let Item::Words(w) = i {
+                if let Some(k) = w.iter().position(|x| x == "CONNECTED") {
+                    let not = k > 0 && w[k - 1] == "NOT";
+                    same = Some(!not);
+                    w.drain(k - usize::from(not)..=k);
+                }
+            }
+        }
+        rest.retain(|i| !matches!(i, Item::Words(w) if w.is_empty()));
+        let polygons = |m: &Merged| -> Vec<Vec<Rect>> { components(m).iter().map(|c| c.iter().map(|&i| m.tiles[i]).collect()).collect() };
+        let nets_of = |cx: &mut Self, o: &Item, v: &Rc<Merged>| -> Result<(Vec<Vec<Rect>>, Vec<usize>), String> {
+            let nets = cx.nets()?;
+            let from = match o {
+                Item::Layer(n) => Some(n.clone()),
+                Item::Group(g) => net_origin(g),
+                _ => None,
+            };
+            let x = from.and_then(|x| cx.origin_in(&x, &nets)).ok_or_else(|| format!("form not run: {form} of shapes whose nets are not known"))?;
+            match cx.pieces_of(Value::Poly(v.clone()), &x, &nets)? {
+                Some(SelNet::Tiles((_, tiles, net, _))) => Ok((tiles, net)),
+                _ => Err(format!("form not run: {form} with a shape not on one net")),
+            }
+        };
+        let (pa, pb, na, nb) = if same.is_some() {
+            let ((pa, na), (pb, nb)) = (nets_of(self, ops[0], &a)?, nets_of(self, ops[1], &b)?);
+            (pa, pb, na, nb)
+        } else {
+            (polygons(&a), polygons(&b), Vec::new(), Vec::new())
+        };
+        let tiles: Vec<Rect> = pb.iter().flatten().copied().collect();
+        let owner: Vec<usize> = pb.iter().enumerate().flat_map(|(k, g)| g.iter().map(move |_| k)).collect();
+        let idx = RegionIndex::build(&tiles);
+        let names = ["\u{1}a".to_string(), "\u{1}b".to_string()];
+        let mut out: Vec<Marker> = Vec::new();
+        let mut regions: Vec<Rect> = Vec::new();
+        for (i, p) in pa.iter().enumerate() {
+            let near: BTreeSet<usize> = p.iter().flat_map(|t| idx.overlaps(&grown(t, d as i32 + 1))).map(|k| owner[k as usize]).collect();
+            for j in near {
+                if same.is_some_and(|s| (na[i] == nb[j]) != s) {
+                    continue;
+                }
+                if p.iter().any(|t| pb[j].iter().any(|u| t.x0.max(u.x0) < t.x1.min(u.x1) && t.y0.max(u.y0) < t.y1.min(u.y1))) {
+                    return Err(format!("form not run: {form} with two shapes that overlap"));
+                }
+                for (n, g) in names.iter().zip([p, &pb[j]]) {
+                    self.locals.insert(n.clone(), Vec::new());
+                    self.local_memo.insert(n.clone(), Ok(Value::Poly(Rc::new(Merged::from_tiles(g)))));
+                }
+                let mut v = vec![Item::Words(vec!["EXT".into()]), Item::Layer(names[0].clone()), Item::Layer(names[1].clone())];
+                v.extend(rest.iter().cloned());
+                match self.expr(&v) {
+                    Ok(Value::Results(r)) => out.extend(r.iter().cloned()),
+                    Ok(v) => regions.extend(as_poly(v)?.tiles.iter().copied()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if rest.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "REGION"))) {
+            return Ok(Value::Poly(Rc::new(Merged::from_tiles(&regions))));
+        }
+        Ok(Value::Results(Rc::new(out)))
+    }
+
     /// A AND B NOT CONNECTED: where a polygon of A lies over one of B on another net.
     fn and_of_two_nets(&mut self, ops: &[&Item], form: &str) -> Result<Value, String> {
         if ops.iter().any(|o| self.is_empty(o)) {
@@ -4062,6 +4135,11 @@ impl Ctx<'_> {
                 }
             }
             return Ok(Some(found));
+        }
+        // EXT A B ... MEASURE ALL without OPPOSITE: shape by shape, so nothing between two shapes is in the way
+        if has("MEASURE") && has("ALL") && !has("OPPOSITE") && !has("EXTENDED") && !bracket && ops.len() == 2
+            && measurement(its).is_some_and(|m| m.0 == "EXT") && (form.starts_with("EXT L L < n ") || form.starts_with("EXT L L <= n ")) {
+            return self.each_pair(&without(&["MEASURE", "ALL"]), &ops, &form).map(Some);
         }
         // ABUT == 90 INTERSECTING ONLY: the corners themselves; for EXT those open to the outside (inner corners), for
         // INT the outer ones. In brackets, the two edge ends at each corner, as long as the limit; with REGION EXTENTS
@@ -7052,6 +7130,27 @@ mod tests {
         assert_eq!(one("DENSITY A [AREA(A)] >= 0.0029", &[l.clone()], &[]), Ok(0));
         assert_eq!(one("AREA (EXTENT A) == 0.006", &[l.clone()], &[]), Ok(1));
         assert!(one("EXTENT A", &[l, rect(200, 0, 210, 10)], &[]).is_err());
+    }
+
+    /// Rule: with MEASURE ALL a pair counts also where another shape stands between the two.
+    #[test]
+    fn measure_all_sees_past_what_stands_between() {
+        let deck = "LAYER M 1\nLAYER HI 2\nCONNECT M\nMH = M INTERACT HI\n\
+                    R1 { EXT M MH < 0.05 ABUT < 90 NOT CONNECTED SINGULAR MEASURE ALL }\n\
+                    R2 { EXT M HI < 0.05 ABUT < 90 SINGULAR MEASURE ALL }\n";
+        let dir = std::env::temp_dir().join(format!("deck-mall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        // lines 10 wide, 10 apart: the first is marked, and the second and third are within 50 of it
+        let mut drawn = Drawn::new();
+        for x in [0, 20, 40, 80] {
+            drawn.entry((1, 0)).or_default().push(rect(x, 0, x + 10, 100));
+        }
+        drawn.entry((2, 0)).or_default().push(rect(0, 0, 10, 100));
+        let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+        assert_eq!((got[0].not_run.clone(), got[0].markers.len()), (None, 2));
+        assert!(got[1].not_run.as_deref().is_some_and(|w| w.contains("overlap")), "{:?}", got[1].not_run);
     }
 
     /// A measurement against a layer with nothing finds nothing, whatever its options; the edges not measured are all.
