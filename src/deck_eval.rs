@@ -750,6 +750,10 @@ pub(crate) struct Ctx<'a> {
     /// the deck's PRECISION (its own units per micron), when stated
     pub precision: Option<f64>,
     pub memo: HashMap<String, Result<Value, String>>,
+    /// seconds spent so far in layers read by the layer being derived, and the layers that took a second or more
+    /// by themselves since the last rule ended
+    pub inner: f64,
+    pub slow: Vec<(String, f64)>,
     /// the definitions of the rule being evaluated, and their values (cleared per rule)
     pub locals: HashMap<String, Vec<Tok>>,
     pub local_memo: HashMap<String, Result<Value, String>>,
@@ -1602,6 +1606,7 @@ impl Ctx<'_> {
         }
         // a guard against a definition that reads itself
         self.memo.insert(name.to_string(), Err(format!("{name}{READS_ITSELF}")));
+        let (t0, before) = (std::time::Instant::now(), std::mem::take(&mut self.inner));
         let v = if let Some(toks) = self.defs.get(name) {
             let its = items(toks, self.sy);
             self.last_acc = None;
@@ -1631,6 +1636,11 @@ impl Ctx<'_> {
         } else {
             Err(format!("layer {name} is neither drawn nor derived"))
         };
+        let took = t0.elapsed().as_secs_f64();
+        if took - self.inner >= 1.0 {
+            self.slow.push((name.to_string(), took - self.inner));
+        }
+        self.inner = before + took;
         self.memo.insert(name.to_string(), v.clone());
         v
     }
@@ -2829,11 +2839,13 @@ impl Ctx<'_> {
                     let mut v = v.into_iter();
                     let pa = as_polygons(v.next().expect("two operands"))?;
                     let e = angled_edges(v.next().expect("two operands"))?;
+                    let near = Near::new(&e, edge_box);
                     return keep_angled(&pa, |p| {
                         let bb = grown(&hull_box(p), 1);
                         let bnd: Vec<Edge> = angled_edges(Value::Angled(Rc::new(vec![p.clone()])))?.to_vec();
-                        let n = e
-                            .iter()
+                        let n = near
+                            .at(&bb)
+                            .into_iter()
                             .filter(|x| {
                                 let q = Rect { x0: x.a.0.min(x.b.0), y0: x.a.1.min(x.b.1), x1: x.a.0.max(x.b.0), y1: x.a.1.max(x.b.1) };
                                 q.x0 <= bb.x1 && q.x1 >= bb.x0 && q.y0 <= bb.y1 && q.y1 >= bb.y0 && !coin_parts(x, &bnd).is_empty()
@@ -2846,12 +2858,15 @@ impl Ctx<'_> {
                 let want = !form.starts_with("L NOT");
                 let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
                 let mut keep: Vec<Rect> = Vec::new();
+                // only the edges near a polygon are looked at: there are as many of either as the layout has gates
+                let near = Near::new(&e, edge_box);
                 for c in components(&a) {
                     let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
                     let bb = grown(&bbox_of(&ts).expect("a polygon has a tile"), 1);
                     let bnd = Merged::from_tiles(&ts).edges();
-                    let n = e
-                        .iter()
+                    let n = near
+                        .at(&bb)
+                        .into_iter()
                         .filter(|x| {
                             let q = bbox_edge(x);
                             q.x0 <= bb.x1 && q.x1 >= bb.x0 && q.y0 <= bb.y1 && q.y1 >= bb.y0
@@ -3836,7 +3851,7 @@ impl Ctx<'_> {
                     _ => return Err(format!("form not run: {form}")),
                 }
                 let Value::Edges(k) = self.expr(&v)? else { return Err(format!("form not run: {form}")) };
-                Ok(Value::Edges(Rc::new(e.iter().filter(|x| !k.contains(x)).copied().collect())))
+                Ok(Value::Edges(Rc::new(edges_left(&e, &k))))
             }
             // ANGLE: edges by their angle to the x axis (0..90). Shapes here are rectilinear (a layer with an angled
             // edge does not run), so an edge is 0 or 90.
@@ -4378,7 +4393,7 @@ impl Ctx<'_> {
             }
             let all = self.edges(ops[0])?;
             let Value::Edges(k) = self.expr(&v)? else { return refuse("") };
-            return Ok(Value::Edges(Rc::new(all.iter().filter(|x| !k.contains(x)).copied().collect())));
+            return Ok(Value::Edges(Rc::new(edges_left(&all, &k))));
         }
         // A op B with a count: `!= n` is the rest of `== n`, `NOT op cmp n` the rest of `op cmp n`. A polygon with
         // none of B is where readings part (is a count of 0 compared, or never selected?): then not run.
@@ -4612,6 +4627,12 @@ struct ConvexSpec {
 fn corner_angle(i: &Edge, j: &Edge) -> f64 {
     let (a, b) = (i.dir(), j.dir());
     if i64::from(a.0) * i64::from(b.1) - i64::from(a.1) * i64::from(b.0) > 0 { 90.0 } else { 270.0 }
+}
+
+/// The edges of `all` that are not in `taken`, in the order of `all`.
+fn edges_left(all: &[Edge], taken: &[Edge]) -> Vec<Edge> {
+    let taken: std::collections::HashSet<_> = taken.iter().map(|e| (e.a, e.b)).collect();
+    all.iter().filter(|e| !taken.contains(&(e.a, e.b))).copied().collect()
 }
 
 /// CONVEX EDGE of an edge layer, ANGLE1 >= 0 ANGLE2 > 0 (no other condition read): the edges that meet another of the
@@ -4951,8 +4972,13 @@ impl<'b, T> Near<'b, T> {
 
     /// Those whose box meets the box of `e`, touching included, in the order given.
     fn to(&self, e: &Edge) -> Vec<&'b T> {
+        self.at(&edge_box(e))
+    }
+
+    /// Those whose box meets `r`, touching included, in the order given.
+    fn at(&self, r: &Rect) -> Vec<&'b T> {
         // one unit larger: the index finds a positive overlap only
-        self.index.overlaps(&grown(&edge_box(e), 1)).into_iter().map(|k| &self.all[k as usize]).collect()
+        self.index.overlaps(&grown(r, 1)).into_iter().map(|k| &self.all[k as usize]).collect()
     }
 }
 
@@ -6415,7 +6441,7 @@ pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models
 pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
     let run = |less_island| {
         let (_, _, d, met) =
-            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }), &|_, _| {});
+            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }), &|_, _, _| {});
         (d, met)
     };
     let (first, met) = run(false);
@@ -6484,18 +6510,21 @@ fn agreed(a: Devices, b: Devices) -> Devices {
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
-    run_told(stmts, drawn, texts, per_um, only, &|_, _| {})
+    run_told(stmts, drawn, texts, per_um, only, &|_, _, _| {})
 }
+
+/// Told at the end of a rule: the rule, its seconds, and the layers derived for it that took a second or more.
+pub type Told<'a> = &'a dyn Fn(&RuleRun, f64, &[(String, f64)]);
 
 /// `run`, with each rule and the seconds it took told as it ends: a whole deck on a whole block is long, and a
 /// silent run cannot be told from a stuck one.
-pub fn run_told(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], done: &dyn Fn(&RuleRun, f64)) -> (Vec<RuleRun>, Vec<String>) {
+pub fn run_told(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], done: Told) -> (Vec<RuleRun>, Vec<String>) {
     let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None, done);
     (runs, problems)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>, done: &dyn Fn(&RuleRun, f64)) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
+fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>, done: Told) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
     let (stmts, unexpanded) = expand_deck_macros(stmts);
     let stmts = &stmts[..];
     let tmap = text_map(stmts);
@@ -6579,6 +6608,8 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
             _ => None,
         }),
         memo: HashMap::new(),
+        inner: 0.0,
+        slow: Vec::new(),
         locals: HashMap::new(),
         local_memo: HashMap::new(),
         group_memo: HashMap::new(),
@@ -6641,7 +6672,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
                     Ok(b) => eval_rule(&mut cx, name, &b),
                     Err(why) => RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] },
                 };
-                done(&r, t0.elapsed().as_secs_f64());
+                done(&r, t0.elapsed().as_secs_f64(), &std::mem::take(&mut cx.slow));
                 out.push(r);
             }
         }
@@ -7446,6 +7477,42 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(2), Some(2)], "{r:?}");
+    }
+
+    /// Looking edges up by place finds every edge whose box meets the box asked about, also one that only touches it
+    /// at a corner: the same as walking through all of them.
+    #[test]
+    fn edges_near_a_box_are_those_a_scan_finds() {
+        let all: Vec<Edge> = (0..900)
+            .map(|i| {
+                let (x, y) = (10 * (i % 30), 10 * (i / 30));
+                Edge { a: (x, y), b: if i % 2 == 0 { (x + 10, y) } else { (x, y + 10) } }
+            })
+            .collect();
+        let near = Near::new(&all, edge_box);
+        for k in 0..50 {
+            let r = Rect { x0: 5 * k, y0: 4 * k, x1: 5 * k + 10 + k, y1: 4 * k + 25 };
+            let meets = |e: &&Edge| {
+                let q = edge_box(e);
+                q.x0 <= r.x1 && q.x1 >= r.x0 && q.y0 <= r.y1 && q.y1 >= r.y0
+            };
+            let scan: Vec<&Edge> = all.iter().filter(meets).collect();
+            assert!(!scan.is_empty());
+            assert_eq!(near.at(&r), scan, "box {r:?}");
+        }
+    }
+
+    /// `NOT LENGTH` is the edges that `LENGTH` leaves, in their order, an edge and its reverse being two. On a large
+    /// layer it must stay a lookup: a scan per edge took minutes on a block with a few hundred thousand gates.
+    #[test]
+    fn the_edges_left_keep_their_order_and_direction() {
+        let e = |a: (i32, i32), b: (i32, i32)| Edge { a, b };
+        let all = [e((0, 0), (9, 0)), e((9, 0), (0, 0)), e((9, 0), (9, 5)), e((0, 5), (0, 0))];
+        assert_eq!(edges_left(&all, &[all[1], all[3]]), vec![all[0], all[2]]);
+        let many: Vec<Edge> = (0..200_000).map(|i| e((i, 0), (i, 7))).collect();
+        let t0 = std::time::Instant::now();
+        assert_eq!(edges_left(&many, &many[..199_999]), vec![many[199_999]]);
+        assert!(t0.elapsed().as_secs() < 10, "not a lookup any more");
     }
 
     /// Rule (interpretation, contact as INTERACT reads it): INTERACT == n keeps the polygons of A meeting exactly

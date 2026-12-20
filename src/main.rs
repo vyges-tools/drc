@@ -796,12 +796,15 @@ fn deck_check(args: &[String]) {
         diag!("note: {} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
         exit(if unsettled.is_empty() { 0 } else { 4 });
     }
-    // --progress: every rule that took a second or more, and a line per 1000 rules
+    // --progress: every rule and every derived layer that took a second or more, and a line per 1000 rules
     let t0 = std::time::Instant::now();
     let told = args.iter().any(|a| a == "--progress");
     let count = std::cell::Cell::new(0usize);
-    let tell = |r: &vyges_drc::deck_eval::RuleRun, s: f64| {
+    let tell = |r: &vyges_drc::deck_eval::RuleRun, s: f64, layers: &[(String, f64)]| {
         count.set(count.get() + 1);
+        for (n, s) in layers.iter().filter(|_| told) {
+            eprintln!("  .. {:7.1} s  layer {n} took {s:.1} s", t0.elapsed().as_secs_f64());
+        }
         if told && (s >= 1.0 || count.get().is_multiple_of(1000)) {
             eprintln!("  .. {:7.1} s  rule {}: {} took {s:.1} s", t0.elapsed().as_secs_f64(), count.get(), r.name);
         }
