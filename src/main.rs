@@ -382,6 +382,22 @@ fn opt(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// The first argument after the file that is none of the command's options, or an option without its value. A
+/// mistyped option left unread would run something else than was asked for, and look like the answer to it.
+fn stray_argument(args: &[String], valued: &[&str], flags: &[&str]) -> Option<String> {
+    let mut rest = args.iter().skip(2);
+    while let Some(a) = rest.next() {
+        if valued.contains(&a.as_str()) {
+            if rest.next().is_none_or(|v| v.starts_with("--")) {
+                return Some(format!("{a} needs a value"));
+            }
+        } else if !flags.contains(&a.as_str()) {
+            return Some(format!("unknown argument {a}"));
+        }
+    }
+    None
+}
+
 /// Resolve a PDK collateral key (e.g. `drc_deck`) to a concrete path via the
 /// installed `vyges-pdk-store` resolver — the PDK adapter. Prefers the sibling
 /// binary next to this one, else falls back to PATH. Returns None if unavailable.
@@ -683,6 +699,13 @@ fn deck_check(args: &[String]) {
         diag!("error: `deck-check` needs a GDS path");
         exit(2);
     };
+    let valued = [
+        "--deck", "--env-file", "--set", "--top", "--rules", "--waive", "--waiver-report", "--markers", "--devices", "--measure",
+    ];
+    if let Some(e) = stray_argument(args, &valued, &["--nets", "--progress"]) {
+        diag!("error: `deck-check`: {e}");
+        exit(2);
+    }
     let Some(top_deck) = opt(args, "--deck") else {
         diag!("error: `deck-check` needs --deck TOP");
         exit(2);
