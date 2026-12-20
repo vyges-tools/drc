@@ -802,7 +802,7 @@ fn deck_check(args: &[String]) {
     let count = std::cell::Cell::new(0usize);
     let tell = |r: &vyges_drc::deck_eval::RuleRun, s: f64| {
         count.set(count.get() + 1);
-        if told && (s >= 1.0 || count.get() % 1000 == 0) {
+        if told && (s >= 1.0 || count.get().is_multiple_of(1000)) {
             eprintln!("  .. {:7.1} s  rule {}: {} took {s:.1} s", t0.elapsed().as_secs_f64(), count.get(), r.name);
         }
     };

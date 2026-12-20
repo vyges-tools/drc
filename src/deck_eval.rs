@@ -3910,8 +3910,10 @@ impl Ctx<'_> {
                     let a = angled_edges(v.next().expect("two operands"))?;
                     let b = as_polygons(v.next().expect("two operands"))?;
                     let mut out = Vec::new();
+                    let bounds = boundary_edges(&b)?;
+                    let near = NearSides::new(&b, &bounds);
                     for e in a.iter() {
-                        out.extend(angled_parts_by_sides(e, &b, inside, neg)?);
+                        out.extend(angled_parts_by_sides(e, &near, inside, neg)?);
                     }
                     return Ok(edges_value(out));
                 }
@@ -3926,7 +3928,8 @@ impl Ctx<'_> {
                 if let Some(v) = self.angled_values(&ops[..2])? {
                     let mut v = v.into_iter();
                     let (a, b) = (angled_edges(v.next().expect("two operands"))?, angled_edges(v.next().expect("two operands"))?);
-                    let kept: Vec<Edge> = a.iter().filter(|e| coin_parts(e, &b).is_empty() != want).copied().collect();
+                    let near = Near::new(&b, edge_box);
+                    let kept: Vec<Edge> = a.iter().filter(|e| coin_parts(e, near.to(e)).is_empty() != want).copied().collect();
                     return Ok(edges_value(kept));
                 }
                 let (a, be) = (self.edges(ops[0])?, self.edges(ops[1])?);
@@ -3968,8 +3971,9 @@ impl Ctx<'_> {
                     let mut v = v.into_iter();
                     let (a, b) = (angled_edges(v.next().expect("two operands"))?, angled_edges(v.next().expect("two operands"))?);
                     let coin = form == "L COIN EDGE L";
+                    let near = Near::new(&b, edge_box);
                     let out: Vec<Edge> = a.iter().flat_map(|e| {
-                        let on = coin_parts(e, &b);
+                        let on = coin_parts(e, near.to(e));
                         if coin { on.into_iter().map(|(p, q)| Edge { a: p, b: q }).collect::<Vec<_>>() } else { gaps(e, &on) }
                     }).collect();
                     return Ok(edges_value(out));
@@ -4932,11 +4936,47 @@ fn along(e: &Edge, p: (i32, i32)) -> i128 {
 /// A run along an edge: its two end points.
 type Run = ((i32, i32), (i32, i32));
 
+/// Edges or polygons found by place. Only one whose box meets an edge's box can meet the edge, so a whole layer
+/// asked about each edge of another is not walked through every time.
+struct Near<'b, T> {
+    all: &'b [T],
+    index: RegionIndex,
+}
+
+impl<'b, T> Near<'b, T> {
+    fn new(all: &'b [T], box_of: impl Fn(&T) -> Rect) -> Self {
+        let boxes: Vec<Rect> = all.iter().map(box_of).collect();
+        Near { all, index: RegionIndex::build(&boxes) }
+    }
+
+    /// Those whose box meets the box of `e`, touching included, in the order given.
+    fn to(&self, e: &Edge) -> Vec<&'b T> {
+        // one unit larger: the index finds a positive overlap only
+        self.index.overlaps(&grown(&edge_box(e), 1)).into_iter().map(|k| &self.all[k as usize]).collect()
+    }
+}
+
+fn edge_box(e: &Edge) -> Rect {
+    Rect { x0: e.a.0.min(e.b.0), y0: e.a.1.min(e.b.1), x1: e.a.0.max(e.b.0), y1: e.a.1.max(e.b.1) }
+}
+
+/// A polygon layer and its boundary edges, found by place.
+struct NearSides<'b> {
+    polys: Near<'b, Polygon>,
+    bounds: Near<'b, Edge>,
+}
+
+impl<'b> NearSides<'b> {
+    fn new(b: &'b [Polygon], bounds: &'b [Edge]) -> Self {
+        NearSides { polys: Near::new(b, hull_box), bounds: Near::new(bounds, edge_box) }
+    }
+}
+
 /// The parts of `e` lying on an edge of `b` (either direction), merged, in `e`'s direction.
-fn coin_parts(e: &Edge, b: &[Edge]) -> Vec<Run> {
+fn coin_parts<'f>(e: &Edge, b: impl IntoIterator<Item = &'f Edge>) -> Vec<Run> {
     use crate::layout::seg::{intersection, Crossing};
     let mut runs: Vec<Run> = b
-        .iter()
+        .into_iter()
         .filter_map(|f| match intersection((e.a, e.b), (f.a, f.b)) {
             Crossing::Overlap(p, q) => Some(if along(e, p) <= along(e, q) { (p, q) } else { (q, p) }),
             _ => None,
@@ -4973,13 +5013,19 @@ fn gaps(e: &Edge, on: &[Run]) -> Vec<Edge> {
     out
 }
 
+/// The edges of polygons, holes included.
+fn boundary_edges(b: &[Polygon]) -> Result<Vec<Edge>, String> {
+    Ok(angled_edges(Value::Angled(Rc::new(b.to_vec())))?.to_vec())
+}
+
 /// The parts of edge `e` with the polygons `b` on both sides (`inside`) or on neither side (not `inside`); `neg`
 /// the rest of `e` instead. `e` is cut where it meets `b`'s boundary; a part on that boundary has `b` on one
 /// side only, so it is neither; any other part is decided at its midpoint. A crossing between grid points is
 /// not run.
-fn angled_parts_by_sides(e: &Edge, b: &[Polygon], inside: bool, neg: bool) -> Result<Vec<Edge>, String> {
+fn angled_parts_by_sides(e: &Edge, b: &NearSides, inside: bool, neg: bool) -> Result<Vec<Edge>, String> {
     use crate::layout::seg::{intersection, Crossing};
-    let bounds: Vec<Edge> = angled_edges(Value::Angled(Rc::new(b.to_vec())))?.to_vec();
+    // a polygon away from the edge's box holds no point of the edge
+    let (polys, bounds) = (b.polys.to(e), b.bounds.to(e));
     let mut cuts = vec![e.a, e.b];
     for f in &bounds {
         match intersection((e.a, e.b), (f.a, f.b)) {
@@ -4990,13 +5036,13 @@ fn angled_parts_by_sides(e: &Edge, b: &[Polygon], inside: bool, neg: bool) -> Re
     }
     cuts.sort_by_key(|p| along(e, *p));
     cuts.dedup();
-    let on = coin_parts(e, &bounds);
+    let on = coin_parts(e, bounds.iter().copied());
     let mut out: Vec<Edge> = Vec::new();
     for w in cuts.windows(2) {
         let (p, q) = (w[0], w[1]);
         let mid = (i64::from(p.0) + i64::from(q.0), i64::from(p.1) + i64::from(q.1));
         let on_b = on.iter().any(|r| along(e, r.0) <= along(e, p) && along(e, q) <= along(e, r.1));
-        let class = if on_b { None } else { Some(inside_doubled(mid, b)) };
+        let class = if on_b { None } else { Some(inside_doubled(mid, &polys)) };
         let hit = class == Some(inside);
         if hit != neg {
             match out.last_mut() {
@@ -5009,7 +5055,7 @@ fn angled_parts_by_sides(e: &Edge, b: &[Polygon], inside: bool, neg: bool) -> Re
 }
 
 /// Is the point `(x2 / 2, y2 / 2)` inside the polygons (it lies on none of their edges)?
-fn inside_doubled(m: (i64, i64), ps: &[Polygon]) -> bool {
+fn inside_doubled(m: (i64, i64), ps: &[&Polygon]) -> bool {
     let mut w = 0i64;
     for r in ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)) {
         for s in r.windows(2) {
@@ -5140,8 +5186,10 @@ fn any_angle_check_between(
     // it (which the polygon reading reports as a meeting at distance 0) has no settled reading for a bare edge
     if spec.kind == any_measure::Kind::Enc {
         if let (AnyOperand::Edges(es), Some(pb)) = (a, b.and_then(AnyOperand::polys)) {
+            let bounds = boundary_edges(pb)?;
+            let near = NearSides::new(pb, &bounds);
             for &(p, q) in es.iter() {
-                if !angled_parts_by_sides(&Edge { a: p, b: q }, pb, false, false)?.is_empty() {
+                if !angled_parts_by_sides(&Edge { a: p, b: q }, &near, false, false)?.is_empty() {
                     return Err(format!("form not run: {form} with an inner edge outside the outer layer"));
                 }
             }
@@ -7287,9 +7335,9 @@ mod tests {
     #[test]
     fn density_of_the_layout_and_extent_of_a_layer() {
         let l = vec![(0, 0), (100, 0), (100, 20), (20, 20), (20, 60), (0, 60)];
-        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0028", &[l.clone()], &[]), Ok(1));
-        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0029", &[l.clone()], &[]), Ok(0));
-        assert_eq!(one("AREA (EXTENT A) == 0.006", &[l.clone()], &[]), Ok(1));
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0028", std::slice::from_ref(&l), &[]), Ok(1));
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0029", std::slice::from_ref(&l), &[]), Ok(0));
+        assert_eq!(one("AREA (EXTENT A) == 0.006", std::slice::from_ref(&l), &[]), Ok(1));
         assert!(one("EXTENT A", &[l, rect(200, 0, 210, 10)], &[]).is_err());
     }
 
