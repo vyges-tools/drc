@@ -648,13 +648,13 @@ fn respelt(its: &[Item], layers: &std::collections::HashSet<String>) -> Option<V
     any.then_some(out)
 }
 
-/// A reading of HOLES for a hole holding an island of the layer, which no public source settles: whether INNER
-/// leaves such a hole out (else only one holding another hole of the layer), and whether the output is the filled
-/// hole or the hole less its island. [`devices_measured`] runs every reading and keeps what they agree on; a rule
+/// A reading of HOLES for a hole holding an island of the layer, which no public source settles: whether the output
+/// is the filled hole or the hole less its island. INNER keeps such a hole (it leaves out only one holding another
+/// hole): decks define a device as the INNER hole of a ring with the device's middle, of the ring's layer, in it,
+/// and left out, none of them could ever be found. [`devices_measured`] runs every reading and keeps what they agree on; a rule
 /// check runs none.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct HoleReading {
-    inner_drops: bool,
     less_island: bool,
 }
 
@@ -2127,7 +2127,7 @@ impl Ctx<'_> {
         let (inner, empty) = (form.contains("INNER"), form.contains("EMPTY") || ops.len() > 1);
         let island = |nested: bool| -> Result<Option<bool>, String> {
             match reading {
-                Some(h) if nums.is_empty() => Ok((!empty && !(inner && (nested || h.inner_drops))).then_some(h.less_island)),
+                Some(h) if nums.is_empty() => Ok((!empty && !(inner && nested)).then_some(h.less_island)),
                 _ => Err(format!("form not run: {form} (a hole holds an island of the layer)")),
             }
         };
@@ -6243,19 +6243,19 @@ pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models
 /// A device with no such polygon, or with more than one, is not settled.
 ///
 /// A hole holding an island of its layer has no settled output in HOLES. When the layout has one where the deck
-/// asks, the devices are found under every reading and only those that come out the same in all are kept; the
+/// asks, the devices are found under both readings and only those that come out the same in both are kept; the
 /// others are not settled.
 pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
-    let run = |inner_drops, less_island| {
+    let run = |less_island| {
         let (_, _, d, met) =
-            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { inner_drops, less_island }));
+            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }));
         (d, met)
     };
-    let (first, met) = run(false, false);
+    let (first, met) = run(false);
     if !met {
         return first;
     }
-    [(true, false), (false, true), (true, true)].into_iter().fold(first, |d, (a, b)| agreed(d, run(a, b).0))
+    agreed(first, run(true).0)
 }
 
 /// What two readings of one layout agree on: the devices of the same model at the same seed, with the same
@@ -7974,6 +7974,12 @@ mod tests {
         );
         let d = devices(&st, &dr, &Texts::new(), 1000.0, &["same".to_string()]);
         assert_eq!((d.found.len(), d.unsettled.len()), (2, 0), "{d:?}");
+        let d = devices(&st, &dr, &Texts::new(), 1000.0, &["other".to_string()]);
+        // INNER keeps the hole with the island, and P meets it beside the island: found in both readings
+        assert_eq!((d.found.iter().map(|x| x.at.x0).collect::<Vec<_>>(), d.unsettled.len()), (vec![10, 210], 0), "{d:?}");
+        // P on the island: in the hole when it is filled, not in it when the island is taken out
+        let on: Vec<_> = shapes.iter().cloned().map(|(k, p)| (k, if k == (2, 0) && p == rect(20, 20, 30, 30) { rect(45, 45, 50, 50) } else { p })).collect();
+        let (st, dr) = read("LAYER R 1\nLAYER P 2\nH = HOLES R INNER\nHD = H INTERACT P\nCONNECT P\nDEVICE other HD P(A)\nR1 { COPY H }\n", &on);
         let d = devices(&st, &dr, &Texts::new(), 1000.0, &["other".to_string()]);
         assert_eq!(d.found.iter().map(|x| x.at.x0).collect::<Vec<_>>(), [210], "the plain ring's only: {d:?}");
         assert!(d.unsettled.len() == 1 && d.unsettled[0].starts_with("other at (10, 10): depends on how HOLES"), "{d:?}");
