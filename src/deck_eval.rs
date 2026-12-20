@@ -2890,10 +2890,11 @@ impl Ctx<'_> {
                 if let Some(v) = self.angled_operands(&ops[..2])? {
                     let want = !form.starts_with("L NOT");
                     let cmp = form.split(' ').rev().nth(1).filter(|c| ["==", ">", "<", ">=", "<="].contains(c));
+                    let near = Near::new(&v[1], hull_box);
                     return keep_angled(&v[0], |p| {
                         let bb = hull_box(p);
                         let mut n = 0i64;
-                        for q in v[1].iter() {
+                        for q in near.at(&bb) {
                             let qb = hull_box(q);
                             if qb.x0 >= bb.x0 && qb.x1 <= bb.x1 && qb.y0 >= bb.y0 && qb.y1 <= bb.y1
                                 && ba::boolean_polygons(std::slice::from_ref(q), std::slice::from_ref(p), Op::Not).map_err(refused)?.is_empty()
@@ -2915,12 +2916,15 @@ impl Ctx<'_> {
                     })
                     .collect();
                 let mut keep: Vec<Rect> = Vec::new();
+                // only those near a polygon are looked at: there may be as many of either as the layout has vias
+                let near = Near::new(&bs, |q| q.0);
                 for c in components(&a) {
                     let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
                     let bb = bbox_of(&ts).expect("a polygon has a tile");
                     let m = Merged::from_tiles(&ts);
-                    let n = bs
-                        .iter()
+                    let n = near
+                        .at(&bb)
+                        .into_iter()
                         .filter(|(q, bts, ar)| {
                             q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1
                                 && bts.iter().map(|t| shared(t, &m)).sum::<i64>() == *ar
