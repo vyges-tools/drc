@@ -5689,7 +5689,13 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
         }
     }
     let rules = stmts.iter().filter_map(|s| if let Stmt::Plain { toks, .. } = s { device_rule(toks) } else { None });
-    let rules: Vec<DeviceRule> = rules.filter(|d| models.iter().any(|m| m.eq_ignore_ascii_case(&d.model))).collect();
+    let rules: Vec<DeviceRule> = rules.collect();
+    // how many statements have each seed layer
+    let mut variants: HashMap<String, usize> = HashMap::new();
+    for d in &rules {
+        *variants.entry(d.seed.clone()).or_default() += 1;
+    }
+    let rules: Vec<DeviceRule> = rules.into_iter().filter(|d| models.iter().any(|m| m.eq_ignore_ascii_case(&d.model))).collect();
     // a model asked for that no readable DEVICE statement gives is said, not left out: its devices would be missing
     for m in models {
         if !rules.iter().any(|d| d.model.eq_ignore_ascii_case(m)) {
@@ -5798,6 +5804,8 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                 let missing = aux.iter().find_map(|(l, v)| match v {
                     Ok(m) if met(m) => None,
                     Ok(_) => Some(format!("no shape of auxiliary layer {l} meets it")),
+                    // a layer not read matters where it tells one statement from another
+                    Err(_) if variants[&d.seed] == 1 => None,
                     Err(e) => Some(format!("auxiliary layer {l}: {e}")),
                 });
                 if let Some(m) = missing {
@@ -7454,6 +7462,24 @@ mod tests {
             put(2, rect(100, 0, 150, 100));
             for l in aux {
                 put(l, rect(-200, -200, 300, 300));
+            }
+            let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["rx".to_string()]);
+            assert_eq!((d.found.len(), d.unsettled.len()), (found, unsettled), "{d:?}");
+        }
+    }
+
+    /// Rule: an auxiliary layer this reader cannot read stops a device only where another statement has the same seed.
+    #[test]
+    fn an_unread_auxiliary_layer_of_the_only_statement() {
+        let one = "LAYER RES 1\nLAYER SD 2\nODD = DFM NOSUCH RES\nCONNECT SD\nDEVICE R(rx) RES SD(A) SD(B) (A B) <ODD>\n";
+        let dir = std::env::temp_dir().join(format!("deck-aux1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (more, found, unsettled) in [("", 1, 0), ("DEVICE R(ry) RES SD(A) SD(B) (A B) <SD>\n", 0, 1)] {
+            std::fs::write(dir.join("d.cal"), format!("{one}{more}")).unwrap();
+            let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+            let mut drawn = Drawn::new();
+            for (l, x0, x1) in [(1, 0, 100), (2, -50, 0), (2, 100, 150)] {
+                drawn.entry((l, 0)).or_default().push(rect(x0, 0, x1, 100));
             }
             let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["rx".to_string()]);
             assert_eq!((d.found.len(), d.unsettled.len()), (found, unsettled), "{d:?}");
