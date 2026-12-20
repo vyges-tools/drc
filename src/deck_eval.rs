@@ -2652,7 +2652,25 @@ impl Ctx<'_> {
                     // a shape nowhere near B is enclosed by nothing: no pair (OUTSIDE ALSO asks for those, and
                     // is not run here). A deck's `ENC BP ZG < d` would else fire on every layout without ZG
                     let b = self.poly(ops[1])?;
-                    within_lim(&meeting(&a, &b), &b, d, incl)
+                    // a shape crossing B's edge is measured where it lies inside; the crossing is no pair of its own
+                    // (a deck's `gate ENC diffusion < d` runs on gates that all cross the diffusion's edge)
+                    let m = meeting(&a, &b);
+                    let mut r = within_lim(&m, &b, d, incl);
+                    r.retain(|x| !matches!(x, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. }));
+                    let zero = |b: [i32; 4]| Marker::Edges { a: b, b, value: 0 };
+                    let eb = b.edges();
+                    // (distance 0, which only ABUT takes in)
+                    for e in if abut { edges_and(&m.edges(), &eb) } else { Vec::new() } {
+                        // on B's edge from inside: the solids on the same side
+                        if eb.iter().any(|f| f.axis() == e.axis() && f.dir().0.signum() == e.dir().0.signum() && f.dir().1.signum() == e.dir().1.signum() && !edges_and(&[e], &[*f]).is_empty()) {
+                            r.push(zero([e.a.0, e.a.1, e.b.0, e.b.1]));
+                        }
+                    }
+                    if let (true, Some(x)) = (singular, bbox_of(&m.tiles)) {
+                        let out = Merged::from_tiles(&boolean::boolean(&[grown(&x, 2)], &b.tiles, Op::Not));
+                        r.extend(corner_touches(&m, &out));
+                    }
+                    r
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
                     let mut r = ext_pairs_lim(&open_parts(&a, &b), &open_parts(&b, &a), d, incl, &a, &b, None);
@@ -2668,9 +2686,6 @@ impl Ctx<'_> {
                     r
                 };
                 let mut r = r;
-                if no_abut && r.iter().any(|m| matches!(m, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. })) {
-                    return Err(format!("form not run: {form} without ABUT where a shape touches, crosses or lies outside the outer layer"));
-                }
                 if enc && !singular {
                     r.retain(|m| !matches!(m, Marker::Edges { a, value: 0, .. } if a[0] == a[2] && a[1] == a[3]));
                 }
@@ -4566,25 +4581,6 @@ fn any_angle_check_between(
     if let Some((pa, pb)) = between {
         found.retain(|f| (on_boundary_of(f.e1, pa) && on_boundary_of(f.e2, pb)) || (on_boundary_of(f.e1, pb) && on_boundary_of(f.e2, pa)));
     }
-    // ENC with inner shapes not inside the outer layer (as the orthogonal ENC reads it): each piece where the
-    // inner layer meets the outside of the outer layer is one result at distance 0, in place of the touching pairs
-    let mut meetings: Vec<Marker> = Vec::new();
-    if let (any_measure::Kind::Enc, Some(pa), Some(pb)) = (spec.kind, a.polys(), b.and_then(AnyOperand::polys)) {
-        if !ba::boolean_polygons(pa, pb, Op::Not).map_err(refused)?.is_empty() {
-            if region {
-                return Err(format!("form not run: {form} REGION on angled shapes with a shape of the inner layer not inside the outer layer"));
-            }
-            if conn.is_some() {
-                return Err(format!("form not run: {form} CONNECTED on angled shapes with a shape of the inner layer not inside the outer layer"));
-            }
-            found.retain(|f| !f.touch);
-            meetings = any_measure::outside_meetings(pa, pb)
-                .map_err(refused)?
-                .into_iter()
-                .map(|(lo, hi)| Marker::Edges { a: [lo.0, lo.1, hi.0, hi.1], b: [lo.0, lo.1, hi.0, hi.1], value: 0 })
-                .collect();
-        }
-    }
     // CONNECTED: pairs whose two polygons are on one net; NOT CONNECTED: on two. As on orthogonal shapes, a pair of
     // one edge with itself (abutting shapes, a point touch) is not run.
     if let Some((same, nets)) = conn {
@@ -4607,7 +4603,6 @@ fn any_angle_check_between(
             found
                 .iter()
                 .map(|f| Marker::Edges { a: [f.e1.0 .0, f.e1.0 .1, f.e1.1 .0, f.e1.1 .1], b: [f.e2.0 .0, f.e2.0 .1, f.e2.1 .0, f.e2.1 .1], value: f.value })
-                .chain(meetings)
                 .collect(),
         )));
     }
@@ -6092,8 +6087,8 @@ mod tests {
         ];
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
-        // ENC: the two that touch; A3 has nothing around it
-        assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), Some(2)], "{r:?}");
+        // ENC: none has a B around it
+        assert_eq!(c, [Some(1), Some(2), Some(2), Some(3), Some(0)], "{r:?}");
     }
 
     /// Rule: a measurement pairs edges of its operands, so an edge-layer operand with no edges (ANGLE == 45 of
@@ -6497,6 +6492,23 @@ mod tests {
         for (d, want) in [(0.02, 0), (0.021, 1)] {
             assert_eq!(one(&format!("E = ANGLE B == 0\nA ENC E < {d} ABUT < 90 OPPOSITE SYMMETRIC"), &[rect(10, 20, 110, 119)], &b), Ok(want));
         }
+    }
+
+    /// Rule: a shape crossing the outer layer's edge is measured where it lies inside; the crossing is no pair. A deck's
+    /// `gate ENC diffusion < d` asks how far diffusion reaches past the gate's sides, and every gate crosses it.
+    #[test]
+    fn a_crossing_is_not_an_enclosure_of_zero() {
+        let diffusion = [rect(0, 0, 300, 100)];
+        let rule = "ENC A B < 0.05 ABUT < 90 SINGULAR";
+        assert_eq!(one(rule, &[rect(100, -50, 200, 150)], &diffusion), Ok(0));
+        assert_eq!(one(rule, &[rect(30, -50, 200, 150)], &diffusion), Ok(1), "30 past the left side");
+        // the gate's side on the diffusion's: distance 0
+        assert_eq!(one(rule, &[rect(0, -50, 100, 150)], &diffusion), Ok(1));
+        assert_eq!(one("ENC A B < 0.05 SINGULAR", &[rect(0, -50, 100, 150)], &diffusion), Ok(0));
+        // the same with one corner cut at 45 degrees
+        let cut = [vec![(0, 0), (300, 0), (300, 80), (280, 100), (0, 100)]];
+        assert_eq!(one(rule, &[rect(100, -50, 200, 150)], &cut), Ok(0));
+        assert_eq!(one(rule, &[rect(30, -50, 200, 150)], &cut), Ok(1));
     }
 
     /// OFFGRID counts in the deck's PRECISION (10000 here: 10 is one nanometre); a quoted name is a layer.
@@ -7180,8 +7192,8 @@ mod tests {
         assert!(d.unsettled.is_empty() && d.found.len() == 1 && d.found[0].pins.len() == 2, "{d:?}");
     }
 
-    /// Rule: ENC without ABUT differs from ENC with it only at shapes that touch: it runs where none does, with the
-    /// same result, and not where one does.
+    /// Rule: ENC without ABUT differs from ENC with it only at edges on the outer edge, distance 0, which it leaves
+    /// out. A shape across the outer edge is measured where it lies inside; the crossing is no pair.
     #[test]
     fn enclosure_without_abut_runs_where_nothing_touches() {
         let deck = "LAYER A 1\nLAYER B 2\nR1 { COPY (ENC A B <= 0.05 OPPOSITE REGION) }\nR2 { COPY (ENC A B < 0.05 ABUT < 90 OPPOSITE REGION) }\n";
@@ -7191,10 +7203,10 @@ mod tests {
         assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 2)], "{got:?}");
         let touching = vec![((1, 0), rect(0, 100, 60, 120)), ((2, 0), rect(0, 0, 100, 220))];
         let got = go(deck, &touching);
-        assert!(got[0].1.as_deref().is_some_and(|w| w.ends_with("without ABUT where a shape touches, crosses or lies outside the outer layer")), "{got:?}");
+        assert_eq!((got[0].1.clone(), got[0].2), (None, 1), "{got:?}");
         let across = vec![((1, 0), rect(-20, 100, 60, 120)), ((2, 0), rect(0, 0, 100, 220))];
         let got = go(deck, &across);
-        assert!(got[0].1.is_some(), "{got:?}");
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 1), (true, 1)], "{got:?}");
     }
 
     /// Rule: layer names do not differ by case alone. A word that fits two names is
@@ -8639,8 +8651,8 @@ mod tests {
     /// Rule (interpretation, see `any_measure`): EXT / INT / ENC run on angled shapes with a Euclidean measurement
     /// decided exactly. A and the second A bar are two parallel 45-degree bars 170 / sqrt(2) = 120.2 apart;
     /// D is a diamond 500 sqrt(2) = 707.1 across; T a triangle with two 45-degree corners; P a diamond inside
-    /// the larger diamond Q by 50 / sqrt(2) = 35.4; X a box crossing Q (one result at 0: its part outside Q, as
-    /// the orthogonal ENC reports a shape not inside the outer layer). With REGION the area between a pair is
+    /// the larger diamond Q by 50 / sqrt(2) = 35.4; X a box outside Q meeting it at one
+    /// corner (nothing is around it: no result). With REGION the area between a pair is
     /// output where it is exact with its vertices on the grid; a touching pair, a pair whose edges run past
     /// each other (outside OPPOSITE), and a vertex off the grid are not run by name. The four OPPOSITE bands
     /// around P meet at points only: four polygons. E45, the 45-degree edges of A, is an edge layer measured with
@@ -8670,7 +8682,7 @@ mod tests {
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(
             ran,
-            [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1), ("R5", 0), ("R6", 2), ("R7", 0), ("R9", 4), ("R10", 0), ("R12", 4), ("R13", 1), ("R15", 1), ("R16", 1), ("R17", 0), ("R18", 2), ("R19", 0)],
+            [("R1", 1), ("R2", 0), ("R3", 1), ("R4", 1), ("R5", 0), ("R6", 2), ("R7", 0), ("R9", 4), ("R10", 0), ("R12", 4), ("R13", 0), ("R15", 1), ("R16", 1), ("R17", 0), ("R18", 2), ("R19", 0)],
             "{got:?}"
         );
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
