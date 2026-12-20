@@ -2801,8 +2801,8 @@ impl Ctx<'_> {
                     )),
                 }
             }
-            // WITH EDGE: the polygons of A with an edge of E lying on their boundary (over a run of positive
-            // length); `cmp n` counts those edges of E; NOT WITH EDGE the rest of A.
+            // WITH EDGE: the polygons of A with an edge of E lying on their boundary over a run of positive length, the
+            // edge of E longer or not (decks take the corner pieces of line ends out so); `cmp n` counts those edges of E; NOT WITH EDGE the rest of A.
             "L WITH EDGE L" | "L NOT WITH EDGE L" | "L WITH EDGE L == n" | "L WITH EDGE L > n" | "L WITH EDGE L < n"
             | "L WITH EDGE L >= n" | "L WITH EDGE L <= n" => {
                 if let Some(v) = self.angled_values(&ops[..2])? {
@@ -2818,7 +2818,7 @@ impl Ctx<'_> {
                             .iter()
                             .filter(|x| {
                                 let q = Rect { x0: x.a.0.min(x.b.0), y0: x.a.1.min(x.b.1), x1: x.a.0.max(x.b.0), y1: x.a.1.max(x.b.1) };
-                                q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1 && !coin_parts(x, &bnd).is_empty()
+                                q.x0 <= bb.x1 && q.x1 >= bb.x0 && q.y0 <= bb.y1 && q.y1 >= bb.y0 && !coin_parts(x, &bnd).is_empty()
                             })
                             .count() as i64;
                         Ok(cmp.map_or(n > 0, |c| compare(n, c, nums[0].round() as i64)) == want)
@@ -2836,7 +2836,7 @@ impl Ctx<'_> {
                         .iter()
                         .filter(|x| {
                             let q = bbox_edge(x);
-                            q.x0 >= bb.x0 && q.x1 <= bb.x1 && q.y0 >= bb.y0 && q.y1 <= bb.y1
+                            q.x0 <= bb.x1 && q.x1 >= bb.x0 && q.y0 <= bb.y1 && q.y1 >= bb.y0
                                 && !edges_and(std::slice::from_ref(*x), &bnd).is_empty()
                         })
                         .count() as i64;
@@ -9554,6 +9554,20 @@ mod tests {
         assert!(why("R11").contains("run past each other"), "{got:?}");
         assert!(why("R14").contains("A not in the connectivity"), "{got:?}");
         assert!(why("R20").contains("inner edge outside the outer layer"), "{got:?}");
+    }
+
+    /// Rule: WITH EDGE needs part of an edge, not a whole one: the corner piece (REGION of INTERSECTING ONLY, legs 25)
+    /// has only part of the line's end on its boundary, and `NOT WITH EDGE end` must take it out. The bar's two ends
+    /// are 60 long; the square, 100 a side, keeps its four corners.
+    #[test]
+    fn with_edge_takes_part_of_an_edge() {
+        let a = [rect(0, 0, 400, 60), rect(1000, 0, 1100, 100)];
+        let near = [rect(10, 5, 12, 7), rect(1005, 5, 1007, 7)];
+        for (region, left) in [("REGION", 4), ("REGION EXTENTS", 4)] {
+            let k = format!("END = LENGTH A <= 0.08\nK = (INT A <= 0.025 ABUT == 90 INTERSECTING ONLY {region}) NOT WITH EDGE END\n");
+            assert_eq!(one(&format!("{k}COPY K"), &a, &near), Ok(left), "{region}");
+            assert_eq!(one(&format!("{k}B AND K"), &a, &near), Ok(1), "{region}");
+        }
     }
 
     /// Rule (interpretation, as on orthogonal shapes): TOUCH, ENCLOSE and WITH EDGE select angled polygons exactly.
