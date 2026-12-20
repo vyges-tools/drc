@@ -4630,7 +4630,10 @@ fn expand_deck_macros(stmts: &[Stmt]) -> (Vec<Stmt>, Vec<String>) {
     (out, problems)
 }
 
-/// One `DEVICE` statement: `DEVICE type[(model)] seed pinlayer(PIN)... [<aux>...] [[property block]]`.
+/// One `DEVICE` statement: `DEVICE type[(model)] seed pinlayer[(PIN)]... [(swappable pins)]... [<aux>...]
+/// [[property block]]`. A pin name may be quoted. A pin with no name has the one its place gives it in the built-in
+/// element types (capacitor, diode, resistor: POS, NEG; bipolar: C, B, E), as the decks name them where they do;
+/// otherwise its layer's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceRule {
     model: String,
@@ -4653,10 +4656,28 @@ fn device_rule(toks: &[Tok]) -> Option<DeviceRule> {
     }
     let seed = w(i)?;
     i += 1;
-    let mut pins = Vec::new();
-    while let (Some(l), true, true) = (w(i), open(i + 1), close(i + 3)) {
-        pins.push((l, w(i + 2)?));
-        i += 4;
+    let by_place: &[&str] = match w(1)?.to_ascii_uppercase().as_str() {
+        "C" | "D" | "R" => &["POS", "NEG"],
+        "Q" => &["C", "B", "E"],
+        _ => &[],
+    };
+    let mut pins: Vec<(String, String)> = Vec::new();
+    while let Some(l) = w(i) {
+        if ["NETLIST", "CMACRO", "BY", "TEXT", "MODEL"].iter().any(|k| l.eq_ignore_ascii_case(k)) {
+            break;
+        }
+        // (name), ("name") or ('name'), the last read as three tokens
+        let quote = |k: usize| matches!(toks.get(k), Some(Tok::Sym(q)) if q == "'");
+        let single = usize::from(open(i + 1) && quote(i + 2) && quote(i + 4));
+        if open(i + 1) && close(i + 3 + 2 * single) {
+            let (Some(Tok::Word(name)) | Some(Tok::Str(name))) = toks.get(i + 2 + single) else { return None };
+            pins.push((l, name.clone()));
+            i += 4 + 2 * single;
+        } else {
+            let name = by_place.get(pins.len()).map_or_else(|| l.clone(), |n| n.to_string());
+            pins.push((l, name));
+            i += 1;
+        }
     }
     (!pins.is_empty()).then_some(DeviceRule { model, seed, pins })
 }
@@ -4852,6 +4873,12 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
     }
     let rules = stmts.iter().filter_map(|s| if let Stmt::Plain { toks, .. } = s { device_rule(toks) } else { None });
     let rules: Vec<DeviceRule> = rules.filter(|d| models.iter().any(|m| m.eq_ignore_ascii_case(&d.model))).collect();
+    // a model asked for that no readable DEVICE statement gives is said, not left out: its devices would be missing
+    for m in models {
+        if !rules.iter().any(|d| d.model.eq_ignore_ascii_case(m)) {
+            out.unsettled.push(format!("{m}: the deck has no DEVICE statement of this model that can be read"));
+        }
+    }
     cx.conn = cx.connects.len();
     let nets = match cx.nets() {
         Ok(n) => n,
@@ -6104,6 +6131,30 @@ mod tests {
         assert!(d.unsettled.len() == 1 && d.unsettled[0].contains("COUNT(LE)"), "{d:?}");
     }
 
+    /// Rule: a DEVICE pin may be quoted, or have no name; then its place in a built-in element names it. A list of
+    /// swappable pins and the auxiliary layers end the pins. A model with no statement to read is reported.
+    #[test]
+    fn device_statement_forms() {
+        let pins = |line: &str| -> Option<(String, Vec<String>)> {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("deck-devform-{}-{k}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("d.cal"), format!("LAYER A 1\n{line}\n")).unwrap();
+            let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+            let d = st.iter().find_map(|s| if let Stmt::Plain { toks, .. } = s { device_rule(toks) } else { None })?;
+            Some((d.model, d.pins.iter().map(|(l, p)| format!("{l}={p}")).collect()))
+        };
+        let want = |m: &str, p: &[&str]| Some((m.to_string(), p.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+        assert_eq!(pins("DEVICE fz S A(\"in\") B(\"out\") NETLIST ELEMENT \"X\""), want("fz", &["A=in", "B=out"]));
+        assert_eq!(pins("DEVICE ln S A('va') B('vb') (va vb) <X1> <X2> NETLIST"), want("ln", &["A=va", "B=vb"]));
+        assert_eq!(pins("DEVICE C(cx) S G D W(SUB) <P> NETLIST ELEMENT \"X\""), want("cx", &["G=POS", "D=NEG", "W=SUB"]));
+        assert_eq!(pins("DEVICE Q(qx) S K B E <P> CMACRO F P"), want("qx", &["K=C", "B=B", "E=E"]));
+        assert_eq!(pins("DEVICE D(dx) S P N NETLIST ELEMENT \"X\""), want("dx", &["P=POS", "N=NEG"]));
+        assert_eq!(pins("DEVICE zz S P N <X>"), want("zz", &["P=P", "N=N"]));
+        assert_eq!(pins("DEVICE MN(nx) S P(G) D(S) D(D) W(B) [PROPERTY W]"), want("nx", &["P=G", "D=S", "D=D", "W=B"]));
+    }
+
     /// Rule: each polygon of a DEVICE seed is one device; a pin is the shape of its layer that meets the seed, with that
     /// shape's net; source and drain on one layer are the two shapes beside the gate. Two gates in a row over one
     /// active: the middle shape is on both devices. A seed with one side missing is listed, not given.
@@ -6137,6 +6188,8 @@ mod tests {
         assert_eq!(net(0, "B"), net(1, "B"));
         assert_eq!(net(2, "S"), net(2, "D"), "one shape beside the gate is both sides");
         assert!(d.unsettled.is_empty() && d.left_out.is_empty(), "{d:?}");
+        let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["nx".to_string(), "absent".to_string()]);
+        assert!(d.unsettled.len() == 1 && d.unsettled[0].starts_with("absent: the deck has no DEVICE"), "{d:?}");
         // ATTACH: a label names the net it is on; two names on a net, or a name on two nets, are reported
         let lab = deck.replace("CONNECT WELL\n", "CONNECT WELL\nLAYER MAP 4 TEXTTYPE == 9 40\nLAYER MT 40\nMN = MT\nATTACH MN M\n");
         std::fs::write(dir.join("t.cal"), lab).unwrap();
