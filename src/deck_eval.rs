@@ -25,7 +25,7 @@
 //! - `CONVEX EDGE L ANGLEk c a LENGTHk c l ... WITH LENGTH c w`: the maximal boundary edges of L whose corner at
 //!   each end has an angle (inside the solid, degrees: 90 convex, 270 concave) and a neighbouring edge length
 //!   meeting that end's constraints, and whose own length meets WITH LENGTH. Which end is 1 is not settled by
-//!   any public source, so only constraints that are the same at both ends run.
+//!   any public source: constraints that differ run only where both ways round give the same edges.
 //! - `EXT|INT|ENC ... REGION`: the area between each measured pair (see [`Region`]); exact where the facing edges
 //!   share their run, else bounded, and then used only where every reading gives the same answer.
 //! - `X INSIDE CELL "pattern" WITH LAYER W` / `X NOT INSIDE CELL ...`: the parts of X from placements of the cells
@@ -104,7 +104,15 @@ pub const FORMS: &[&str] = &[
     "L INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT INSIDE CELL s WITH LAYER L (W drawn and absent from the layout)",
     "L NOT COIN EDGE L",
-    "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (the same at both ends)",
+    "CONVEX EDGE L ANGLE1 c n [LENGTH1 c n] ANGLE2 c n [LENGTH2 c n] [WITH LENGTH c n [c n]] (where both ways round agree)",
+    "L [NOT] CUT L, [NOT] CUT L L",
+    "L [NOT] LENGTH|ANGLE|AREA cmp n, NOT LENGTH|AREA L cmp n",
+    "L [NOT] INTERACT|ENCLOSE|WITH EDGE|TOUCH L cmp n, != n (a polygon with none refused where readings part)",
+    "L [NOT] INTERACT L cmp n SINGULAR ALSO",
+    "L WITH WIDTH cmp n cmp n, L NOT WITH WIDTH cmp n",
+    "WITH NEIGHBOR L [L] cmp n SPACE cmp n CENTERS",
+    "L [NOT] TOUCH EDGE L ENDPOINT ONLY|ALSO (an end on an end)",
+    "OFFGRID L n (with PRECISION)",
     "L AND|NOT|OR|XOR L, AND|NOT|XOR L L, OR L L..., COPY L (any angle)",
     "L [NOT] INTERACT L [SINGULAR ALSO], L [NOT] INSIDE L, L [NOT] OUTSIDE L (any angle)",
     "AREA L cmp n [cmp n] (any angle)",
@@ -563,6 +571,14 @@ fn respelt(its: &[Item], layers: &std::collections::HashSet<String>) -> Option<V
     let mut out: Vec<Item> = Vec::new();
     let mut any = false;
     for it in its {
+        // a layer whose name starts with a digit is written in quotes
+        if let Item::Str(n) = it {
+            if layers.contains(n) {
+                any = true;
+                out.push(Item::Layer(n.clone()));
+                continue;
+            }
+        }
         let Item::Words(ws) = it else {
             out.push(it.clone());
             continue;
@@ -616,6 +632,8 @@ pub(crate) struct Ctx<'a> {
     pub vars: &'a HashMap<String, f64>,
     /// database units per micron
     pub per_um: f64,
+    /// the deck's PRECISION (its own units per micron), when stated
+    pub precision: Option<f64>,
     pub memo: HashMap<String, Result<Value, String>>,
     /// the definitions of the rule being evaluated, and their values (cleared per rule)
     pub locals: HashMap<String, Vec<Tok>>,
@@ -1566,25 +1584,23 @@ impl Ctx<'_> {
             }
         }
         let get = |k: &str| by.get(k).cloned().unwrap_or_default();
-        if get("ANGLE1") != get("ANGLE2") || get("LENGTH1") != get("LENGTH2") {
-            return Err("different constraints at the two ends".into());
-        }
         let count = get("COUNT");
-        if !count.is_empty() && (!get("ANGLE1").is_empty() || !get("LENGTH1").is_empty()) {
+        if !count.is_empty() && ["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2"].iter().any(|k| !get(k).is_empty()) {
             return Err("a count of convex ends with ANGLE or LENGTH constraints".into());
         }
-        if get("ANGLE1").is_empty() && count.is_empty() {
+        if get("ANGLE1").is_empty() && get("ANGLE2").is_empty() && count.is_empty() {
             return Err("no angle".into());
         }
         let len = |v: Vec<(String, f64)>| v.into_iter().map(|(c, x)| (c, self.um(x))).collect();
-        Ok(ConvexSpec { angle: get("ANGLE1"), neighbour: len(get("LENGTH1")), own: len(get("WITH LENGTH")), count })
+        Ok(ConvexSpec { angle: [get("ANGLE1"), get("ANGLE2")], neighbour: [len(get("LENGTH1")), len(get("LENGTH2"))], own: len(get("WITH LENGTH")), count })
     }
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
         let got = match self.expr_forms(its) {
             Err(e) if e.starts_with("form not run: ") => match respelt(its, &self.sy.layers) {
-                Some(again) => self.expr_forms(&again).map_err(|_| e),
+                // every word now read as a layer: what stopped it lies deeper, and that is the reason to report
+                Some(again) => self.expr_forms(&again),
                 None => Err(e),
             },
             got => got,
@@ -3439,7 +3455,10 @@ impl Ctx<'_> {
             f if f.starts_with("CONVEX EDGE L ") || f.starts_with("L CONVEX EDGE ") => {
                 let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
                 let a = self.poly(ops[0])?;
-                Ok(Value::Edges(Rc::new(convex_edges(&a, &spec))))
+                let Some(e) = convex_readings(&a, &spec) else {
+                    return Err(format!("form not run: {form} (different constraints at the two ends, and an edge that meets them one way round only)"));
+                };
+                Ok(Value::Edges(Rc::new(e)))
             }
             "EXTENTS L" => {
                 let a = self.poly(ops[0])?;
@@ -3485,16 +3504,260 @@ impl Ctx<'_> {
             {
                 Ok(Value::Edges(Rc::new(Vec::new())))
             }
-            _ => Err(format!("form not run: {form}")),
+            _ => self.composed(its, &form, &ops, &nums),
+        }
+    }
+
+    /// Whether an operand evaluates to nothing.
+    fn is_empty(&mut self, it: &Item) -> bool {
+        self.value(it).is_ok_and(|v| match v {
+            Value::Poly(m) => m.tiles.is_empty(),
+            Value::Angled(ps) => ps.is_empty(),
+            Value::Edges(e) | Value::AngledEdges(e) => e.is_empty(),
+            Value::Results(r) => r.is_empty(),
+            Value::Regions(r) => r.is_empty(),
+        })
+    }
+
+    /// Forms that are other forms written differently or put together, and forms that run only where every reading
+    /// gives the same. A function of its own: what is declared in [`Self::expr_forms`] costs stack at every level.
+    fn composed(&mut self, its: &[Item], form: &str, ops: &[&Item], nums: &[f64]) -> Result<Value, String> {
+        let refuse = |why: &str| Err(format!("form not run: {form}{}{why}", if why.is_empty() { "" } else { " " }));
+        let words = |w: &str| Item::Words(w.split(' ').map(str::to_string).collect());
+        let nothing = || Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))));
+        // `IN` for INSIDE before EDGE or BY
+        if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "IN"))) {
+            let v: Vec<Item> = its
+                .iter()
+                .map(|i| match i {
+                    Item::Words(w) => Item::Words(w.iter().map(|x| if x == "IN" { "INSIDE".to_string() } else { x.clone() }).collect()),
+                    _ => i.clone(),
+                })
+                .collect();
+            return self.expr(&v);
+        }
+        // the operation written first: `COIN OUTSIDE EDGE A B`, `ENCLOSE A B cmp n`, `CUT A B`, `WITH EDGE A B`, with NOT
+        if let [Item::Words(w), a @ (Item::Layer(_) | Item::Group(_)), b @ (Item::Layer(_) | Item::Group(_)), rest @ ..] = its {
+            let k = w.join(" ");
+            if ["COIN OUTSIDE EDGE", "COIN INSIDE EDGE", "ENCLOSE", "CUT", "WITH EDGE", "INSIDE", "OUTSIDE", "TOUCH"].contains(&k.strip_prefix("NOT ").unwrap_or(&k)) {
+                let mut v = vec![a.clone(), Item::Words(w.clone()), b.clone()];
+                v.extend(rest.iter().cloned());
+                return self.expr(&v);
+            }
+        }
+        // `A LENGTH cmp n`, `A ANGLE cmp n`, `A AREA cmp n` (with NOT): the layer written first
+        if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), rest @ ..] = its {
+            let k = w.join(" ");
+            if ["LENGTH", "ANGLE", "AREA"].contains(&k.strip_prefix("NOT ").unwrap_or(&k)) && matches!(rest.first(), Some(Item::Cmp(_))) {
+                let mut v = vec![Item::Words(w.clone()), a.clone()];
+                v.extend(rest.iter().cloned());
+                return self.expr(&v);
+            }
+        }
+        // NOT LENGTH: the other edges. NOT AREA: the other polygons (whole ones, so taking the area away is exact)
+        if form.starts_with("NOT LENGTH L ") || form.starts_with("NOT AREA L ") {
+            let mut v = its.to_vec();
+            if let Some(Item::Words(w)) = v.first_mut() {
+                w.remove(0);
+            }
+            if form.starts_with("NOT AREA") {
+                return self.expr(&[ops[0].clone(), words("NOT"), Item::Group(v)]);
+            }
+            let all = self.edges(ops[0])?;
+            let Value::Edges(k) = self.expr(&v)? else { return refuse("") };
+            return Ok(Value::Edges(Rc::new(all.iter().filter(|x| !k.contains(x)).copied().collect())));
+        }
+        // A op B with a count: `!= n` is the rest of `== n`, `NOT op cmp n` the rest of `op cmp n`. A polygon with
+        // none of B is where readings part (is a count of 0 compared, or never selected?): then not run.
+        for op in ["INTERACT", "ENCLOSE", "WITH EDGE", "TOUCH"] {
+            let Some(t) = form.strip_prefix("L ").and_then(|f| f.strip_prefix("NOT ").or(Some(f))).and_then(|f| f.strip_prefix(op)) else { continue };
+            let neg = form.starts_with("L NOT ");
+            let t: Vec<&str> = t.split_whitespace().collect();
+            let (["L", c, "n"], Some(num)) = (&t[..], its.last()) else { continue };
+            if !["<", "<=", ">", ">=", "==", "!="].contains(c) || (!neg && *c != "!=") {
+                continue;
+            }
+            let (c, flip) = if *c == "!=" { ("==", !neg) } else { (*c, neg) };
+            if flip {
+                let held = vec![ops[0].clone(), words(op), ops[1].clone(), Item::Cmp(c.into()), num.clone()];
+                if compare(0, c, nums[0].round() as i64) || !neg {
+                    let none = self.expr(&[ops[0].clone(), words(&format!("NOT {op}")), ops[1].clone()])?;
+                    if !as_polygons(none)?.is_empty() {
+                        return refuse("(a polygon with none of the other layer: whether 0 is compared is not settled)");
+                    }
+                }
+                return self.expr(&[ops[0].clone(), words("NOT"), Item::Group(held)]);
+            }
+            return self.expr(&[ops[0].clone(), words(op), ops[1].clone(), Item::Cmp("==".into()), num.clone()]);
+        }
+        match form {
+            // CUT: the polygons of A partly inside B: some area in common, not wholly covered
+            "L CUT L" => {
+                let common = vec![ops[0].clone(), words("NOT OUTSIDE"), ops[1].clone()];
+                self.expr(&[Item::Group(common), words("NOT INSIDE"), ops[1].clone()])
+            }
+            "L NOT CUT L" => {
+                let cut = vec![ops[0].clone(), words("CUT"), ops[1].clone()];
+                self.expr(&[ops[0].clone(), words("NOT"), Item::Group(cut)])
+            }
+            "FLATTEN L" => self.value(ops[0]),
+            // a width range: the part at least (over) the one, less what is over (at least) the other
+            "L WITH WIDTH > n < n" | "L WITH WIDTH >= n < n" | "L WITH WIDTH > n <= n" | "L WITH WIDTH >= n <= n"
+            | "WITH WIDTH L > n < n" | "WITH WIDTH L >= n < n" | "WITH WIDTH L > n <= n" | "WITH WIDTH L >= n <= n" => {
+                let c: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Cmp(_))).collect();
+                let part = |k: usize| Item::Group(vec![ops[0].clone(), words("WITH WIDTH"), c[k].clone(), Item::Num(nums[k])]);
+                self.expr(&[part(0), words("AND"), part(1)])
+            }
+            "L NOT WITH WIDTH > n" | "L NOT WITH WIDTH >= n" | "L NOT WITH WIDTH < n" | "L NOT WITH WIDTH <= n" | "L NOT WITH WIDTH == n" => {
+                let mut v = its.to_vec();
+                v[1] = words("WITH WIDTH");
+                self.expr(&[ops[0].clone(), words("NOT"), Item::Group(v)])
+            }
+            "L INTERACT L == n SINGULAR ALSO" | "L INTERACT L > n SINGULAR ALSO" | "L INTERACT L >= n SINGULAR ALSO"
+            | "L INTERACT L < n SINGULAR ALSO" | "L INTERACT L <= n SINGULAR ALSO" | "L NOT INTERACT L == n SINGULAR ALSO"
+            | "L NOT INTERACT L > n SINGULAR ALSO" | "L NOT INTERACT L >= n SINGULAR ALSO" => {
+                let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
+                let cmp = form.split(' ').find(|c| ["==", ">", "<", ">=", "<="].contains(c)).expect("the form holds a comparison");
+                let mut comp_of = vec![0usize; b.tiles.len()];
+                for (k, c) in components(&b).iter().enumerate() {
+                    for &i in c {
+                        comp_of[i] = k;
+                    }
+                }
+                let mut keep: Vec<Rect> = Vec::new();
+                for c in components(&a) {
+                    let met: BTreeSet<usize> = c.iter().flat_map(|&i| b.idx.within(&a.tiles[i], 1, None).into_iter().map(move |j| (i, j as usize)))
+                        .filter(|&(i, j)| {
+                            let (t, u) = (a.tiles[i], b.tiles[j]);
+                            t.x1.min(u.x1) >= t.x0.max(u.x0) && t.y1.min(u.y1) >= t.y0.max(u.y0)
+                        })
+                        .map(|(_, j)| comp_of[j])
+                        .collect();
+                    if compare(met.len() as i64, cmp, nums[0].round() as i64) != form.starts_with("L NOT") {
+                        keep.extend(c.iter().map(|&i| a.tiles[i]));
+                    }
+                }
+                Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+            }
+            // WITH NEIGHBOR A [B] cmp n SPACE < d CENTERS: the polygons of A with that many others (of B, or of A
+            // itself) whose middle (of the box around it) lies within d of theirs
+            f if f.starts_with("WITH NEIGHBOR L ") => {
+                if self.is_empty(ops[0]) {
+                    return nothing();
+                }
+                let t: Vec<&str> = f.split(' ').skip(3).collect();
+                let t = if t.first() == Some(&"L") { &t[1..] } else { &t[..] };
+                let [c, "n", "SPACE", d, "n", "CENTERS"] = t else { return refuse("") };
+                let mids = |m: &Merged| -> Vec<(i64, i64, Vec<Rect>)> {
+                    components(m)
+                        .into_iter()
+                        .map(|g| {
+                            let ts: Vec<Rect> = g.iter().map(|&i| m.tiles[i]).collect();
+                            let q = bbox_of(&ts).expect("a polygon has a tile");
+                            (i64::from(q.x0) + i64::from(q.x1), i64::from(q.y0) + i64::from(q.y1), ts)
+                        })
+                        .collect()
+                };
+                let a = self.poly(ops[0])?;
+                let ma = mids(&a);
+                let mb = if ops.len() > 1 { mids(&*self.poly(ops[1])?) } else { ma.clone() };
+                // twice the distance, as the middles are kept twice over; rounded to a thousandth of a unit
+                let lim = (2.0 * nums[1] * self.per_um * 1000.0).round() / 1000.0;
+                let mut by_x: Vec<usize> = (0..mb.len()).collect();
+                by_x.sort_by_key(|&i| mb[i].0);
+                let mut keep = Vec::new();
+                for (x, y, ts) in &ma {
+                    let from = by_x.partition_point(|&i| ((mb[i].0 - x) as f64) < -lim);
+                    let mut n = 0;
+                    for &i in by_x[from..].iter().take_while(|&&i| ((mb[i].0 - x) as f64) <= lim) {
+                        let (dx, dy) = (mb[i].0 - x, mb[i].1 - y);
+                        if (dx, dy) == (0, 0) {
+                            if ops.len() > 1 {
+                                return refuse("(polygons of the two layers with one middle: whether a polygon is its own neighbour is not settled)");
+                            }
+                            if mb[i].2 == *ts {
+                                continue;
+                            }
+                        }
+                        n += i64::from(compare_f(((dx * dx + dy * dy) as f64).sqrt(), d, lim));
+                    }
+                    if compare(n, c, nums[0].round() as i64) {
+                        keep.extend(ts.iter().copied());
+                    }
+                }
+                Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+            }
+            // TOUCH EDGE with ENDPOINT: also (only) edges that meet an edge of B in a point. Settled for an end on an
+            // end; an end on the middle of the other edge, or a coincidence beside a point, is not.
+            "L TOUCH EDGE L ENDPOINT ONLY" | "L TOUCH EDGE L ENDPOINT ALSO" | "L NOT TOUCH EDGE L ENDPOINT ALSO" => {
+                let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
+                let only = form.ends_with("ONLY");
+                let cov = EdgeCover::new(&b);
+                let mut by_y: Vec<&Edge> = b.iter().collect();
+                by_y.sort_by_key(|e| e.a.1.min(e.b.1));
+                let tall = b.iter().map(|e| (e.a.1 - e.b.1).abs()).max().unwrap_or(0);
+                let mut held = Vec::new();
+                for e in a.iter() {
+                    let r = bbox_edge(e);
+                    let coin = !cov.and(e).is_empty();
+                    let (mut ends, mut unsettled) = (false, false);
+                    let from = by_y.partition_point(|f| f.a.1.min(f.b.1) < r.y0 - tall);
+                    for f in by_y[from..].iter().take_while(|f| f.a.1.min(f.b.1) <= r.y1) {
+                        let q = bbox_edge(f);
+                        if q.x0 <= r.x1 && r.x0 <= q.x1 && q.y0 <= r.y1 && r.y0 <= q.y1 && edges_and(&[*e], &[**f]).is_empty() {
+                            if [f.a, f.b].contains(&e.a) || [f.a, f.b].contains(&e.b) {
+                                ends = true;
+                            } else {
+                                unsettled = true;
+                            }
+                        }
+                    }
+                    let yes = if only { ends && !coin } else { ends || coin };
+                    if (only && coin && ends) || (unsettled && !(yes && !only)) {
+                        return refuse("(an end on the middle of an edge, or beside a coincidence: not settled)");
+                    }
+                    if yes != form.starts_with("L NOT") {
+                        held.push(*e);
+                    }
+                }
+                Ok(Value::Edges(Rc::new(held)))
+            }
+            // OFFGRID A n: the corners of A off a grid of n units of the deck's own PRECISION
+            "OFFGRID L n" => {
+                let Some(p) = self.precision else { return refuse("(no PRECISION statement)") };
+                let g = nums[0] / p * self.per_um;
+                let on = |v: i32| {
+                    let k = f64::from(v) / g;
+                    (k - k.round()).abs() < 1e-6
+                };
+                let pts: Vec<(i32, i32)> = match self.angled_operands(&ops[..1])? {
+                    Some(v) => v[0].iter().flat_map(|q| q.hull.iter().chain(q.holes.iter().flatten()).copied()).collect(),
+                    None => self.poly(ops[0])?.rings().iter().flatten().map(|e| e.a).collect(),
+                };
+                let bad = pts.iter().filter(|q| !on(q.0) || !on(q.1));
+                Ok(Value::Results(Rc::new(bad.map(|q| Marker::Shape { rect: Rect { x0: q.0, y0: q.1, x1: q.0, y1: q.1 }, value: 0 }).collect())))
+            }
+            // every result of these is a polygon (or part) of the first layer
+            f if (f.starts_with("L INSIDE CELL ") || f.starts_with("L NOT INSIDE CELL ") || f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")
+                || f.starts_with("L NOT WITH ") || f.starts_with("L WITH ") || f.starts_with("PATH LENGTH L "))
+                && self.is_empty(ops[0]) => nothing(),
+            // a measurement pairs two edges: with no edge on one side there is none. ENC with OUTSIDE reports shapes
+            // with nothing around them, so there only an empty first layer settles it
+            f if (f.starts_with("INT L ") || f.starts_with("EXT L ") || f.starts_with("ENC L ") || f.starts_with("L ENC L ") || f.starts_with("L EXT L "))
+                && (self.is_empty(ops[0]) || ops.len() > 1 && !f.contains("OUTSIDE") && self.is_empty(ops[1])) =>
+            {
+                Ok(Value::Results(Rc::new(Vec::new())))
+            }
+            _ => refuse(""),
         }
     }
 }
 
-/// `CONVEX EDGE` constraints, the same at both ends: the corner angle in degrees, the neighbouring edge's
-/// length and the edge's own length in database units.
+/// `CONVEX EDGE` constraints, for end 1 and end 2: the corner angle in degrees and the neighbouring edge's length;
+/// and the edge's own length in database units.
 struct ConvexSpec {
-    angle: Vec<(String, f64)>,
-    neighbour: Vec<(String, i64)>,
+    angle: [Vec<(String, f64)>; 2],
+    neighbour: [Vec<(String, i64)>; 2],
     own: Vec<(String, i64)>,
     /// `CONVEX EDGE L cmp n`: the number of the edge's ends that are convex (the angle inside the solid under
     /// 180 degrees)
@@ -3508,11 +3771,19 @@ fn corner_angle(i: &Edge, j: &Edge) -> f64 {
     if i64::from(a.0) * i64::from(b.1) - i64::from(a.1) * i64::from(b.0) > 0 { 90.0 } else { 270.0 }
 }
 
+/// Which end is end 1 is not settled by any public source: the edges under both readings, when they agree.
+fn convex_readings(m: &Merged, spec: &ConvexSpec) -> Option<Vec<Edge>> {
+    let (a, b) = (convex_edges(m, spec, false), convex_edges(m, spec, true));
+    (a == b).then_some(a)
+}
+
 /// The edges of `m` meeting a `CONVEX EDGE` spec: own length, and at each end the corner angle and the length
 /// of the edge on the other side of that corner.
-fn convex_edges(m: &Merged, spec: &ConvexSpec) -> Vec<Edge> {
-    let end_ok = |angle: f64, nb: &Edge| {
-        spec.angle.iter().all(|(c, v)| compare_f(angle, c, *v)) && spec.neighbour.iter().all(|(c, v)| compare(nb.len(), c, *v))
+/// `swap`: end 1 is where the edge (solid on its left) ends, not where it starts.
+fn convex_edges(m: &Merged, spec: &ConvexSpec, swap: bool) -> Vec<Edge> {
+    let end_ok = |angle: f64, nb: &Edge, k: usize| {
+        let k = if swap { 1 - k } else { k };
+        spec.angle[k].iter().all(|(c, v)| compare_f(angle, c, *v)) && spec.neighbour[k].iter().all(|(c, v)| compare(nb.len(), c, *v))
     };
     let mut out = Vec::new();
     for ring in m.rings() {
@@ -3526,7 +3797,7 @@ fn convex_edges(m: &Merged, spec: &ConvexSpec) -> Vec<Edge> {
                 }
                 continue;
             }
-            if spec.own.iter().all(|(c, v)| compare(e.len(), c, *v)) && end_ok(corner_angle(prev, e), prev) && end_ok(corner_angle(e, next), next) {
+            if spec.own.iter().all(|(c, v)| compare(e.len(), c, *v)) && end_ok(corner_angle(prev, e), prev, 0) && end_ok(corner_angle(e, next), next, 1) {
                 out.push(*e);
             }
         }
@@ -5300,6 +5571,13 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         text_map: &tmap,
         vars: &vars,
         per_um,
+        precision: stmts.iter().find_map(|st| match st {
+            Stmt::Plain { toks, .. } => match &toks[..] {
+                [Tok::Word(h), Tok::Num(v)] if h.eq_ignore_ascii_case("PRECISION") && *v > 0.0 => Some(*v),
+                _ => None,
+            },
+            _ => None,
+        }),
         memo: HashMap::new(),
         locals: HashMap::new(),
         local_memo: HashMap::new(),
@@ -5732,6 +6010,125 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(1), Some(0)], "{r:?}");
+    }
+
+    /// One rule body over shapes of layers A (1) and B (2): the number of results, or why it did not run.
+    fn one(body: &str, a: &[Vec<(i32, i32)>], b: &[Vec<(i32, i32)>]) -> Result<usize, String> {
+        let shapes: Vec<Shape> = a.iter().map(|p| ((1, 0), p.clone())).chain(b.iter().map(|p| ((2, 0), p.clone()))).collect();
+        let deck = format!("PRECISION 10000\nLAYER A 1\nLAYER B 2\nLAYER 3X 1\nR {{ {body} }}\n");
+        let (_, why, n) = go(&deck, &shapes).pop().expect("one rule");
+        why.map_or(Ok(n), Err)
+    }
+
+    /// CUT: some area in common and some outside; a shape inside, apart or abutting is not cut.
+    #[test]
+    fn cut_is_partly_inside() {
+        let b = [rect(0, 0, 100, 100)];
+        let a = [rect(10, 10, 20, 20), rect(90, 40, 120, 50), rect(200, 0, 210, 10), rect(-10, 0, 0, 10)];
+        assert_eq!(one("A CUT B", &a, &b), Ok(1));
+        assert_eq!(one("CUT A B", &a, &b), Ok(1));
+        assert_eq!(one("A NOT CUT B", &a, &b), Ok(3));
+    }
+
+    /// The layer or the operation may be written first; NOT LENGTH and NOT AREA keep the rest.
+    #[test]
+    fn layer_first_length_angle_area() {
+        let a = [rect(0, 0, 100, 40), rect(200, 0, 210, 10)];
+        assert_eq!(one("A LENGTH == 0.04", &a, &[]), Ok(2));
+        assert_eq!(one("A NOT LENGTH <= 0.04", &a, &[]), Ok(2));
+        assert_eq!(one("NOT LENGTH A == 0.04", &a, &[]), Ok(6));
+        assert_eq!(one("A ANGLE == 90", &a, &[]), Ok(4));
+        assert_eq!(one("NOT AREA A <= 0.0001", &a, &[]), Ok(1));
+        assert_eq!(one("COIN OUTSIDE EDGE A B", &a, &[rect(100, 0, 120, 40)]), Ok(1));
+        assert_eq!(one("A NOT COIN IN EDGE B", &a[..1], &a[..1]), Ok(0));
+    }
+
+    /// Counts: `!= n` is the rest of `== n`. A polygon holding none is selected under one reading and not under
+    /// another, so with one present the rule does not run.
+    #[test]
+    fn counts_not_equal_and_negated() {
+        let a = [rect(0, 0, 100, 100), rect(200, 0, 300, 100)];
+        let b = [rect(10, 10, 20, 20), rect(210, 10, 220, 20), rect(240, 10, 250, 20)];
+        assert_eq!(one("A ENCLOSE B != 1", &a, &b), Ok(1));
+        assert_eq!(one("A NOT INTERACT B >= 2", &a, &b), Ok(1));
+        assert_eq!(one("A NOT ENCLOSE B == 1", &a, &b), Ok(1));
+        assert!(one("A ENCLOSE B != 1", &[a[0].clone(), rect(500, 0, 600, 10)], &b).unwrap_err().contains("not settled"));
+        assert_eq!(one("A NOT INTERACT B >= 2", &[a[0].clone(), rect(500, 0, 600, 10)], &b), Ok(2));
+    }
+
+    /// INTERACT with a count and SINGULAR ALSO: a corner in common counts too.
+    #[test]
+    fn count_with_corner_contacts() {
+        let b = [rect(100, 100, 120, 120), rect(100, 0, 120, 20)];
+        assert_eq!(one("A INTERACT B == 2 SINGULAR ALSO", &[rect(0, 0, 100, 100)], &b), Ok(1));
+        assert_eq!(one("A INTERACT B == 2", &[rect(0, 0, 100, 100)], &b), Ok(0));
+        assert_eq!(one("A NOT INTERACT B == 2 SINGULAR ALSO", &[rect(0, 0, 100, 100)], &b), Ok(0));
+    }
+
+    /// A width range keeps the parts between the two limits.
+    #[test]
+    fn width_between_two_limits() {
+        let a = [rect(0, 0, 30, 500), rect(100, 0, 150, 500), rect(300, 0, 380, 500)];
+        assert_eq!(one("A WITH WIDTH >= 0.05 < 0.08", &a, &[]), Ok(1));
+        assert_eq!(one("A WITH WIDTH >= 0.03 <= 0.05", &a, &[]), Ok(2));
+        assert_eq!(one("A NOT WITH WIDTH <= 0.03", &a, &[]), Ok(2));
+    }
+
+    /// WITH NEIGHBOR counts the others whose middles lie within the distance, a polygon never itself.
+    #[test]
+    fn neighbours_by_their_middles() {
+        let a = [rect(0, 0, 32, 32), rect(70, 0, 102, 32), rect(140, 0, 172, 32), rect(400, 0, 432, 32)];
+        assert_eq!(one("WITH NEIGHBOR A >= 1 SPACE < 0.071 CENTERS", &a, &[]), Ok(3));
+        assert_eq!(one("WITH NEIGHBOR A > 1 SPACE < 0.071 CENTERS", &a, &[]), Ok(1));
+        assert_eq!(one("WITH NEIGHBOR A >= 1 SPACE < 0.07 CENTERS", &a, &[]), Ok(0));
+        assert_eq!(one("WITH NEIGHBOR A >= 1 SPACE <= 0.07 CENTERS", &a, &[]), Ok(3));
+        assert_eq!(one("WITH NEIGHBOR A B >= 1 SPACE < 0.1 CENTERS", &a, &[rect(400, 60, 432, 92)]), Ok(1));
+        // diagonal: 50 and 50 across is 70.7 apart
+        assert_eq!(one("WITH NEIGHBOR A >= 1 SPACE < 0.071 CENTERS", &[rect(0, 0, 32, 32), rect(50, 50, 82, 82)], &[]), Ok(2));
+        assert!(one("WITH NEIGHBOR A B >= 1 SPACE < 0.1 CENTERS", &a, &a[..1]).is_err());
+        assert!(one("WITH NEIGHBOR A >= 1 SPACE < 0.1", &a, &[]).is_err(), "between sides: not read");
+    }
+
+    /// ENDPOINT: an edge meeting the end of another; an end on the middle of an edge is not settled.
+    #[test]
+    fn touch_edge_at_an_end() {
+        // two squares meeting in one corner: two edges of each end there
+        let (a, b) = ([rect(0, 0, 10, 10)], [rect(10, 10, 20, 20)]);
+        assert_eq!(one("A TOUCH EDGE B ENDPOINT ONLY", &a, &b), Ok(2));
+        assert_eq!(one("A NOT TOUCH EDGE B ENDPOINT ALSO", &a, &b), Ok(2));
+        assert_eq!(one("A TOUCH EDGE B ENDPOINT ONLY", &a, &[]), Ok(0));
+        assert_eq!(one("A NOT TOUCH EDGE B ENDPOINT ALSO", &a, &[]), Ok(4));
+        assert!(one("A TOUCH EDGE B ENDPOINT ONLY", &a, &[rect(10, -5, 20, 5)]).is_err());
+    }
+
+    /// OFFGRID counts in the deck's PRECISION (10000 here: 10 is one nanometre); a quoted name is a layer.
+    #[test]
+    fn corners_off_the_grid() {
+        let a = [rect(0, 0, 10, 13)];
+        assert_eq!(one("OFFGRID A 10", &a, &[]), Ok(0));
+        assert_eq!(one("OFFGRID A 50", &a, &[]), Ok(2));
+        assert_eq!(one("OFFGRID \"3X\" 50.0", &a, &[]), Ok(2));
+        assert_eq!(one("\"3X\" NOT B", &a, &[]), Ok(1));
+    }
+
+    /// CONVEX EDGE with other constraints at each end runs where both ways round give the same edges.
+    #[test]
+    fn convex_edge_with_two_ends() {
+        let l = vec![(0, 0), (100, 0), (100, 20), (20, 20), (20, 60), (0, 60)];
+        // a rectangle is the same both ways round
+        assert_eq!(one("CONVEX EDGE A ANGLE1 == 90 LENGTH1 >= 0.03 ANGLE2 > 0 LENGTH2 >= 0.03", &[rect(0, 0, 50, 10)], &[]), Ok(2));
+        // the L has edges with a convex corner at one end and a concave one at the other
+        assert!(one("CONVEX EDGE A ANGLE1 == 90 ANGLE2 == 270", &[l], &[]).unwrap_err().contains("one way round"));
+    }
+
+    /// With nothing on one side there is no pair to measure, whatever the options; ENC ... OUTSIDE ALSO would
+    /// report an inner shape with nothing around it, so an empty outer layer does not settle it.
+    #[test]
+    fn a_measurement_with_an_empty_side() {
+        let a = [rect(0, 0, 10, 10)];
+        assert_eq!(one("EXT A B == 0.05 ABUT > 0 < 90 OPPOSITE REGION", &a, &[]), Ok(0));
+        assert_eq!(one("INT B == 0.05 OPPOSITE REGION CENTERLINE 0.001", &a, &[]), Ok(0));
+        assert!(one("ENC A B < 0.05 ABUT < 90 OUTSIDE ALSO MEASURE ALL", &a, &[]) != Ok(0));
     }
 
     /// Rule: the two-layer prefix spellings `AND a b` and `XOR a b` are `a AND b` and `a XOR b`; XOR is the area
@@ -7426,8 +7823,8 @@ mod tests {
         assert_eq!(
             simple,
             [("LE", Some(4)), ("NOTCH", Some(1)), ("N2", Some(0)), ("N3", Some(1)), ("MIX", Some(2)), ("RANGE", Some(8)), ("SP", Some(1)),
-             ("ASYM", None), ("L1", None), ("NE", None), ("GE", Some(1))],
-            "{got:?}"
+             ("ASYM", None), ("L1", Some(1)), ("NE", None), ("GE", Some(1))],
+            "L1: the notch's sides are equal, so either end may be end 1; {got:?}"
         );
     }
 
