@@ -913,7 +913,11 @@ impl Ctx<'_> {
                 }
             };
             let mut v = match &expr {
-                Some(e) => ratio_expr(e, &get).map_err(|w| format!("form not run: {form} ({w})"))?,
+                Some(e) => match ratio_expr(e, &get) {
+                    // over a limit of more than 0: such a net is not
+                    Err(w) if w == ZERO_OVER_ZERO && cmp.starts_with('>') && lim > 0.0 && prior.is_none() && !accumulate => continue,
+                    r => r.map_err(|w| format!("form not run: {form} ({w})"))?,
+                },
                 None => get("AREA", &layers[0])? / g,
             };
             let gates: Vec<usize> = (0..gbox.len()).filter(|&j| gnet[j] == *net).collect();
@@ -1630,6 +1634,121 @@ impl Ctx<'_> {
         };
         // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
         got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+    }
+
+    /// Whether an operation is asked for INSIDE OF a LAYER that holds nothing.
+    fn empty_boundary(&mut self, its: &[Item]) -> bool {
+        let at = its.iter().position(|i| matches!(i, Item::Words(w) if w.ends_with(&["INSIDE".into(), "OF".into(), "LAYER".into()])));
+        at.and_then(|k| its.get(k + 1)).is_some_and(|l| self.is_empty(l))
+    }
+
+    /// WITH TEXT: see the form's place in [`Self::expr_forms`]. Its own function, as [`Self::holes_of`] is.
+    fn with_text(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let poly = |m: Merged| Ok(Value::Poly(Rc::new(m)));
+        // NOT WITH TEXT: the polygons WITH TEXT would not keep
+        let neg = form.starts_with("NOT ") || form.starts_with("L NOT ");
+        let infix = form.starts_with("L ");
+        let t_at = its.iter().position(|x| matches!(x, Item::Words(w) if w.iter().any(|y| y.eq_ignore_ascii_case("TEXT")))).expect("form has TEXT");
+        let tl = its.iter().rposition(|x| matches!(x, Item::Layer(_))).ok_or_else(|| format!("form not run: {form}"))?;
+        let target = if infix { &its[0] } else { its.get(t_at + 1).ok_or_else(|| format!("form not run: {form}"))? };
+        let pat_from = if infix { t_at + 1 } else { t_at + 2 };
+        if tl < pat_from {
+            // no text layer named: the texts of the deck's own choice. Where no label of the layout matches,
+            // none is found whichever those are
+            let [Item::Str(pat)] = &its[pat_from..] else {
+                return Err(format!("form not run: {form} with no text layer"));
+            };
+            let up = pat.to_ascii_uppercase();
+            if self.texts.values().flatten().any(|(_, _, t)| text_matches(&up, &t.to_ascii_uppercase())) {
+                return Err(format!("form not run: {form} with no text layer, and a label that matches"));
+            }
+            return if neg { self.value(target) } else { poly(Merged::from_tiles(&[])) };
+        }
+        let mut pat = String::new();
+        for x in &its[pat_from..tl] {
+            match x {
+                Item::Str(v) => pat.push_str(v),
+                Item::Sym(v) => pat.push_str(v),
+                Item::Words(w) => pat.push_str(&w.join(" ")),
+                Item::Layer(v) | Item::Var(v) => pat.push_str(v),
+                Item::Num(v) => pat.push_str(&fmt_num(*v)),
+                _ => return Err(format!("form not run: {form} with a text pattern not read")),
+            }
+        }
+        let Item::Layer(tname) = &its[tl] else { return Err(format!("form not run: {form}")) };
+        let srcs = self.text_map.get(tname).ok_or_else(|| format!("form not run: {form} with {tname} not a text layer"))?;
+        // angled shapes: the label's point inside a polygon (exact), on its boundary not run
+        if let Some(v) = self.angled_operands(&[target])? {
+            let labels: Vec<(i32, i32, bool, bool)> = srcs
+                .iter()
+                .flat_map(|(l, t)| self.texts.get(&(*l, *t)).into_iter().flatten())
+                .map(|(x, y, st)| (*x, *y, text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase())))
+                .filter(|l| l.2 || l.3)
+                .collect();
+            return keep_angled(&v[0], |p| {
+                let mut hit = (false, false);
+                for &(x, y, exact, folded) in &labels {
+                    match point_in_polygon(p, (x, y)) {
+                        None => return Err(format!("form not run: {form} with a label on a polygon's boundary")),
+                        Some(true) => {
+                            hit.0 |= exact;
+                            hit.1 |= folded;
+                        }
+                        Some(false) => {}
+                    }
+                }
+                if hit.0 != hit.1 {
+                    return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
+                }
+                Ok(hit.0 != neg)
+            });
+        }
+        let a = self.poly(target)?;
+        let comps = components(&a);
+        let mut keep: Vec<Rect> = Vec::new();
+        let mut hit = vec![(false, false); comps.len()];
+        for (l, t) in srcs {
+            for (x, y, st) in self.texts.get(&(*l, *t)).into_iter().flatten() {
+                let (exact, folded) = (text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase()));
+                if !exact && !folded {
+                    continue;
+                }
+                for (j, c) in comps.iter().enumerate() {
+                    let closed = c.iter().any(|&i| {
+                        let r = a.tiles[i];
+                        r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
+                    });
+                    let open = c.iter().any(|&i| {
+                        let r = a.tiles[i];
+                        r.x0 < *x && *x < r.x1 && r.y0 < *y && *y < r.y1
+                    });
+                    if closed && !open {
+                        // on the boundary, or on a seam between two tiles of one polygon
+                        let seam = c.iter().filter(|&&i| {
+                            let r = a.tiles[i];
+                            r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
+                        }).count() > 1
+                            && grow_point_inside(&a, c, *x, *y);
+                        if !seam {
+                            return Err(format!("form not run: {form} with a label on a polygon's boundary"));
+                        }
+                    }
+                    if closed {
+                        hit[j].0 |= exact;
+                        hit[j].1 |= folded;
+                    }
+                }
+            }
+        }
+        for (j, c) in comps.iter().enumerate() {
+            if hit[j].0 != hit[j].1 {
+                return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
+            }
+            if hit[j].0 != neg {
+                keep.extend(c.iter().map(|&i| a.tiles[i]));
+            }
+        }
+        poly(Merged::from_tiles(&keep))
     }
 
     /// HOLES L, with INNER, EMPTY or an area: see the form's place in [`Self::expr_forms`]. Its own function: that
@@ -2388,6 +2507,8 @@ impl Ctx<'_> {
                 }))
             }
             _ if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "OPPOSITE")))
+                // an operand not recognised as a layer (its name in other capitals) must not leave a check of one layer
+                && measurement(its).is_some()
                 && check_head(its).is_some_and(|(h, o)| {
                     (h.starts_with("EXT ") || h.starts_with("INT "))
                         && o.iter().all(|x| {
@@ -3072,6 +3193,8 @@ impl Ctx<'_> {
             // boundary's lower left, STEP apart (the window when absent); BACKUP moves a window running past the
             // boundary back to end on it. Not run: a window larger than the boundary, a window running past it
             // without BACKUP, GRADIENT and other options.
+            // inside a layer with nothing in it (a block smaller than the window): no window to measure
+            f if f.starts_with("DENSITY L ") && self.empty_boundary(its) => poly(Merged::from_tiles(&[])),
             f if f.starts_with("DENSITY L ") => {
                 let mut its2: Vec<Item> = Vec::new();
                 let mut k = 0;
@@ -3218,101 +3341,7 @@ impl Ctx<'_> {
             // any run of characters). A label on a polygon's boundary, or a match that depends on letter case (no
             // LAYOUT CASE setting read), is not run.
             f if f.starts_with("WITH TEXT L ") || f.starts_with("L WITH TEXT ") || f.starts_with("NOT WITH TEXT L ") || f.starts_with("L NOT WITH TEXT ") => {
-                // NOT WITH TEXT: the polygons WITH TEXT would not keep
-                let neg = f.starts_with("NOT ") || f.starts_with("L NOT ");
-                let infix = f.starts_with("L ");
-                let t_at = its.iter().position(|x| matches!(x, Item::Words(w) if w.iter().any(|y| y.eq_ignore_ascii_case("TEXT")))).expect("form has TEXT");
-                let tl = its.iter().rposition(|x| matches!(x, Item::Layer(_))).ok_or_else(|| format!("form not run: {form}"))?;
-                let target = if infix { &its[0] } else { its.get(t_at + 1).ok_or_else(|| format!("form not run: {form}"))? };
-                let pat_from = if infix { t_at + 1 } else { t_at + 2 };
-                if tl < pat_from {
-                    return Err(format!("form not run: {form} with no text pattern"));
-                }
-                let mut pat = String::new();
-                for x in &its[pat_from..tl] {
-                    match x {
-                        Item::Str(v) => pat.push_str(v),
-                        Item::Sym(v) => pat.push_str(v),
-                        Item::Words(w) => pat.push_str(&w.join(" ")),
-                        Item::Layer(v) | Item::Var(v) => pat.push_str(v),
-                        Item::Num(v) => pat.push_str(&fmt_num(*v)),
-                        _ => return Err(format!("form not run: {form} with a text pattern not read")),
-                    }
-                }
-                let Item::Layer(tname) = &its[tl] else { return Err(format!("form not run: {form}")) };
-                let srcs = self.text_map.get(tname).ok_or_else(|| format!("form not run: {form} with {tname} not a text layer"))?;
-                // angled shapes: the label's point inside a polygon (exact), on its boundary not run
-                if let Some(v) = self.angled_operands(&[target])? {
-                    let labels: Vec<(i32, i32, bool, bool)> = srcs
-                        .iter()
-                        .flat_map(|(l, t)| self.texts.get(&(*l, *t)).into_iter().flatten())
-                        .map(|(x, y, st)| (*x, *y, text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase())))
-                        .filter(|l| l.2 || l.3)
-                        .collect();
-                    return keep_angled(&v[0], |p| {
-                        let mut hit = (false, false);
-                        for &(x, y, exact, folded) in &labels {
-                            match point_in_polygon(p, (x, y)) {
-                                None => return Err(format!("form not run: {form} with a label on a polygon's boundary")),
-                                Some(true) => {
-                                    hit.0 |= exact;
-                                    hit.1 |= folded;
-                                }
-                                Some(false) => {}
-                            }
-                        }
-                        if hit.0 != hit.1 {
-                            return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
-                        }
-                        Ok(hit.0 != neg)
-                    });
-                }
-                let a = self.poly(target)?;
-                let comps = components(&a);
-                let mut keep: Vec<Rect> = Vec::new();
-                let mut hit = vec![(false, false); comps.len()];
-                for (l, t) in srcs {
-                    for (x, y, st) in self.texts.get(&(*l, *t)).into_iter().flatten() {
-                        let (exact, folded) = (text_matches(&pat, st), text_matches(&pat.to_ascii_uppercase(), &st.to_ascii_uppercase()));
-                        if !exact && !folded {
-                            continue;
-                        }
-                        for (j, c) in comps.iter().enumerate() {
-                            let closed = c.iter().any(|&i| {
-                                let r = a.tiles[i];
-                                r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
-                            });
-                            let open = c.iter().any(|&i| {
-                                let r = a.tiles[i];
-                                r.x0 < *x && *x < r.x1 && r.y0 < *y && *y < r.y1
-                            });
-                            if closed && !open {
-                                // on the boundary, or on a seam between two tiles of one polygon
-                                let seam = c.iter().filter(|&&i| {
-                                    let r = a.tiles[i];
-                                    r.x0 <= *x && *x <= r.x1 && r.y0 <= *y && *y <= r.y1
-                                }).count() > 1
-                                    && grow_point_inside(&a, c, *x, *y);
-                                if !seam {
-                                    return Err(format!("form not run: {form} with a label on a polygon's boundary"));
-                                }
-                            }
-                            if closed {
-                                hit[j].0 |= exact;
-                                hit[j].1 |= folded;
-                            }
-                        }
-                    }
-                }
-                for (j, c) in comps.iter().enumerate() {
-                    if hit[j].0 != hit[j].1 {
-                        return Err(format!("form not run: {form} with a label matching only when letter case is ignored"));
-                    }
-                    if hit[j].0 != neg {
-                        keep.extend(c.iter().map(|&i| a.tiles[i]));
-                    }
-                }
-                poly(Merged::from_tiles(&keep))
+                self.with_text(its, &form)
             }
             // STAMP A BY B: A's polygons, each with the net of the B polygons it overlaps (see `nets`)
             "STAMP L BY L" => match self.value(ops[0])? {
@@ -3498,6 +3527,11 @@ impl Ctx<'_> {
             }
             f if f.starts_with("CONVEX EDGE L ") || f.starts_with("L CONVEX EDGE ") => {
                 let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
+                // of an edge layer, ANGLE1 >= 0 ANGLE2 > 0: an end that meets no other edge of the layer has angle 0, so
+                // the edges that turn into another of the layer at one end or both
+                if let Value::Edges(e) = self.value(ops[0])? {
+                    return turning_edges(&e, &spec).ok_or_else(|| format!("form not run: {form} of an edge layer"));
+                }
                 let a = self.poly(ops[0])?;
                 let Some(e) = convex_readings(&a, &spec) else {
                     return Err(format!("form not run: {form} (different constraints at the two ends, and an edge that meets them one way round only)"));
@@ -3552,6 +3586,40 @@ impl Ctx<'_> {
         }
     }
 
+    /// INT A == n OPPOSITE REGION CENTERLINE w, with or without PROJ: see the form's place in [`Self::composed`].
+    fn centre_strips(&mut self, its: &[Item], form: &str, ops: &[&Item], nums: &[f64]) -> Result<Value, String> {
+        let refuse = |why: &str| Err(format!("form not run: {form} {why}").trim_end().to_string());
+        let words = |w: &str| Item::Words(w.split(' ').map(str::to_string).collect());
+        let runs: Vec<(String, i64)> = its
+            .iter()
+            .filter_map(|i| if let Item::Cmp(c) = i { Some(c.clone()) } else { None })
+            .zip(std::iter::once(nums[0]).chain(nums[2..].iter().copied()))
+            .skip(1)
+            .map(|(c, n)| (c, self.um(n)))
+            .collect();
+        let Value::Results(r) = self.expr(&[words("INT"), ops[0].clone(), Item::Cmp("==".into()), Item::Num(nums[0]), words("OPPOSITE")])? else {
+            return refuse("");
+        };
+        let w = self.um(nums[1]) as i32;
+        let mut out = Vec::new();
+        for m in r.iter() {
+            let Marker::Edges { a, b, .. } = m else { return refuse("") };
+            let flat = a[1] == a[3];
+            let k = usize::from(!flat);
+            let (lo, hi) = (a[k].min(a[k + 2]).max(b[k].min(b[k + 2])), a[k].max(a[k + 2]).min(b[k].max(b[k + 2])));
+            let (p, q) = (a[1 - k].min(b[1 - k]), a[1 - k].max(b[1 - k]));
+            if (q - p - w) % 2 != 0 || hi <= lo {
+                return refuse("(the strip lies off the grid, or the edges share no run)");
+            }
+            if !runs.iter().all(|(c, n)| compare(i64::from(hi - lo), c, *n)) {
+                continue;
+            }
+            let (s, e) = ((p + q - w) / 2, (p + q + w) / 2);
+            out.push(if flat { Rect { x0: lo, y0: s, x1: hi, y1: e } } else { Rect { x0: s, y0: lo, x1: e, y1: hi } });
+        }
+        Ok(Value::Poly(Rc::new(Merged::from_tiles(&out))))
+    }
+
     /// `EXT|INT|ENC` of one or two layers, `OPPOSITE`, giving edges of one operand: in brackets, the parts measured;
     /// its bare name in parentheses, the parts not measured. The decks write an exact value as `x ENC y < n` with
     /// `(x) ENC y <= n`, and a maximum as `INT (x) <= n`: what is left over is too wide. An expression in
@@ -3565,7 +3633,8 @@ impl Ctx<'_> {
         for o in &opts {
             match o.as_str() {
                 "OPPOSITE" | "SYMMETRIC" | "MEASURE" | "ALL" | "ABUT > 0 < 90" => {}
-                "ABUT < 90" => abut = true,
+                // edges of one direction meet at angle 0
+                "ABUT < 90" | "ABUT == 0" => abut = true,
                 _ => return refuse(&format!("with {o}")),
             }
         }
@@ -3863,25 +3932,13 @@ impl Ctx<'_> {
             }
             // INT A == n OPPOSITE REGION CENTERLINE w: in the middle between each pair of facing edges, a strip w wide
             // over their common run
-            "INT L == n OPPOSITE REGION CENTERLINE n" | "INT L == n OPPOSITE REGION CENTERLINE n PARA ONLY" => {
-                let Value::Results(r) = self.expr(&[words("INT"), ops[0].clone(), Item::Cmp("==".into()), Item::Num(nums[0]), words("OPPOSITE")])? else {
-                    return refuse("");
-                };
-                let w = self.um(nums[1]) as i32;
-                let mut out = Vec::new();
-                for m in r.iter() {
-                    let Marker::Edges { a, b, .. } = m else { return refuse("") };
-                    let flat = a[1] == a[3];
-                    let k = usize::from(!flat);
-                    let (lo, hi) = (a[k].min(a[k + 2]).max(b[k].min(b[k + 2])), a[k].max(a[k + 2]).min(b[k].max(b[k + 2])));
-                    let (p, q) = (a[1 - k].min(b[1 - k]), a[1 - k].max(b[1 - k]));
-                    if (q - p - w) % 2 != 0 || hi <= lo {
-                        return refuse("(the strip lies off the grid, or the edges share no run)");
-                    }
-                    let (s, e) = ((p + q - w) / 2, (p + q + w) / 2);
-                    out.push(if flat { Rect { x0: lo, y0: s, x1: hi, y1: e } } else { Rect { x0: s, y0: lo, x1: e, y1: hi } });
-                }
-                Ok(Value::Poly(Rc::new(Merged::from_tiles(&out))))
+            // (PROJ: with a run of that length)
+            f if f.strip_prefix("INT L == n OPPOSITE REGION CENTERLINE n").is_some_and(|r| {
+                let r = r.strip_prefix(" PARA ONLY").unwrap_or(r);
+                r.is_empty() || r.strip_prefix(" PROJ ").is_some_and(|r| r.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { ["<", "<=", ">", ">="].contains(&w) } else { w == "n" }))
+            }) =>
+            {
+                self.centre_strips(its, form, ops, nums)
             }
             // ODD and EVEN: an option not read here, of a layer with nothing
             f if f.starts_with("L ENCLOSE L ") && self.is_empty(ops[0]) => nothing(),
@@ -4053,6 +4110,24 @@ struct ConvexSpec {
 fn corner_angle(i: &Edge, j: &Edge) -> f64 {
     let (a, b) = (i.dir(), j.dir());
     if i64::from(a.0) * i64::from(b.1) - i64::from(a.1) * i64::from(b.0) > 0 { 90.0 } else { 270.0 }
+}
+
+/// CONVEX EDGE of an edge layer, ANGLE1 >= 0 ANGLE2 > 0 (no other condition read): the edges that meet another of the
+/// layer at a corner, at one end or both. Two edges that go on in one direction are at angle 0, as a free end is.
+fn turning_edges(e: &[Edge], spec: &ConvexSpec) -> Option<Value> {
+    let is = |v: &[(String, f64)], c: &str| matches!(v, [(x, n)] if x == c && *n == 0.0);
+    let rest = spec.neighbour.iter().all(Vec::is_empty) && spec.own.is_empty() && spec.count.is_empty();
+    let [p, q] = &spec.angle;
+    if !(rest && (is(p, ">=") && is(q, ">") || is(p, ">") && is(q, ">="))) {
+        return None;
+    }
+    let mut at: HashMap<(i32, i32), Vec<Axis>> = HashMap::new();
+    for x in e {
+        at.entry(x.a).or_default().push(x.axis());
+        at.entry(x.b).or_default().push(x.axis());
+    }
+    let turns = |x: &Edge| [x.a, x.b].iter().any(|p| at[p].iter().any(|o| *o != x.axis()));
+    Some(Value::Edges(Rc::new(e.iter().filter(|x| turns(x)).copied().collect())))
 }
 
 /// Which end is end 1 is not settled by any public source: the edges under both readings, when they agree.
@@ -5072,6 +5147,9 @@ fn first_measured(e: &[Item]) -> Option<String> {
     None
 }
 
+/// What [`ratio_expr`] says of 0 / 0: the decks write `x * !!AREA(g) / (y * !!AREA(g))` to leave a net without g out.
+const ZERO_OVER_ZERO: &str = "division by zero, of zero";
+
 /// A NET AREA RATIO or DFM PROPERTY expression: numbers, AREA(l), PERIMETER(l), LENGTH(l), COUNT(l), + - * /,
 /// unary - and ! (1 for zero, else 0), parentheses; usual precedence. `get` refuses a function its form has not.
 fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Result<f64, String> {
@@ -5095,7 +5173,7 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
             }
             *i += 1;
             let r = unary(e, i, get)?;
-            v = if op == "*" { v * r } else if r == 0.0 { return Err("division by zero".into()) } else { v / r };
+            v = if op == "*" { v * r } else if r == 0.0 { return Err(if v == 0.0 { ZERO_OVER_ZERO } else { "division by zero" }.into()) } else { v / r };
         }
         Ok(v)
     }
@@ -5364,6 +5442,8 @@ struct DeviceRule {
     seed: String,
     /// (layer, pin name), in statement order
     pins: Vec<(String, String)>,
+    /// The auxiliary layers: statements alike in seed and pins differ by them (a resistor per oxide).
+    aux: Vec<String>,
 }
 
 fn device_rule(toks: &[Tok]) -> Option<DeviceRule> {
@@ -5403,7 +5483,17 @@ fn device_rule(toks: &[Tok]) -> Option<DeviceRule> {
             i += 1;
         }
     }
-    (!pins.is_empty()).then_some(DeviceRule { model, seed, pins })
+    // a list of swappable pins, then the auxiliary layers
+    if open(i) {
+        i = (i..toks.len()).find(|&k| close(k))? + 1;
+    }
+    let mut aux = Vec::new();
+    let is = |k: usize, c: &str| matches!(toks.get(k), Some(Tok::Sym(x)) if x == c);
+    while is(i, "<") && is(i + 2, ">") {
+        aux.push(w(i + 1)?);
+        i += 3;
+    }
+    (!pins.is_empty()).then_some(DeviceRule { model, seed, pins, aux })
 }
 
 /// A device found in the layout: its model, its seed shape's box and the net of each pin.
@@ -5445,6 +5535,8 @@ fn meet(a: &Rect, b: &Rect) -> bool {
 /// pin is the polygon of its layer that meets the seed (overlaps it or shares a length of side); pins on one layer
 /// (source and drain) share out the polygons that meet it, left to right and bottom up, and a single one is all of them.
 /// A pin alone on its layer may be several polygons, when they are on one net; on two nets the device is not settled.
+/// A statement takes a seed which meets a shape of each of its auxiliary layers. A seed whose pins fit a statement
+/// asked for, but the auxiliary layers of none, is not settled.
 /// One measurement statement evaluated: its primary layer's polygons, and per polygon the values of its properties.
 struct Measured {
     name: String,
@@ -5653,6 +5745,9 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
     out.unsettled.extend(out.label_conflicts.iter().cloned());
     out.labels = named.iter().filter_map(|(n, ts)| Some((*n, ts.iter().next()?.clone()))).collect();
     out.named = named;
+    // seeds whose pins fit, but not the auxiliary layers: by seed layer and box, (model, what is missing)
+    let mut short_of: BTreeMap<(String, [i32; 4]), (String, String)> = BTreeMap::new();
+    let mut taken: BTreeSet<(String, [i32; 4])> = BTreeSet::new();
     for d in &rules {
         let seed = match cx.layer(&d.seed).and_then(as_poly) {
             Ok(m) => m,
@@ -5661,9 +5756,12 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                 continue;
             }
         };
+        let aux: Vec<(&String, Result<Rc<Merged>, String>)> =
+            if seed.tiles.is_empty() { Vec::new() } else { d.aux.iter().map(|l| (l, cx.layer(l).and_then(as_poly))).collect() };
         for g in components(&seed) {
             let ts: Vec<Rect> = g.iter().map(|&i| seed.tiles[i]).collect();
             let at = bbox_of(&ts).expect("a polygon has a tile");
+            let key = (d.seed.clone(), [at.x0, at.y0, at.x1, at.y1]);
             let mut pins: Vec<(String, usize)> = Vec::new();
             let mut why = None;
             for (k, (layer, pin)) in d.pins.iter().enumerate() {
@@ -5695,6 +5793,19 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                     }
                 }
             }
+            if why.is_none() {
+                let met = |m: &Merged| ts.iter().any(|u| m.idx.overlaps(&grown(u, 1)).into_iter().any(|i| meet(&m.tiles[i as usize], u)));
+                let missing = aux.iter().find_map(|(l, v)| match v {
+                    Ok(m) if met(m) => None,
+                    Ok(_) => Some(format!("no shape of auxiliary layer {l} meets it")),
+                    Err(e) => Some(format!("auxiliary layer {l}: {e}")),
+                });
+                if let Some(m) = missing {
+                    short_of.entry(key).or_insert((d.model.clone(), m));
+                    continue;
+                }
+                taken.insert(key);
+            }
             match why {
                 None => match measured.iter().map(|m| m.under(&ts)).collect::<Result<Vec<_>, String>>() {
                     Ok(v) => out.found.push(Device { model: d.model.clone(), at, pins, props: v.concat() }),
@@ -5702,6 +5813,11 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                 },
                 Some(w) => out.unsettled.push(format!("{} at ({}, {}): {w}", d.model, at.x0, at.y0)),
             }
+        }
+    }
+    for ((seed, at), (model, why)) in short_of {
+        if !taken.contains(&(seed, at)) {
+            out.unsettled.push(format!("{model} at ({}, {}): {why}", at[0], at[1]));
         }
     }
     out.left_out = cx.lenient.take().unwrap_or_default();
@@ -6482,6 +6598,8 @@ mod tests {
         // a neighbour within 20 on one side only, along part of the edge
         assert_eq!(one("EXT (A) B < 0.02 ABUT < 90 OPPOSITE", &[rect(130, 0, 200, 140)], &b), Ok(3));
         assert_eq!(one("EXT (A) B < 0.02 ABUT < 90 OPPOSITE", &[rect(130, 0, 200, 150)], &b), Ok(4));
+        // nor may such a name be dropped, leaving the other layer measured alone
+        assert_eq!(one("none = ANGLE (A NOT A) == 90\nEXT None B < 0.05 ABUT < 90 OPPOSITE SYMMETRIC", &wide(14), &[rect(0, 0, 10, 100), rect(40, 0, 50, 100)]), Ok(0));
         // the same with names in another letter case
         assert_eq!(one("wide = ANGLE A == 90\nINT (Wide) == 0.014 ABUT < 90 OPPOSITE", &wide(14), &[]), Ok(0));
         assert_eq!(one("wide = ANGLE A == 90\nINT (Wide) == 0.014 ABUT < 90 OPPOSITE", &wide(15), &[]), Ok(2));
@@ -6509,6 +6627,35 @@ mod tests {
         let cut = [vec![(0, 0), (300, 0), (300, 80), (280, 100), (0, 100)]];
         assert_eq!(one(rule, &[rect(100, -50, 200, 150)], &cut), Ok(0));
         assert_eq!(one(rule, &[rect(30, -50, 200, 150)], &cut), Ok(1));
+    }
+
+    /// An edge layer has an angle only where two of its edges meet: CONVEX EDGE with ANGLE1 >= 0 ANGLE2 > 0 keeps those.
+    #[test]
+    fn convex_edge_of_an_edge_layer() {
+        // the cut's corner lies over A: two of its edges run on inside A from there
+        let a = [rect(0, 0, 100, 100)];
+        let rule = "E = B INSIDE EDGE A\nCONVEX EDGE E ANGLE1 >= 0 ANGLE2 > 0";
+        assert_eq!(one(rule, &a, &[rect(-10, 50, 110, 120)]), Ok(0));
+        assert_eq!(one(rule, &a, &[rect(50, 50, 110, 120)]), Ok(2));
+    }
+
+    /// WITH TEXT and no text layer: with no label that matches there is none to find.
+    #[test]
+    fn with_text_and_no_text_layer() {
+        assert_eq!(one("WITH TEXT A \"PAD\"", &[rect(0, 0, 10, 10)], &[]), Ok(0));
+        assert_eq!(one("NOT WITH TEXT A \"PAD\"", &[rect(0, 0, 10, 10)], &[]), Ok(1));
+    }
+
+    /// CENTERLINE with PROJ: the strips of facing edges with a run of that length. ABUT == 0: edges on one another.
+    #[test]
+    fn centre_strip_by_run_and_abut_at_zero() {
+        let a = [rect(0, 0, 14, 50), rect(100, 0, 114, 90)];
+        for (p, want) in [("PROJ >= 0.06", 1), ("PROJ >= 0.014 <= 0.06", 1), ("PROJ >= 0.014", 2), ("PROJ < 0.014", 0)] {
+            assert_eq!(one(&format!("INT A == 0.014 OPPOSITE REGION CENTERLINE 0.002 PARA ONLY {p}"), &a, &[]), Ok(want), "{p}");
+        }
+        let b = [rect(0, 0, 100, 200)];
+        assert_eq!(one("ENC [A] B <= 0.009 ABUT == 0 OPPOSITE", &[rect(0, 50, 32, 82)], &b), Ok(1));
+        assert_eq!(one("C = B WITH WIDTH >= 1\nDENSITY A B [AREA(A)/AREA(B)] < 0.2 WINDOW 1 STEP 0.5 BACKUP INSIDE OF LAYER C BY POLYGON", &a, &b), Ok(0));
     }
 
     /// OFFGRID counts in the deck's PRECISION (10000 here: 10 is one nanometre); a quoted name is a layer.
@@ -7287,6 +7434,30 @@ mod tests {
         assert_eq!(pins("DEVICE D(dx) S P N NETLIST ELEMENT \"X\""), want("dx", &["P=POS", "N=NEG"]));
         assert_eq!(pins("DEVICE zz S P N <X>"), want("zz", &["P=P", "N=N"]));
         assert_eq!(pins("DEVICE MN(nx) S P(G) D(S) D(D) W(B) [PROPERTY W]"), want("nx", &["P=G", "D=S", "D=D", "W=B"]));
+    }
+
+    /// Rule: statements alike but for an auxiliary layer are variants of one device: a seed is the variant whose
+    /// auxiliary layers it meets, once; under none of them it is not settled.
+    #[test]
+    fn an_auxiliary_layer_tells_variants_apart() {
+        let deck = "LAYER RES 1\nLAYER SD 2\nLAYER THIN 3\nLAYER THICK 4\nCONNECT SD\n\
+                    DEVICE R(rx) RES SD(A) SD(B) (A B) <RES> <THIN> NETLIST ELEMENT \"X\"\nDEVICE R(rx) RES SD(A) SD(B) (A B) <RES> <THICK>\n";
+        let dir = std::env::temp_dir().join(format!("deck-aux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        for (aux, found, unsettled) in [(vec![3], 1, 0), (vec![4], 1, 0), (vec![], 0, 1)] {
+            let mut drawn = Drawn::new();
+            let mut put = |l: i16, r: Vec<(i32, i32)>| drawn.entry((l, 0)).or_default().push(r);
+            put(1, rect(0, 0, 100, 100));
+            put(2, rect(-50, 0, 0, 100));
+            put(2, rect(100, 0, 150, 100));
+            for l in aux {
+                put(l, rect(-200, -200, 300, 300));
+            }
+            let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["rx".to_string()]);
+            assert_eq!((d.found.len(), d.unsettled.len()), (found, unsettled), "{d:?}");
+        }
     }
 
     /// Rule: each polygon of a DEVICE seed is one device; a pin is the shape of its layer that meets the seed, with that
