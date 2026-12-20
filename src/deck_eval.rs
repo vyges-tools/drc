@@ -840,6 +840,8 @@ impl Ctx<'_> {
     /// `NET AREA RATIO`: see the form's comment in `expr`.
     fn net_area_ratio(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
         let mut layers: Vec<String> = Vec::new();
+        // operands written as expressions, under a name of their own
+        let mut made: Vec<(String, &[Item])> = Vec::new();
         let (mut cmp, mut lim, mut accumulate, mut prior, mut expr) = (None, None, false, None, None);
         let mut i = 0;
         while i < its.len() {
@@ -853,6 +855,11 @@ impl Ctx<'_> {
                     }
                 }
                 Item::Layer(n) if cmp.is_none() => layers.push(n.clone()),
+                Item::Group(g) if cmp.is_none() => {
+                    let name = format!("({g:?})");
+                    layers.push(name.clone());
+                    made.push((name, g));
+                }
                 Item::Cmp(c) if cmp.is_none() => {
                     cmp = Some(c.clone());
                     lim = its.get(i + 1).and_then(|x| self.num(x));
@@ -876,7 +883,17 @@ impl Ctx<'_> {
         let mut extra_angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         for l in &layers {
             if !nets.layers.contains_key(l) && !nets.angled.contains_key(l) {
-                match self.selected_net_layer(l, &nets)? {
+                let got = match made.iter().find(|m| m.0 == *l) {
+                    Some((_, g)) => {
+                        let v = self.expr(g)?;
+                        let x = net_origin(g).filter(|x| nets.layers.contains_key(x) || nets.angled.contains_key(x));
+                        let x = x.ok_or_else(|| format!("form not run: {form} of an expression whose nets are not known"))?;
+                        let got = self.pieces_of(v, &x, &nets)?;
+                        Some(got.ok_or_else(|| format!("form not run: {form} of an expression with a shape not on one net"))?)
+                    }
+                    None => self.selected_net_layer(l, &nets)?,
+                };
+                match got {
                     Some(SelNet::Tiles(x)) => {
                         extra.insert(l.clone(), x);
                     }
@@ -1036,14 +1053,14 @@ impl Ctx<'_> {
         if !op_ok && !nar && !nodal {
             return Ok(None);
         }
-        self.pieces_of(name, &x, nets)
+        let v = self.layer(name)?;
+        self.pieces_of(v, &x, nets)
     }
 
     /// A layer whose polygons each lie in one polygon of the connected layer `x`, with the nets they take from it.
     /// `None`: one lies in none, or over two nets.
-    fn pieces_of(&mut self, name: &str, x: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
+    fn pieces_of(&mut self, v: Value, x: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
         // angled shapes on either side: each polygon takes the one net of the pieces of X it shares area with
-        let v = self.layer(name)?;
         if nets.angled.contains_key(x) || matches!(v, Value::Angled(_)) {
             let (xs, xnet): (Vec<Vec<Polygon>>, &[usize]) = match (nets.angled.get(x), nets.layers.get(x)) {
                 (Some((ps, net)), _) => (ps.iter().map(|p| vec![p.clone()]).collect(), net),
@@ -1105,7 +1122,8 @@ impl Ctx<'_> {
             let Some(toks) = self.locals.get(&from).or_else(|| self.defs.get(&from)) else { return Ok(None) };
             let Some(x) = net_origin(&items(toks, self.sy)) else { return Ok(None) };
             if nets.layers.contains_key(&x) || nets.angled.contains_key(&x) {
-                return Ok(self.pieces_of(name, &x, nets)?.map(|got| match got {
+                let v = self.layer(name)?;
+                return Ok(self.pieces_of(v, &x, nets)?.map(|got| match got {
                     SelNet::Tiles((_, _, net, _)) => net.into_iter().collect(),
                     SelNet::Exact(_, net) => net.into_iter().collect(),
                 }));
@@ -1255,7 +1273,10 @@ impl Ctx<'_> {
                 }
             }
         }
-        stamps.retain(|(sname, b)| names.contains(b) && !names.contains(sname));
+        // (one written in another section of the deck, between other DISCONNECTs, has the nets of that section)
+        stamps.retain(|(sname, b)| {
+            names.contains(b) && !names.contains(sname) && self.def_conn.get(sname).is_none_or(|c| from <= *c && *c <= k)
+        });
         for (sname, _) in &stamps {
             names.push(sname.clone());
         }
@@ -1790,6 +1811,58 @@ impl Ctx<'_> {
         };
         // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
         got.map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+    }
+
+    /// A AND B NOT CONNECTED: where a polygon of A lies over one of B on another net.
+    fn and_of_two_nets(&mut self, ops: &[&Item], form: &str) -> Result<Value, String> {
+        if ops.iter().any(|o| self.is_empty(o)) {
+            return Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))));
+        }
+        let nets = self.nets()?;
+        let mut sides: Vec<NetLayer> = Vec::new();
+        for o in ops {
+            let Item::Layer(n) = o else { return Err(format!("form not run: {form} of an expression")) };
+            sides.push(match nets.layers.get(n) {
+                Some(x) => x.clone(),
+                None => match self.selected_net_layer(n, &nets)? {
+                    Some(SelNet::Tiles(x)) => x,
+                    _ => return Err(nets.absent(form, n)),
+                },
+            });
+        }
+        let [(a, _, anet, aof), (b, _, bnet, bof)] = &sides[..] else { return Err(format!("form not run: {form}")) };
+        let mut out = Vec::new();
+        for (t, &i) in a.tiles.iter().zip(aof) {
+            for k in b.idx.overlaps(t) {
+                let u = &b.tiles[k as usize];
+                if anet[i] != bnet[bof[k as usize]] {
+                    let q = Rect { x0: t.x0.max(u.x0), y0: t.y0.max(u.y0), x1: t.x1.min(u.x1), y1: t.y1.min(u.y1) };
+                    if q.x0 < q.x1 && q.y0 < q.y1 {
+                        out.push(q);
+                    }
+                }
+            }
+        }
+        Ok(Value::Poly(Rc::new(Merged::from_tiles(&out))))
+    }
+
+    /// DENSITY A [expression of AREA(A)] cmp n with no window: the whole layout is one, given where the limit is met.
+    fn density_of_all(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let (Some(a @ Item::Layer(name)), Some(Item::Bracket(e)), Some(Item::Cmp(cmp)), Some(lim)) =
+            (its.get(1), its.get(2), its.get(3), its.get(4).and_then(|i| self.num(i)))
+        else {
+            return Err(format!("form not run: {form}"));
+        };
+        let m = self.poly(a)?;
+        let area = m.tiles.iter().map(area).sum::<i64>() as f64 / (self.per_um * self.per_um);
+        let get = |f: &str, l: &str| {
+            if f == "AREA" && l == name { Ok(area) } else { Err(format!("reading {f}({l})")) }
+        };
+        let v = ratio_expr(e, &get).map_err(|w| format!("form not run: {form} ({w})"))?;
+        if compare_f((v * 1e9).round() / 1e9, cmp, lim) {
+            return self.expr(&[Item::Words(vec!["EXTENT".into()])]);
+        }
+        Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))))
     }
 
     /// A measurement between two layers one of which holds nothing: no pair of edges under any option, so nothing;
@@ -3371,6 +3444,8 @@ impl Ctx<'_> {
             // without BACKUP, GRADIENT and other options.
             // inside a layer with nothing in it (a block smaller than the window): no window to measure
             f if f.starts_with("DENSITY L ") && self.empty_boundary(its) => poly(Merged::from_tiles(&[])),
+            // no window: the whole layout is one
+            f if f.strip_prefix("DENSITY L [..] ").is_some_and(|r| ["< n", "<= n", "> n", ">= n"].contains(&r)) => self.density_of_all(its, &form),
             f if f.starts_with("DENSITY L ") => {
                 let mut its2: Vec<Item> = Vec::new();
                 let mut k = 0;
@@ -3757,6 +3832,15 @@ impl Ctx<'_> {
                 && its.iter().find(|i| matches!(i, Item::Bracket(_))).is_some_and(|b| self.edges(b).is_ok_and(|e| e.is_empty())) =>
             {
                 Ok(Value::Edges(Rc::new(Vec::new())))
+            }
+            "L AND L NOT CONNECTED" => self.and_of_two_nets(&ops, &form),
+            // the box around everything on L (read where that is one shape, or none)
+            "EXTENT L" => {
+                let m = self.poly(ops[0])?;
+                if components(&m).len() > 1 {
+                    return Err(format!("form not run: {form} of more than one shape"));
+                }
+                poly(Merged::from_tiles(&bbox_of(&m.tiles).into_iter().collect::<Vec<_>>()))
             }
             f if f.starts_with("DFM PROPERTY L L NODAL MULTI [..] ") => match self.net_property(its, &form)? {
                 Some(v) => Ok(v),
@@ -6906,6 +6990,38 @@ mod tests {
         let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
         let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
         assert_eq!(n, [(None, 0), (None, 1), (None, 0)]);
+    }
+
+    /// Rule: A AND B NOT CONNECTED is the overlap of shapes on different nets; NET AREA RATIO takes an expression that
+    /// selects from a connected layer; a STAMP belongs to the section it is written in.
+    #[test]
+    fn overlap_of_two_nets_and_expressions_on_nets() {
+        let deck = "LAYER M 1\nLAYER N 2\nLAYER V 3\nLAYER K 4\nLAYER W 5\nDRC INCREMENTAL CONNECT YES\nCONNECT M N BY V\n\
+                    R1 { M AND N NOT CONNECTED }\nR2 { NET AREA RATIO M (N INTERACT K) > 0 }\n\
+                    BIGW = W OR MK\nMK = NET AREA RATIO M N > 0\nDISCONNECT\nCONNECT M\nCONNECT N\nSW = STAMP BIGW BY M\n\
+                    R3 { M AND N NOT CONNECTED }\n";
+        let dir = std::env::temp_dir().join(format!("deck-andnc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        // a line of M under two of N, joined to the first
+        let mut drawn = Drawn::new();
+        for (l, x0, y0, x1, y1) in [(1, 0, 0, 300, 20), (2, 50, -50, 70, 50), (2, 150, -50, 170, 50), (3, 55, 5, 65, 15), (4, 50, 40, 70, 50)] {
+            drawn.entry((l, 0)).or_default().push(rect(x0, y0, x1, y1));
+        }
+        let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+        let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
+        assert_eq!(n, [(None, 1), (None, 1), (None, 2)]);
+    }
+
+    /// DENSITY of an area with no window is of the whole layout; EXTENT of a layer is the box around it.
+    #[test]
+    fn density_of_the_layout_and_extent_of_a_layer() {
+        let l = vec![(0, 0), (100, 0), (100, 20), (20, 20), (20, 60), (0, 60)];
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0036", &[l.clone()], &[]), Ok(1));
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0037", &[l.clone()], &[]), Ok(0));
+        assert_eq!(one("AREA (EXTENT A) == 0.006", &[l.clone()], &[]), Ok(1));
+        assert!(one("EXTENT A", &[l, rect(200, 0, 210, 10)], &[]).is_err());
     }
 
     /// A measurement against a layer with nothing finds nothing, whatever its options; the edges not measured are all.
