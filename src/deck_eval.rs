@@ -367,11 +367,73 @@ pub fn texts_of(elements: &[crate::layout::gds::Element]) -> Texts {
     t
 }
 
+/// One source of a `LAYER name source...` statement: a layer number, or the name of another declared layer.
+#[derive(Clone, Debug)]
+enum LayerRef {
+    Num(i64),
+    Name(String),
+}
+
+/// The `LAYER name source...` statements in deck order, and those with a source that is neither a number nor a
+/// name (a range): reading such a layer without it would leave shapes out, so it is not read at all.
+fn layer_statements(stmts: &[Stmt]) -> (Vec<(String, Vec<LayerRef>)>, Vec<String>) {
+    let (mut names, mut problems) = (Vec::new(), Vec::new());
+    for st in stmts {
+        let Stmt::Plain { toks, at } = st else { continue };
+        let (Some(Tok::Word(h)), Some(Tok::Word(name))) = (toks.first(), toks.get(1)) else { continue };
+        if !h.eq_ignore_ascii_case("LAYER") || name.eq_ignore_ascii_case("MAP") {
+            continue;
+        }
+        let src: Option<Vec<LayerRef>> = toks[2..]
+            .iter()
+            .map(|t| match t {
+                Tok::Num(x) => Some(LayerRef::Num(*x as i64)),
+                Tok::Word(w) => Some(LayerRef::Name(w.clone())),
+                _ => None,
+            })
+            .collect();
+        match src {
+            Some(v) if !v.is_empty() => names.push((name.clone(), v)),
+            _ => problems.push(format!("{}:{} LAYER {name}: a source that is neither a number nor a layer name; the layer is not read", at.0, at.1)),
+        }
+    }
+    (names, problems)
+}
+
+/// The layer numbers behind each declared name, names among the sources followed to theirs. A source that is not
+/// declared, or a layer that reaches itself, leaves the whole layer out and is named: never a part of it.
+fn layer_numbers(names: &[(String, Vec<LayerRef>)], problems: &mut Vec<String>) -> HashMap<String, Vec<i64>> {
+    fn of(n: &str, all: &HashMap<&str, &Vec<LayerRef>>, depth: usize) -> Result<Vec<i64>, String> {
+        let src = all.get(n).ok_or_else(|| format!("{n} is not a declared layer"))?;
+        if depth > all.len() {
+            return Err(format!("{n} reaches itself"));
+        }
+        let mut v = Vec::new();
+        for r in src.iter() {
+            match r {
+                LayerRef::Num(x) => v.push(*x),
+                LayerRef::Name(m) => v.extend(of(m, all, depth + 1)?),
+            }
+        }
+        Ok(v)
+    }
+    let all: HashMap<&str, &Vec<LayerRef>> = names.iter().map(|(n, v)| (n.as_str(), v)).collect();
+    let mut out = HashMap::new();
+    for (name, _) in names {
+        match of(name, &all, 0) {
+            Ok(v) => {
+                out.insert(name.clone(), v);
+            }
+            Err(e) => problems.push(format!("LAYER {name}: {e}; the layer is not read")),
+        }
+    }
+    out
+}
+
 /// Stage 1: declared layer name -> the drawn (layer, datatype) pairs it reads; `None` datatype = any.
 pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
-    let mut nums: Vec<(String, Vec<i64>)> = Vec::new();
     let mut maps: HashMap<i64, Vec<(i16, Option<i16>)>> = HashMap::new();
-    let mut problems = Vec::new();
+    let (names, mut problems) = layer_statements(stmts);
     for st in stmts {
         let Stmt::Plain { toks, at } = st else { continue };
         let w = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.as_str()) } else { None };
@@ -403,15 +465,10 @@ pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
                     }
                 }
             }
-            continue;
-        }
-        if let Some(name) = w(1) {
-            let v: Vec<i64> = toks[2..].iter().filter_map(|t| if let Tok::Num(x) = t { Some(*x as i64) } else { None }).collect();
-            nums.push((name.to_string(), v));
         }
     }
     let mut out = HashMap::new();
-    for (name, v) in nums {
+    for (name, v) in layer_numbers(&names, &mut problems) {
         let mut src = Vec::new();
         for n in v {
             match maps.get(&n) {
@@ -427,7 +484,6 @@ pub fn layer_map(stmts: &[Stmt]) -> (LayerSources, Vec<String>) {
 /// The text layers: `LAYER MAP g TEXTTYPE [==] t n` and `LAYER name n`, name -> (layer, texttype) sources.
 pub fn text_map(stmts: &[Stmt]) -> HashMap<String, Vec<(i16, i16)>> {
     let mut maps: HashMap<i64, Vec<(i16, i16)>> = HashMap::new();
-    let mut names: Vec<(String, Vec<i64>)> = Vec::new();
     for st in stmts {
         let Stmt::Plain { toks, .. } = st else { continue };
         let w = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.to_ascii_uppercase()) } else { None };
@@ -440,11 +496,10 @@ pub fn text_map(stmts: &[Stmt]) -> HashMap<String, Vec<(i16, i16)>> {
             if let (Some(g), Some("TEXTTYPE"), Some(t), Some(k)) = (n(2), w(3).as_deref(), n(4 + eq), n(5 + eq)) {
                 maps.entry(k).or_default().push((g as i16, t as i16));
             }
-        } else if let Some(name) = toks.get(1).and_then(|t| if let Tok::Word(x) = t { Some(x.clone()) } else { None }) {
-            names.push((name, toks[2..].iter().filter_map(|t| if let Tok::Num(x) = t { Some(*x as i64) } else { None }).collect()));
         }
     }
-    names
+    // what cannot be read is reported by `layer_map`, which reads the same statements
+    layer_numbers(&layer_statements(stmts).0, &mut Vec::new())
         .into_iter()
         .filter_map(|(name, v)| {
             let src: Vec<(i16, i16)> = v.iter().filter_map(|k| maps.get(k)).flatten().copied().collect();
@@ -6905,6 +6960,27 @@ mod tests {
         assert_eq!(n(2), (None, 3), "a2, a3 and a4");
         assert_eq!(n(3), (None, 3), "C reads datatypes 0 and 3 (no LAYER MAP for 2): a1-a3 inside the big one");
         assert_eq!(n(4), (None, 1), "a4 is partly outside C: not inside");
+    }
+
+    /// Rule: a source of a LAYER statement may be another layer's name, before or after its own statement and
+    /// mixed with numbers; the layer is the union of them. A source that cannot be read (an undeclared name, a
+    /// range, a layer reaching itself) leaves the layer unread and is reported: a rule on it does not run. It
+    /// was an empty layer once, so every rule on it passed.
+    #[test]
+    fn a_layer_made_of_named_layers_is_their_union() {
+        let deck = "LAYER LAST M3\nLAYER MAP 3 DATATYPE 5 35\nLAYER M3 35\nLAYER ANY LAST M4 7\nLAYER M4 4\n\
+                    R1 { COPY LAST }\nR2 { COPY ANY }\nR3 { INT LAST < 0.05 }\n";
+        let shapes =
+            vec![((3, 5), rect(0, 0, 10, 500)), ((3, 6), rect(50, 0, 60, 500)), ((4, 0), rect(100, 0, 110, 500)), ((7, 1), rect(200, 0, 210, 500))];
+        let r = go(deck, &shapes);
+        let n = |i: usize| (r[i].1.clone(), r[i].2);
+        assert_eq!((n(0), n(1)), ((None, 1), (None, 3)), "{r:?}");
+        assert!(r[2].1.is_none() && r[2].2 > 0, "a narrow wire of the named layer is found: {r:?}");
+        for bad in ["LAYER X NOSUCH\n", "LAYER X M4 NOSUCH\n", "LAYER X 4 > 5\n", "LAYER X Y\nLAYER Y X\n"] {
+            let d = format!("LAYER M4 4\n{bad}R1 {{ COPY X }}\nR2 {{ COPY M4 }}\n");
+            let r = go(&d, &shapes);
+            assert!(r[0].1.is_some() && r[1].1.is_none(), "{bad} {r:?}");
+        }
     }
 
     /// Rule (interpretation, see the module docs): `X INSIDE CELL "p" WITH LAYER W` runs only where no cell
