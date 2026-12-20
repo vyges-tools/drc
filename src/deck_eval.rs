@@ -2457,10 +2457,10 @@ impl Ctx<'_> {
                 u.sort();
                 u.dedup();
                 let known = have.iter().all(|h| want.contains(&h.as_str()) || h == "OPPOSITE") && have.len() == u.len();
-                let core = have.iter().filter(|h| *h != "OPPOSITE").count();
-                // ENC needs ABUT < 90 (its measurement takes in a shape on the boundary); without SINGULAR its corner
-                // point-touches are dropped below
-                let _ = core;
+                // ENC takes in a shape on the boundary, as ABUT < 90 asks. Without ABUT the two differ only where the
+                // shapes touch, so on orthogonal shapes it runs where nothing does (decided below on the pairs at
+                // distance 0); without SINGULAR its corner point-touches are dropped below
+                let no_abut = enc && known && !abut_over_zero && !have.iter().any(|h| h == "ABUT < 90");
                 // EXT or INT with an option not read here, on an operand with no shapes: no pair exists to keep or
                 // drop, so the result is empty under every reading of the option. ENC the same where its first
                 // (inner) operand has no shapes: every enclosure pair needs an edge of it (an inner shape outside
@@ -2480,7 +2480,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                if !known || (enc && !have.iter().any(|h| h == "ABUT < 90")) {
+                if !known || (enc && !no_abut && !have.iter().any(|h| h == "ABUT < 90")) {
                     return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
                 }
                 let singular = have.iter().any(|h| h == "SINGULAR");
@@ -2511,6 +2511,9 @@ impl Ctx<'_> {
                     None => None,
                 };
                 if let Some(vals) = vals {
+                    if no_abut {
+                        return Err(format!("form not run: {form} without ABUT on angled shapes or an edge layer"));
+                    }
                     let kind = if form.contains("ENC") {
                         any_measure::Kind::Enc
                     } else if form.starts_with("INT") {
@@ -2623,6 +2626,9 @@ impl Ctx<'_> {
                     r
                 };
                 let mut r = r;
+                if no_abut && r.iter().any(|m| matches!(m, Marker::Edges { value: 0, .. } | Marker::Shape { value: 0, .. })) {
+                    return Err(format!("form not run: {form} without ABUT where a shape touches, crosses or lies outside the outer layer"));
+                }
                 if enc && !singular {
                     r.retain(|m| !matches!(m, Marker::Edges { a, value: 0, .. } if a[0] == a[2] && a[1] == a[3]));
                 }
@@ -6261,7 +6267,7 @@ mod tests {
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
         assert_eq!(ran, [("R1", 0), ("R2", 0), ("R5", 0)], "{got:?}");
         let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
-        assert!(why("R3").contains("OUTSIDE") && why("R4").contains("SINGULAR"), "{got:?}");
+        assert!(why("R3").contains("OUTSIDE") && why("R4").contains("without ABUT"), "{got:?}");
     }
 
     /// Rule (V1_EN_2a_2b_2c `X = RECTANGLE ENC V1 M1 ABUT<90 OUTSIDE ALSO ...`, MET1_S_2 `DFM COPY (DFM SPACE M1 <
@@ -6376,6 +6382,23 @@ mod tests {
         drawn.entry((5, 0)).or_default().push(rect(100, 140, 350, 180)); // the strap that joins the fingers
         let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["cx".to_string()]);
         assert!(d.unsettled.is_empty() && d.found.len() == 1 && d.found[0].pins.len() == 2, "{d:?}");
+    }
+
+    /// Rule: ENC without ABUT differs from ENC with it only at shapes that touch: it runs where none does, with the
+    /// same result, and not where one does.
+    #[test]
+    fn enclosure_without_abut_runs_where_nothing_touches() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { COPY (ENC A B <= 0.05 OPPOSITE REGION) }\nR2 { COPY (ENC A B < 0.05 ABUT < 90 OPPOSITE REGION) }\n";
+        // 40 from the left and right sides, 100 from the others
+        let apart = vec![((1, 0), rect(40, 100, 60, 120)), ((2, 0), rect(0, 0, 100, 220))];
+        let got = go(deck, &apart);
+        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2), (true, 2)], "{got:?}");
+        let touching = vec![((1, 0), rect(0, 100, 60, 120)), ((2, 0), rect(0, 0, 100, 220))];
+        let got = go(deck, &touching);
+        assert!(got[0].1.as_deref().is_some_and(|w| w.ends_with("without ABUT where a shape touches, crosses or lies outside the outer layer")), "{got:?}");
+        let across = vec![((1, 0), rect(-20, 100, 60, 120)), ((2, 0), rect(0, 0, 100, 220))];
+        let got = go(deck, &across);
+        assert!(got[0].1.is_some(), "{got:?}");
     }
 
     /// Rule: layer names do not differ by case alone. A word that fits two names is
