@@ -74,6 +74,7 @@ pub const FORMS: &[&str] = &[
     "COPY L",
     "PUSH L [LOCATE L] (the layout is flat: the same shapes)",
     "DFM COPY L [L]... (polygon layers)",
+    "DFM PROPERTY L L... OVERLAP ABUT ALSO MULTI [name = expression]... (no limit, no division: the first layer)",
     "EXTENT",
     "HOLES INNER L (as HOLES L INNER)",
     "EXPAND TEXT s|n L BY n (no such label)",
@@ -3990,6 +3991,9 @@ impl Ctx<'_> {
             {
                 poly(Merged::from_tiles(&[]))
             }
+            // DFM PROPERTY A B ... OVERLAP ABUT ALSO MULTI [name = expression]...: A's polygons, each carrying the
+            // values; ALSO keeps one that meets nothing of B, and no limit selects among them, so as shapes it is A
+            f if f.starts_with("DFM PROPERTY L L") && only_annotates(its) => self.value(ops[0]),
             // forms not read here whose every result is made from the shapes of their first layer (RECTANGLE ENC A B:
             // A's rectangles; DFM SPACE A BY INT and INT/EXT A [B] ... INTERSECTING ONLY: pairs with an edge of A;
             // DFM PROPERTY A B ...: A's polygons carrying the properties): with A empty there is nothing under every
@@ -6033,6 +6037,21 @@ impl Measured {
     }
 }
 
+/// `DFM PROPERTY layer... OVERLAP ABUT ALSO MULTI [name = expression]...`, with no limit inside or after a block and
+/// no division (what becomes of a polygon whose value cannot be worked out is not settled): the statement gives its
+/// first layer's polygons values and leaves none out.
+fn only_annotates(its: &[Item]) -> bool {
+    let [Item::Words(head), rest @ ..] = its else { return false };
+    let layers = rest.iter().take_while(|i| matches!(i, Item::Layer(_) | Item::Group(_))).count();
+    let [Item::Words(opts), blocks @ ..] = &rest[layers..] else { return false };
+    let assigns = |i: &Item| {
+        let Item::Bracket(b) = i else { return false };
+        let named = matches!(b.as_slice(), [Item::Layer(_) | Item::Var(_) | Item::Words(_), Item::Sym(eq), _, ..] if eq == "=");
+        named && !b[2..].iter().any(|x| matches!(x, Item::Sym(y) if matches!(y.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "/")))
+    };
+    head[..] == ["DFM", "PROPERTY"] && opts[..] == ["OVERLAP", "ABUT", "ALSO", "MULTI"] && !blocks.is_empty() && blocks.iter().all(assigns)
+}
+
 /// Two boxes with an area in common.
 fn overlap_area(a: &Rect, b: &Rect) -> bool {
     a.x0.max(b.x0) < a.x1.min(b.x1) && a.y0.max(b.y0) < a.y1.min(b.y1)
@@ -6283,13 +6302,18 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                     short_of.entry(key).or_insert((d.model.clone(), m));
                     continue;
                 }
-                taken.insert(key);
+                taken.insert(key.clone());
             }
             match why {
                 None => match measured.iter().map(|m| m.under(&ts)).collect::<Result<Vec<_>, String>>() {
                     Ok(v) => out.found.push(Device { model: d.model.clone(), at, pins, props: v.concat() }),
                     Err(w) => out.unsettled.push(format!("{} at ({}, {}): {w}", d.model, at.x0, at.y0)),
                 },
+                // statements with one seed may differ in a pin's layer (a gate per oxide): the seed is the statement
+                // whose pins it has, and is listed only when it has those of none
+                Some(w) if variants[&d.seed] > 1 => {
+                    short_of.entry(key).or_insert((d.model.clone(), w));
+                }
                 Some(w) => out.unsettled.push(format!("{} at ({}, {}): {w}", d.model, at.x0, at.y0)),
             }
         }
@@ -8133,6 +8157,43 @@ mod tests {
             let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["rx".to_string()]);
             assert_eq!((d.found.len(), d.unsettled.len()), (found, unsettled), "{d:?}");
         }
+    }
+
+    /// Rule (ESD clamps, one DEVICE statement per gate oxide, each with its own gate layer): a seed is the statement
+    /// whose pins it has; the others say nothing about it. Having the pins of none, it is listed once.
+    #[test]
+    fn a_pin_layer_tells_variants_apart() {
+        let deck = "LAYER G 1\nLAYER SD 2\nLAYER THIN 3\nLAYER THICK 4\nGT = G INTERACT THIN\nGK = G INTERACT THICK\nCONNECT SD\nCONNECT GT\nCONNECT GK\n\
+                    DEVICE esd G GT(g) SD(s) SD(d) <THIN>\nDEVICE esd G GK(g) SD(s) SD(d) <THICK>\n";
+        let dir = std::env::temp_dir().join(format!("deck-pinvar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary folder");
+        std::fs::write(dir.join("d.cal"), deck).expect("the deck written");
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).expect("the deck read");
+        for (oxide, found, unsettled) in [(Some(3), 1, 0), (Some(4), 1, 0), (None, 0, 1)] {
+            let mut drawn = Drawn::new();
+            for (l, x0, x1) in [(1, 0, 100), (2, -50, 0), (2, 100, 150)] {
+                drawn.entry((l, 0)).or_default().push(rect(x0, 0, x1, 100));
+            }
+            if let Some(l) = oxide {
+                drawn.entry((l, 0)).or_default().push(rect(-200, -200, 300, 300));
+            }
+            let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["esd".to_string()]);
+            assert_eq!((d.found.len(), d.unsettled.len()), (found, unsettled), "{d:?}");
+        }
+    }
+
+    /// Rule: DFM PROPERTY with OVERLAP ABUT ALSO MULTI and assignments only gives its first layer's polygons, those
+    /// meeting no secondary included (ALSO). With a limit, without ALSO, or with a division in a block it is not read.
+    #[test]
+    fn dfm_property_that_only_annotates_is_its_first_layer() {
+        let deck = "LAYER A 1\nLAYER B 2\nP = DFM PROPERTY B A OVERLAP ABUT ALSO MULTI [n = COUNT(A)]\n\
+                    R1 { DFM PROPERTY A P OVERLAP ABUT ALSO MULTI [nfin = PROPERTY(P,n)] }\n\
+                    R2 { DFM PROPERTY A B OVERLAP ABUT ALSO MULTI [n = COUNT(B)] > 0 }\n\
+                    R3 { DFM PROPERTY A B OVERLAP ABUT MULTI [n = COUNT(B)] }\n\
+                    R4 { DFM PROPERTY A B OVERLAP ABUT ALSO MULTI [n = AREA(A)/AREA(B)] }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 100, 100)), ((1, 0), rect(500, 0, 600, 100)), ((2, 0), rect(50, 50, 80, 80))]);
+        let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
+        assert_eq!(ran, [("R1", 2)], "{got:?}");
     }
 
     /// Rule: an auxiliary layer this reader cannot read stops a device only where another statement has the same seed.
