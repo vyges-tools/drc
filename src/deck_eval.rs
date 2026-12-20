@@ -112,6 +112,7 @@ pub const FORMS: &[&str] = &[
     "L WITH WIDTH cmp n cmp n, L NOT WITH WIDTH cmp n",
     "WITH NEIGHBOR L [L] cmp n SPACE cmp n CENTERS",
     "L [NOT] TOUCH EDGE L ENDPOINT ONLY|ALSO (an end on an end)",
+    "EXT|INT|ENC [L] ... OPPOSITE (the parts measured), EXT|INT|ENC (NAME) ... OPPOSITE (the parts not measured)",
     "OFFGRID L n (with PRECISION)",
     "EXT|INT L <[=] n ABUT == 90 INTERSECTING ONLY [REGION EXTENTS], EXT|INT [L] ... (the corners)",
     "OPPOSITE SYMMETRIC; L ENC L < n ... INSIDE ALSO (where the option changes nothing)",
@@ -1601,17 +1602,28 @@ impl Ctx<'_> {
 
     /// One expression (one parenthesis level, its groups evaluated as operands).
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
+        // a measurement with a layer's bare name in parentheses gives that layer's edges which are NOT measured
+        // (a limit written as a sum is folded first, below, and comes back here)
+        if its.iter().any(bare_group) && measurement(its).is_some() && !its.iter().any(|i| matches!(i, Item::Sym(_))) {
+            return self.edge_directed(its);
+        }
         let got = match self.expr_forms(its) {
+            Err(e) if e.starts_with("form not run: ") && measurement(its).is_some() && (its.iter().any(|i| matches!(i, Item::Bracket(_))) || e.contains("outer edge layer")) && !e.contains("angled") => {
+                match self.check_options(its)? {
+                    Some(v) => Ok(v),
+                    None => self.edge_directed(its).map_err(|_| e),
+                }
+            }
             Err(e) if e.starts_with("form not run: ") && check_head(its).is_some() => match self.check_options(its)? {
                 Some(v) => Ok(v),
                 None => match respelt(its, &self.sy.layers) {
-                    Some(again) => self.expr_forms(&again),
+                    Some(again) => self.expr(&again),
                     None => Err(e),
                 },
             },
             Err(e) if e.starts_with("form not run: ") => match respelt(its, &self.sy.layers) {
                 // every word now read as a layer: what stopped it lies deeper, and that is the reason to report
-                Some(again) => self.expr_forms(&again),
+                Some(again) => self.expr(&again),
                 None => Err(e),
             },
             got => got,
@@ -3525,6 +3537,109 @@ impl Ctx<'_> {
         }
     }
 
+    /// `EXT|INT|ENC` of one or two layers, `OPPOSITE`, giving edges of one operand: in brackets, the parts measured;
+    /// its bare name in parentheses, the parts not measured. The decks write an exact value as `x ENC y < n` with
+    /// `(x) ENC y <= n`, and a maximum as `INT (x) <= n`: what is left over is too wide. An expression in
+    /// parentheses is only an expression.
+    fn edge_directed(&mut self, its: &[Item]) -> Result<Value, String> {
+        let form = level_form(its);
+        let refuse = |why: &str| Err(format!("form not run: {form} giving edges of one operand, {why}"));
+        let (kind, ops) = measurement(its).expect("the caller checked");
+        let (_, opts) = check_head(its).expect("a measurement has a comparison");
+        let mut abut = false;
+        for o in &opts {
+            match o.as_str() {
+                "OPPOSITE" | "SYMMETRIC" | "MEASURE" | "ALL" | "ABUT > 0 < 90" => {}
+                "ABUT < 90" => abut = true,
+                _ => return refuse(&format!("with {o}")),
+            }
+        }
+        if !opts.iter().any(|o| o == "OPPOSITE") {
+            return refuse("without OPPOSITE");
+        }
+        let marked: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
+        // none marked: the pairs themselves (an ENC whose outer operand is an edge layer comes here)
+        let (target, pairs_only) = match marked[..] {
+            [] => (0, true),
+            [t] => (t, false),
+            _ => return refuse("with both operands marked"),
+        };
+        let rest = bare_group(ops[target]);
+        let mut range = Range::default();
+        let mut i = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("a measurement has a comparison");
+        while let Some(Item::Cmp(c)) = its.get(i) {
+            let Some(n) = its.get(i + 1).and_then(|x| self.num(x)) else { return refuse("with a limit not read") };
+            let v = self.um(n);
+            match c.as_str() {
+                "<" => range.hi = Some((v, false)),
+                "<=" => range.hi = Some((v, true)),
+                ">" => range.lo = Some((v, false)),
+                ">=" => range.lo = Some((v, true)),
+                "==" => (range.lo, range.hi) = (Some((v, true)), Some((v, true))),
+                _ => return refuse(&format!("comparison {c}")),
+            }
+            i += 2;
+        }
+        let whole = self.edges(ops[target])?;
+        let ea = self.edges(ops[0])?;
+        let eb = ops.get(1).map(|o| self.edges(o)).transpose()?;
+        let covers = [self.cover(ops[0])?, ops.get(1).map(|o| self.cover(o)).transpose()?.flatten()];
+        let (mut a, mut b) = (ea.to_vec(), eb.as_ref().map(|e| e.to_vec()));
+        match (kind, b.as_mut()) {
+            ("EXT", Some(b)) => {
+                if let Some(m) = &covers[1] {
+                    a = uncovered(&a, m, false);
+                }
+                if let Some(m) = &covers[0] {
+                    *b = uncovered(b, m, false);
+                }
+            }
+            // ENC: the outside of A facing the inside of B, so as EXT with B's edges turned round; A where it lies in B
+            ("ENC", Some(b)) => {
+                if let Some(m) = &covers[1] {
+                    a = edges_not(&a, &uncovered(&a, m, false));
+                }
+                for e in b.iter_mut() {
+                    *e = Edge { a: e.b, b: e.a };
+                }
+            }
+            ("ENC", None) => return refuse("with one layer"),
+            _ => {}
+        }
+        let mut pairs = opposite_pairs(&a, b.as_deref(), kind == "INT", &range);
+        let mut parts = match &b {
+            Some(b) if target == 1 => {
+                for p in &mut pairs {
+                    std::mem::swap(&mut p.a, &mut p.b);
+                }
+                measured_parts(b, &pairs, false)
+            }
+            b => measured_parts(&a, &pairs, b.is_none()),
+        };
+        // edges on one another, distance 0: taken in by ABUT < 90 where the limit holds it
+        if let Some(eb) = &eb {
+            let on = edges_and(&ea, eb);
+            if !on.is_empty() && range.holds(0) {
+                if kind == "INT" {
+                    return refuse("where the two layers share an edge");
+                }
+                if abut {
+                    let turned = |e: &Edge| Edge { a: e.b, b: e.a };
+                    let same = |e: &Edge, f: &Edge| e.axis() == f.axis() && e.dir().0.signum() == f.dir().0.signum() && e.dir().1.signum() == f.dir().1.signum();
+                    // EXT: the two solids on opposite sides; ENC: on the same side
+                    for e in on {
+                        let hit = eb.iter().filter(|f| same(&e, &if kind == "ENC" { **f } else { turned(f) })).copied().collect::<Vec<_>>();
+                        parts.extend(edges_and(&[e], &hit));
+                    }
+                }
+            }
+        }
+        if pairs_only {
+            return Ok(Value::Results(Rc::new(parts.iter().map(|e| Marker::Shape { rect: bbox_edge(e), value: 0 }).collect())));
+        }
+        Ok(Value::Edges(Rc::new(if rest { edges_not(&whole, &parts) } else { edges_and(&whole, &parts) })))
+    }
+
     /// Whether an operand evaluates to nothing.
     fn is_empty(&mut self, it: &Item) -> bool {
         self.value(it).is_ok_and(|v| match v {
@@ -3929,6 +4044,30 @@ fn corner_angle(i: &Edge, j: &Edge) -> f64 {
 fn convex_readings(m: &Merged, spec: &ConvexSpec) -> Option<Vec<Edge>> {
     let (a, b) = (convex_edges(m, spec, false), convex_edges(m, spec, true));
     (a == b).then_some(a)
+}
+
+/// An operand written as a layer's bare name in parentheses (a name in another letter case than its definition is
+/// still one word here, see [`respelt`]).
+fn bare_group(it: &Item) -> bool {
+    matches!(it, Item::Group(g) if match &g[..] {
+        [Item::Layer(_)] => true,
+        [Item::Words(w)] => w.len() == 1,
+        _ => false,
+    })
+}
+
+/// `EXT|INT|ENC A [B] cmp ...` or `A EXT|INT|ENC B cmp ...`: the kind and the operands.
+fn measurement(its: &[Item]) -> Option<(&'static str, Vec<&Item>)> {
+    let op = |i: &Item| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_));
+    let kind = |w: &[String]| match w {
+        [k] => ["EXT", "INT", "ENC"].into_iter().find(|x| x == k),
+        _ => None,
+    };
+    match its {
+        [Item::Words(w), a, Item::Cmp(_), ..] if op(a) => Some((kind(w)?, vec![a])),
+        [Item::Words(w), a, b, Item::Cmp(_), ..] | [a, Item::Words(w), b, Item::Cmp(_), ..] if op(a) && op(b) => Some((kind(w)?, vec![a, b])),
+        _ => None,
+    }
 }
 
 /// The polygons of `a` that share a point or more with `b`.
@@ -6325,6 +6464,41 @@ mod tests {
         assert_eq!(one("(A LENGTH == 0.05) ENC B < 0.02 ABUT < 90 OPPOSITE SYMMETRIC", &[rect(10, 30, 60, 60)], &b), one("(A LENGTH == 0.05) ENC B < 0.02 ABUT < 90 OPPOSITE", &[rect(10, 30, 60, 60)], &b));
     }
 
+    /// Rule: a layer's bare name in parentheses gives its edges that are NOT measured, so an exact or a maximum value
+    /// is written with it; an expression in parentheses is measured as any operand is.
+    #[test]
+    fn bare_name_in_parentheses_gives_the_edges_not_measured() {
+        let wide = |w: i32| [rect(0, 0, w, 100)];
+        for (w, want) in [(14, 0), (13, 2), (15, 2)] {
+            assert_eq!(one("S = ANGLE A == 90\nINT (S) == 0.014 ABUT < 90 OPPOSITE", &wide(w), &[]), Ok(want), "width {w}");
+        }
+        assert_eq!(one("INT (A) <= 0.05 ABUT < 90 OPPOSITE", &[rect(0, 0, 40, 40)], &[]), Ok(0));
+        assert_eq!(one("INT (A) <= 0.05 ABUT < 90 OPPOSITE", &wide(40), &[]), Ok(2), "the two short sides, 100 apart");
+        assert_eq!(one("INT (A AND A) <= 0.05 ABUT < 90 OPPOSITE", &wide(40), &[]), Ok(1), "an expression: the pair");
+        // enclosed by exactly 10 on the left and right, 20 above and below
+        let b = [rect(0, 0, 120, 140)];
+        assert_eq!(one("ENC (A) B <= 0.01 ABUT < 90 OPPOSITE", &[rect(10, 20, 110, 120)], &b), Ok(2));
+        assert_eq!(one("(A) ENC B <= 0.02 ABUT < 90 OPPOSITE SYMMETRIC", &[rect(10, 20, 110, 120)], &b), Ok(0));
+        assert_eq!(one("ENC [A] B <= 0.01 ABUT < 90 OPPOSITE", &[rect(10, 20, 110, 120)], &b), Ok(2));
+        // on the outer edge: distance 0, taken in by ABUT < 90; clear of B: never measured
+        assert_eq!(one("ENC (A) B < 0.5 ABUT < 90 OPPOSITE", &[rect(0, 20, 110, 120)], &b), Ok(0));
+        assert_eq!(one("ENC (A) B < 0.5 OPPOSITE", &[rect(0, 20, 110, 120)], &b), Ok(1));
+        assert_eq!(one("ENC (A) B < 0.5 ABUT < 90 OPPOSITE", &[rect(125, 20, 130, 30)], &b), Ok(4));
+        // a neighbour within 20 on one side only, along part of the edge
+        assert_eq!(one("EXT (A) B < 0.02 ABUT < 90 OPPOSITE", &[rect(130, 0, 200, 140)], &b), Ok(3));
+        assert_eq!(one("EXT (A) B < 0.02 ABUT < 90 OPPOSITE", &[rect(130, 0, 200, 150)], &b), Ok(4));
+        // the same with names in another letter case
+        assert_eq!(one("wide = ANGLE A == 90\nINT (Wide) == 0.014 ABUT < 90 OPPOSITE", &wide(14), &[]), Ok(0));
+        assert_eq!(one("wide = ANGLE A == 90\nINT (Wide) == 0.014 ABUT < 90 OPPOSITE", &wide(15), &[]), Ok(2));
+        assert_eq!(one("out = ANGLE B == 0\nENC (A) Out < 0.021 ABUT < 90 OPPOSITE", &[rect(10, 20, 110, 119)], &b), Ok(3));
+        assert_eq!(one("INT (A) <= 0.03 + 0.02 ABUT < 90 OPPOSITE", &wide(40), &[]), Ok(2));
+        assert!(one("INT (A) <= 0.05 ABUT < 90", &wide(40), &[]).is_err());
+        // an outer edge layer, nothing marked: the parts of A under the limit
+        for (d, want) in [(0.02, 0), (0.021, 1)] {
+            assert_eq!(one(&format!("E = ANGLE B == 0\nA ENC E < {d} ABUT < 90 OPPOSITE SYMMETRIC"), &[rect(10, 20, 110, 119)], &b), Ok(want));
+        }
+    }
+
     /// OFFGRID counts in the deck's PRECISION (10000 here: 10 is one nanometre); a quoted name is a layer.
     #[test]
     fn corners_off_the_grid() {
@@ -7356,8 +7530,7 @@ mod tests {
 
     /// Rule (CT_EN_2b `X = RECTANGLE ENC (CT INTERACT AA) AA ...`, `A = ENC [X] AA < 0.03 OPPOSITE`, `D2 = INT A < 0.01
     /// ABUT==90 INTERSECTING ONLY REGION`): the bracketed operand's measured edge parts are the output, so with that
-    /// operand empty (no contact in AA) the output is empty and so is everything built on it; with edges it stays
-    /// not run.
+    /// operand empty (no contact in AA) the output is empty and so is everything built on it.
     #[test]
     fn bracket_output_of_an_empty_operand() {
         let deck = "LAYER C 1\nLAYER A 2\n\
@@ -7367,9 +7540,8 @@ mod tests {
         let shapes = vec![((2, 0), rect(0, 0, 1000, 1000))];
         let got = go(deck, &shapes);
         let ran: Vec<(&str, usize)> = got.iter().filter(|g| g.1.is_none()).map(|g| (g.0.as_str(), g.2)).collect();
-        assert_eq!(ran, [("R1", 0)], "{got:?}");
-        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
-        assert!(why("R2").contains("ENC [..]"), "{got:?}");
+        // R2: A's edges lie on themselves, distance 0, which only ABUT takes in
+        assert_eq!(ran, [("R1", 0), ("R2", 0)], "{got:?}");
     }
 
     #[test]
