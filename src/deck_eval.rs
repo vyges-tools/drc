@@ -556,8 +556,22 @@ pub fn definitions(stmts: &[Stmt]) -> HashMap<String, Vec<Tok>> {
     d
 }
 
+/// A reading of HOLES for a hole holding an island of the layer, which no public source settles: whether INNER
+/// leaves such a hole out (else only one holding another hole of the layer), and whether the output is the filled
+/// hole or the hole less its island. [`devices_measured`] runs every reading and keeps what they agree on; a rule
+/// check runs none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HoleReading {
+    inner_drops: bool,
+    less_island: bool,
+}
+
 /// The evaluation state: drawn polygons, definitions, values computed so far, units.
 pub(crate) struct Ctx<'a> {
+    /// How a hole holding an island is read; `None`: the form does not run.
+    holes: Option<HoleReading>,
+    /// Such a hole was met.
+    holes_met: bool,
     pub sy: &'a Symbols,
     pub defs: &'a HashMap<String, Vec<Tok>>,
     pub map: &'a LayerSources,
@@ -1537,6 +1551,89 @@ impl Ctx<'_> {
     pub(crate) fn expr(&mut self, its: &[Item]) -> Result<Value, String> {
         // a form with no any-angle reading names itself beside the angled shapes it met (once, innermost)
         self.expr_forms(its).map_err(|e| if e.ends_with(ANGLED_FORM) { format!("{e}: {}", level_form(its)) } else { e })
+    }
+
+    /// HOLES L, with INNER, EMPTY or an area: see the form's place in [`Self::expr_forms`]. Its own function: that
+    /// one calls itself per level of nesting, and what is declared in it is paid for at every level.
+    fn holes_of(&mut self, form: &str, ops: &[&Item], nums: &[f64]) -> Result<Value, String> {
+        // EMPTY (holes holding no shape of L) agrees with every hole run here: a hole holding an island is
+        // not run anyway
+        let lim = nums.first().map_or(0, |n| (n * self.per_um * self.per_um).round() as i64);
+        let lim2 = nums.first().map_or(0, |n| (2.0 * n * self.per_um * self.per_um).round() as i64);
+        let cmp = if nums.is_empty() { ">=" } else { form.split(' ').nth(2).expect("the form has a comparison") };
+        // angled shapes: each hole ring of the exact polygons, its area compared doubled (half units exact)
+        // a hole holding an island of L: by the reading in force, `Some(less the island)` to keep it, `None` to
+        // leave it out (EMPTY always does), an error when no reading is in force or an area is asked for
+        let reading = self.holes;
+        let (inner, empty) = (form.contains("INNER"), form.contains("EMPTY") || ops.len() > 1);
+        let island = |nested: bool| -> Result<Option<bool>, String> {
+            match reading {
+                Some(h) if nums.is_empty() => Ok((!empty && !(inner && (nested || h.inner_drops))).then_some(h.less_island)),
+                _ => Err(format!("form not run: {form} (a hole holds an island of the layer)")),
+            }
+        };
+        if let Some(v) = self.angled_operands(&ops[..1])? {
+            let mut kept: Vec<Polygon> = Vec::new();
+            let all: Vec<Polygon> = v[0]
+                .iter()
+                .flat_map(|p| &p.holes)
+                .map(|h| Polygon { hull: h.iter().rev().copied().collect(), holes: Vec::new() })
+                .collect();
+            for hp in &all {
+                let one = std::slice::from_ref(hp);
+                if !ba::boolean_polygons(one, &v[0], Op::And).map_err(refused)?.is_empty() {
+                    self.holes_met = true;
+                    let mut nested = false;
+                    for q in all.iter().filter(|q| area2(q) < area2(hp)) {
+                        nested |= !ba::boolean_polygons(one, std::slice::from_ref(q), Op::And).map_err(refused)?.is_empty();
+                    }
+                    match island(nested)? {
+                        None => {}
+                        Some(false) => kept.push(hp.clone()),
+                        Some(true) => kept.extend(ba::boolean_polygons(one, &v[0], Op::Not).map_err(refused)?),
+                    }
+                } else if compare(area2(hp), cmp, lim2) {
+                    kept.push(hp.clone());
+                }
+            }
+            return Ok(angled_value(kept));
+        }
+        let a = self.poly(ops[0])?;
+        let mut kept: Vec<Vec<(i32, i32)>> = Vec::new();
+        let mut all: Vec<(Vec<(i32, i32)>, i64)> = Vec::new();
+        for ring in a.rings() {
+            let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
+            let twice: i64 = (0..pts.len())
+                .map(|k| {
+                    let (p, q) = (pts[k], pts[(k + 1) % pts.len()]);
+                    i64::from(p.0) * i64::from(q.1) - i64::from(q.0) * i64::from(p.1)
+                })
+                .sum();
+            if twice < 0 {
+                all.push((pts, -twice)); // an outer ring, the solid on its left, runs counter-clockwise: over 0
+            }
+        }
+        for (pts, twice) in &all {
+            let hole = Merged::new(std::slice::from_ref(pts));
+            if !boolean::boolean(&hole.tiles, &a.tiles, Op::And).is_empty() {
+                self.holes_met = true;
+                let nested = all.iter().any(|(q, t)| {
+                    t < twice && !boolean::boolean(&hole.tiles, &Merged::new(std::slice::from_ref(q)).tiles, Op::And).is_empty()
+                });
+                match island(nested)? {
+                    None => {}
+                    Some(false) => kept.push(pts.clone()),
+                    Some(true) => kept.extend(
+                        boolean::boolean(&hole.tiles, &a.tiles, Op::Not)
+                            .iter()
+                            .map(|t| vec![(t.x0, t.y0), (t.x1, t.y0), (t.x1, t.y1), (t.x0, t.y1)]),
+                    ),
+                }
+            } else if compare(twice / 2, cmp, lim) {
+                kept.push(pts.clone());
+            }
+        }
+        Ok(Value::Poly(Rc::new(Merged::new(&kept))))
     }
 
     fn expr_forms(&mut self, its: &[Item]) -> Result<Value, String> {
@@ -3214,51 +3311,7 @@ impl Ctx<'_> {
             "HOLES L < n" | "HOLES L <= n" | "HOLES L > n" | "HOLES L >= n" | "HOLES L == n" | "HOLES L" | "HOLES L INNER" | "HOLES L INNER EMPTY" | "HOLES L INNER L" | "HOLES L L" | "HOLES L EMPTY"
                 if !form.ends_with(" L L") || matches!(ops.get(1), Some(Item::Layer(w)) if w == "EMPTY") =>
             {
-                // EMPTY (holes holding no shape of L) agrees with every hole run here: a hole holding an island is
-                // not run anyway
-                let lim = nums.first().map_or(0, |n| (n * self.per_um * self.per_um).round() as i64);
-                let lim2 = nums.first().map_or(0, |n| (2.0 * n * self.per_um * self.per_um).round() as i64);
-                let cmp = if nums.is_empty() { ">=" } else { form.split(' ').nth(2).expect("the form has a comparison") };
-                // angled shapes: each hole ring of the exact polygons, its area compared doubled (half units exact)
-                if let Some(v) = self.angled_operands(&ops[..1])? {
-                    let mut kept: Vec<Polygon> = Vec::new();
-                    for p in v[0].iter() {
-                        for h in &p.holes {
-                            let mut hull = h.clone();
-                            hull.reverse();
-                            let hp = Polygon { hull, holes: Vec::new() };
-                            if !ba::boolean_polygons(std::slice::from_ref(&hp), &v[0], Op::And).map_err(refused)?.is_empty() {
-                                return Err(format!("form not run: {form} (a hole holds an island of the layer)"));
-                            }
-                            if compare(area2(&hp), cmp, lim2) {
-                                kept.push(hp);
-                            }
-                        }
-                    }
-                    return Ok(angled_value(kept));
-                }
-                let a = self.poly(ops[0])?;
-                let mut kept: Vec<Vec<(i32, i32)>> = Vec::new();
-                for ring in a.rings() {
-                    let pts: Vec<(i32, i32)> = ring.iter().map(|e| e.a).collect();
-                    let twice: i64 = (0..pts.len())
-                        .map(|k| {
-                            let (p, q) = (pts[k], pts[(k + 1) % pts.len()]);
-                            i64::from(p.0) * i64::from(q.1) - i64::from(q.0) * i64::from(p.1)
-                        })
-                        .sum();
-                    if twice >= 0 {
-                        continue; // an outer ring: the solid on the left runs counter-clockwise
-                    }
-                    let hole = Merged::new(std::slice::from_ref(&pts));
-                    if !boolean::boolean(&hole.tiles, &a.tiles, Op::And).is_empty() {
-                        return Err(format!("form not run: {form} (a hole holds an island of the layer)"));
-                    }
-                    if compare(-twice / 2, cmp, lim) {
-                        kept.push(pts);
-                    }
-                }
-                poly(Merged::new(&kept))
+                self.holes_of(&form, &ops, &nums)
             }
             // the parts of A's edges with B on both sides (INSIDE EDGE) or on neither side (OUTSIDE EDGE); an edge part
             // on B's boundary has B on one side only, so it is neither. NOT keeps the rest of A's edges.
@@ -5042,23 +5095,94 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
 
 /// The devices of the models named in a layout, by the deck's own DEVICE and CONNECT statements.
 pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String]) -> Devices {
-    drive(stmts, drawn, texts, per_um, &[], Some(models), &[]).2
+    devices_measured(stmts, drawn, texts, per_um, models, &[])
 }
 
 /// [`devices`], each device also carrying the values of the deck's measurement statements named in `measures`
 /// (`name = DFM PROPERTY primary other... [prop = expression]...`), from the primary polygon under its seed.
 /// A device with no such polygon, or with more than one, is not settled.
+///
+/// A hole holding an island of its layer has no settled output in HOLES. When the layout has one where the deck
+/// asks, the devices are found under every reading and only those that come out the same in all are kept; the
+/// others are not settled.
 pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
-    drive(stmts, drawn, texts, per_um, &[], Some(models), measures).2
+    let run = |inner_drops, less_island| {
+        let (_, _, d, met) =
+            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { inner_drops, less_island }));
+        (d, met)
+    };
+    let (first, met) = run(false, false);
+    if !met {
+        return first;
+    }
+    [(true, false), (false, true), (true, true)].into_iter().fold(first, |d, (a, b)| agreed(d, run(a, b).0))
+}
+
+/// What two readings of one layout agree on: the devices of the same model at the same seed, with the same
+/// measured values and the same nets up to their numbering (and the same labels on them). Everything either
+/// leaves unsettled stays so, and a device only one of them has, or has otherwise, is added to it.
+fn agreed(a: Devices, b: Devices) -> Devices {
+    type Key<'a> = (&'a str, i32, i32, i32, i32);
+    fn by_seed(d: &Devices) -> BTreeMap<Key<'_>, Vec<&Device>> {
+        let mut m: BTreeMap<Key, Vec<&Device>> = BTreeMap::new();
+        for x in &d.found {
+            m.entry((&x.model, x.at.x0, x.at.y0, x.at.x1, x.at.y1)).or_default().push(x);
+        }
+        m
+    }
+    let (ma, mb) = (by_seed(&a), by_seed(&b));
+    let (mut to, mut from): (HashMap<usize, usize>, HashMap<usize, usize>) = Default::default();
+    let mut differ: BTreeSet<Key> = BTreeSet::new();
+    for (k, xs) in &ma {
+        let ys = mb.get(k).map_or(&[][..], |v| v);
+        let same = xs.len() == ys.len()
+            && xs.iter().zip(ys).all(|(x, y)| {
+                x.props == y.props
+                    && x.pins.len() == y.pins.len()
+                    && x.pins.iter().zip(&y.pins).all(|(p, q)| {
+                        p.0 == q.0
+                            && *to.entry(p.1).or_insert(q.1) == q.1
+                            && *from.entry(q.1).or_insert(p.1) == p.1
+                            && a.named.get(&p.1) == b.named.get(&q.1)
+                    })
+            });
+        if !same {
+            differ.insert(*k);
+        }
+    }
+    differ.extend(mb.keys().filter(|k| !ma.contains_key(*k)));
+    let join = |x: &[String], y: &[String]| {
+        let mut v = x.to_vec();
+        v.extend(y.iter().filter(|w| !x.contains(w)).cloned());
+        v
+    };
+    let mut unsettled = join(&a.unsettled, &b.unsettled);
+    for k in &differ {
+        let w = format!("{} at ({}, {}): depends on how HOLES reads a hole holding an island of its layer", k.0, k.1, k.2);
+        if !unsettled.contains(&w) {
+            unsettled.push(w);
+        }
+    }
+    let found =
+        a.found.iter().filter(|x| !differ.contains(&(x.model.as_str(), x.at.x0, x.at.y0, x.at.x1, x.at.y1))).cloned().collect();
+    Devices {
+        found,
+        label_conflicts: join(&a.label_conflicts, &b.label_conflicts),
+        left_out: join(&a.left_out, &b.left_out),
+        unsettled,
+        labels: a.labels,
+        named: a.named,
+    }
 }
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
-    let (runs, problems, _) = drive(stmts, drawn, texts, per_um, only, None, &[]);
+    let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None);
     (runs, problems)
 }
 
-fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String]) -> (Vec<RuleRun>, Vec<String>, Devices) {
+#[allow(clippy::too_many_arguments)]
+fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
     let (stmts, unexpanded) = expand_deck_macros(stmts);
     let stmts = &stmts[..];
     let tmap = text_map(stmts);
@@ -5120,6 +5244,8 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         at.iter_mut().for_each(|v| *v = total);
     }
     let mut cx = Ctx {
+        holes,
+        holes_met: false,
         sy: &sy,
         defs: &defs,
         map: &map,
@@ -5144,7 +5270,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
     };
     if let Some(models) = devices {
         let d = find_devices(&mut cx, stmts, models, measures);
-        return (Vec::new(), problems, d);
+        return (Vec::new(), problems, d, cx.holes_met);
     }
     // macros: CMACRO name args... in a rule body is the macro's body with each parameter word replaced by its
     // argument, in place
@@ -5192,7 +5318,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
             }
         }
     }
-    (out, problems, Devices::default())
+    (out, problems, Devices::default(), cx.holes_met)
 }
 
 #[cfg(test)]
@@ -6210,6 +6336,51 @@ mod tests {
         drawn.entry((5, 0)).or_default().push(rect(100, 140, 350, 180)); // the strap that joins the fingers
         let d = devices(&st, &drawn, &Texts::new(), 1000.0, &["cx".to_string()]);
         assert!(d.unsettled.is_empty() && d.found.len() == 1 && d.found[0].pins.len() == 2, "{d:?}");
+    }
+
+    /// Rule: HOLES of a hole holding an island of the layer has no settled output. Devices are found under every
+    /// reading: one that comes out the same in all is found, one that does not is named as not settled, and a rule
+    /// check on such a hole does not run. A hole holding another hole is never an innermost one.
+    #[test]
+    fn a_device_is_kept_only_when_every_reading_of_an_island_agrees() {
+        let read = |deck: &str, shapes: &[Shape]| {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("deck-holes-{}-{k}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("d.cal"), deck).unwrap();
+            let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+            let mut drawn: Drawn = BTreeMap::new();
+            for (k, p) in shapes {
+                drawn.entry(*k).or_default().push(p.clone());
+            }
+            (st, drawn)
+        };
+        // a ring with an island in its hole, and a plain ring beside it
+        let ring = |x: i32| vec![(x, 0), (x + 100, 0), (x + 100, 100), (x, 100), (x, 10), (x + 10, 10), (x + 10, 90), (x + 90, 90), (x + 90, 10), (x, 10)];
+        let shapes = vec![
+            ((1, 0), ring(0)),
+            ((1, 0), rect(40, 40, 60, 60)),
+            ((1, 0), ring(200)),
+            ((2, 0), rect(20, 20, 30, 30)),
+            ((2, 0), rect(220, 20, 230, 30)),
+        ];
+        let (st, dr) = read(
+            "LAYER R 1\nLAYER P 2\nH = HOLES R INNER\nPIN = P NOT (H AND R)\nHD = H INTERACT P\nCONNECT PIN\n\
+             DEVICE same P PIN(A)\nDEVICE other HD PIN(A)\nR1 { COPY H }\n",
+            &shapes,
+        );
+        let d = devices(&st, &dr, &Texts::new(), 1000.0, &["same".to_string()]);
+        assert_eq!((d.found.len(), d.unsettled.len()), (2, 0), "{d:?}");
+        let d = devices(&st, &dr, &Texts::new(), 1000.0, &["other".to_string()]);
+        assert_eq!(d.found.iter().map(|x| x.at.x0).collect::<Vec<_>>(), [210], "the plain ring's only: {d:?}");
+        assert!(d.unsettled.len() == 1 && d.unsettled[0].starts_with("other at (10, 10): depends on how HOLES"), "{d:?}");
+        assert!(run(&st, &dr, &Texts::new(), 1000.0, &[]).0[0].not_run.is_some(), "a rule check does not choose");
+        // the island is itself a ring: the outer hole holds a hole, so INNER takes the inner one in every reading
+        let nested = vec![((1, 0), ring(0)), ((1, 0), vec![(20, 20), (80, 20), (80, 80), (20, 80), (20, 30), (30, 30), (30, 70), (70, 70), (70, 30), (20, 30)]), ((2, 0), rect(40, 40, 50, 50))];
+        let (st, dr) = read("LAYER R 1\nLAYER P 2\nH = HOLES R INNER\nHD = H INTERACT P\nCONNECT P\nDEVICE other HD P(A)\n", &nested);
+        let d = devices(&st, &dr, &Texts::new(), 1000.0, &["other".to_string()]);
+        assert_eq!((d.found.iter().map(|x| x.at.x0).collect::<Vec<_>>(), d.unsettled.len()), (vec![30], 0), "{d:?}");
     }
 
     /// Rule: a DEVICE pin may be quoted, or have no name; then its place in a built-in element names it. A list of
