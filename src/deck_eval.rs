@@ -7018,8 +7018,8 @@ mod tests {
     #[test]
     fn density_of_the_layout_and_extent_of_a_layer() {
         let l = vec![(0, 0), (100, 0), (100, 20), (20, 20), (20, 60), (0, 60)];
-        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0036", &[l.clone()], &[]), Ok(1));
-        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0037", &[l.clone()], &[]), Ok(0));
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0028", &[l.clone()], &[]), Ok(1));
+        assert_eq!(one("DENSITY A [AREA(A)] >= 0.0029", &[l.clone()], &[]), Ok(0));
         assert_eq!(one("AREA (EXTENT A) == 0.006", &[l.clone()], &[]), Ok(1));
         assert!(one("EXTENT A", &[l, rect(200, 0, 210, 10)], &[]).is_err());
     }
