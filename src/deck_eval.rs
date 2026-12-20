@@ -166,6 +166,27 @@ impl Region {
 
 /// The region of one measured pair (two edges `(x1, y1, x2, y2)` and their distance), for a check measured
 /// below `d`. A corner point-touch (SINGULAR) and an enclosure crossing have no settled region: an error.
+/// The layer whose polygons a definition selects from or cuts, so whose nets its pieces are on: the first operand of
+/// INTERACT, INSIDE, ..., AND, NOT, or of COPY, through parentheses.
+fn net_origin(its: &[Item]) -> Option<String> {
+    let of = |i: &Item| match i {
+        Item::Layer(l) => Some(l.clone()),
+        Item::Group(g) => net_origin(g),
+        _ => None,
+    };
+    match its {
+        [one] => of(one),
+        [Item::Words(w), l] if w[..] == ["COPY"] => of(l),
+        [Item::Words(w), l, ..] if w[..] == ["NET", "AREA", "RATIO"] => of(l),
+        [l, Item::Words(w), ..] => {
+            let op = if w[0] == "NOT" { w.get(1).map_or("NOT", String::as_str) } else { w[0].as_str() };
+            let keeps = ["AND", "NOT", "INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT"].contains(&op);
+            (keeps && w.get(1).map(String::as_str) != Some("EDGE") && w.get(2).map(String::as_str) != Some("EDGE")).then(|| of(l))?
+        }
+        _ => None,
+    }
+}
+
 /// The connected layer whose net the pieces of a CONNECTED operand take: a layer in the connectivity itself; for
 /// `A AND B` (either spelling) the one of A and B that is (a piece lies inside it, so inside one of its polygons);
 /// for `A NOT B` A, as for what selects whole polygons of A. `None` where no single layer is settled: both operands of AND connected, neither, or another
@@ -660,7 +681,7 @@ pub(crate) struct Ctx<'a> {
     pub soft: Vec<(String, String, Option<String>)>,
     pub soft_conflicts: Vec<String>,
     /// CONNECT statements in deck order (their words), and how many of them the current evaluation sees:
-    /// with DRC INCREMENTAL CONNECT YES those before the statement evaluated, otherwise all
+    /// (an empty entry is a DISCONNECT); with DRC INCREMENTAL CONNECT YES those before the statement evaluated, otherwise all
     pub connects: Vec<Vec<String>>,
     pub conn: usize,
     /// per deck-level definition, the CONNECTs before it
@@ -995,12 +1016,6 @@ impl Ctx<'_> {
     /// and the other selections): each polygon keeps the net of the polygon of X it is. None when the layer is
     /// not such a selection.
     fn selected_net_layer(&mut self, name: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
-        self.net_layer_of(name, nets, false)
-    }
-
-    /// As [`Self::selected_net_layer`]; with `parts`, also what AND and NOT leave of one layer's polygons: each piece
-    /// lies in one of them and is on its net.
-    fn net_layer_of(&mut self, name: &str, nets: &Nets, parts: bool) -> Result<Option<SelNet>, String> {
         let toks = match self.locals.get(name).or_else(|| self.defs.get(name)) {
             Some(t) => t.clone(),
             None => return Ok(None),
@@ -1008,7 +1023,7 @@ impl Ctx<'_> {
         let word = |i: usize| if let Some(Tok::Word(w)) = toks.get(i) { Some(w.to_ascii_uppercase()) } else { None };
         let sel = ["INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT", "WITH"];
         let op_ok = match (word(1), word(2)) {
-            (Some(a), _) if sel.contains(&a.as_str()) || (parts && (a == "AND" || a == "NOT")) => true,
+            (Some(a), _) if sel.contains(&a.as_str()) => true,
             (Some(n), Some(b)) if n == "NOT" && sel.contains(&b.as_str()) => true,
             _ => false,
         };
@@ -1021,10 +1036,16 @@ impl Ctx<'_> {
         if !op_ok && !nar && !nodal {
             return Ok(None);
         }
+        self.pieces_of(name, &x, nets)
+    }
+
+    /// A layer whose polygons each lie in one polygon of the connected layer `x`, with the nets they take from it.
+    /// `None`: one lies in none, or over two nets.
+    fn pieces_of(&mut self, name: &str, x: &str, nets: &Nets) -> Result<Option<SelNet>, String> {
         // angled shapes on either side: each polygon takes the one net of the pieces of X it shares area with
         let v = self.layer(name)?;
-        if nets.angled.contains_key(&x) || matches!(v, Value::Angled(_)) {
-            let (xs, xnet): (Vec<Vec<Polygon>>, &[usize]) = match (nets.angled.get(&x), nets.layers.get(&x)) {
+        if nets.angled.contains_key(x) || matches!(v, Value::Angled(_)) {
+            let (xs, xnet): (Vec<Vec<Polygon>>, &[usize]) = match (nets.angled.get(x), nets.layers.get(x)) {
                 (Some((ps, net)), _) => (ps.iter().map(|p| vec![p.clone()]).collect(), net),
                 (None, Some((_, ts, net, _))) => (ts.iter().map(|t| ba::polygons_of_rects(t)).collect(), net),
                 _ => return Ok(None),
@@ -1040,7 +1061,7 @@ impl Ctx<'_> {
             }
             return Ok(Some(SelNet::Exact(sel, seen.iter().map(|n| *n.iter().next().expect("one net")).collect())));
         }
-        let Some((xm, _, xnet, xof)) = nets.layers.get(&x) else { return Ok(None) };
+        let Some((xm, _, xnet, xof)) = nets.layers.get(x) else { return Ok(None) };
         let m = as_poly(v)?;
         let cs = components(&m);
         let mut of = vec![0usize; m.tiles.len()];
@@ -1079,31 +1100,19 @@ impl Ctx<'_> {
             return Ok(Some(BTreeSet::new()));
         }
         // the layers it comes from, down to one in the connectivity
-        let mut chain = vec![name.to_string()];
-        while chain.len() <= 12 {
-            let last = chain.last().expect("the name itself");
-            let Some(Tok::Word(x)) = self.locals.get(last).or_else(|| self.defs.get(last)).and_then(|t| t.first()) else { return Ok(None) };
-            if nets.layers.contains_key(x) || nets.angled.contains_key(x) {
-                break;
+        let mut from = name.to_string();
+        for _ in 0..12 {
+            let Some(toks) = self.locals.get(&from).or_else(|| self.defs.get(&from)) else { return Ok(None) };
+            let Some(x) = net_origin(&items(toks, self.sy)) else { return Ok(None) };
+            if nets.layers.contains_key(&x) || nets.angled.contains_key(&x) {
+                return Ok(self.pieces_of(name, &x, nets)?.map(|got| match got {
+                    SelNet::Tiles((_, _, net, _)) => net.into_iter().collect(),
+                    SelNet::Exact(_, net) => net.into_iter().collect(),
+                }));
             }
-            chain.push(x.clone());
+            from = x;
         }
-        let mut below: Option<Nets> = None;
-        for l in chain.iter().rev() {
-            let Some(got) = self.net_layer_of(l, below.as_ref().unwrap_or(nets), true)? else { return Ok(None) };
-            let mut one = Nets { layers: HashMap::new(), angled: HashMap::new() };
-            match got {
-                SelNet::Tiles(x) => {
-                    one.layers.insert(l.clone(), x);
-                }
-                SelNet::Exact(ps, net) => {
-                    one.angled.insert(l.clone(), (ps, net));
-                }
-            }
-            below = Some(one);
-        }
-        let of = below.expect("the chain holds the name");
-        Ok(of.layers.get(name).map(|x| &x.2).or_else(|| of.angled.get(name).map(|x| &x.1)).map(|n| n.iter().copied().collect()))
+        Ok(None)
     }
 
     /// DFM PROPERTY A P NODAL MULTI [- = PROPERTY(P, v)] cmp n, with
@@ -1228,7 +1237,9 @@ impl Ctx<'_> {
             })
             .collect();
         stamps.sort();
-        let connects: Vec<Vec<String>> = self.connects[..k].to_vec();
+        // those in force: after the last DISCONNECT
+        let from = self.connects[..k].iter().rposition(Vec::is_empty).map_or(0, |i| i + 1);
+        let connects: Vec<Vec<String>> = self.connects[from..k].to_vec();
         for c in &connects {
             for w in c {
                 if w != "BY" && !names.contains(w) {
@@ -6122,6 +6133,10 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
             Stmt::Plain { toks, .. } if toks.first().and_then(word).as_deref() == Some("CONNECT") => {
                 connects.push(toks[1..].iter().filter_map(|t| if let Tok::Word(w) = t { Some(w.clone()) } else { None }).collect());
             }
+            // all nets made so far are dropped, and the CONNECTs that follow start anew: an entry with no words
+            Stmt::Plain { toks, .. } if incremental && toks.len() == 1 && toks.first().and_then(word).as_deref() == Some("DISCONNECT") => {
+                connects.push(Vec::new());
+            }
             Stmt::Plain { toks, .. } => {
                 if let Some((n, _)) = assignment(toks) {
                     def_conn.insert(n.clone(), connects.len());
@@ -6871,6 +6886,26 @@ mod tests {
             let x = &got.iter().find(|g| g.name == r).unwrap_or_else(|| panic!("{r}"));
             assert_eq!((x.not_run.clone(), x.markers.len()), (None, n), "{r}");
         }
+    }
+
+    /// Rule: DISCONNECT drops the nets made so far; a rule after it sees only the CONNECTs that follow it.
+    #[test]
+    fn disconnect_starts_the_nets_anew() {
+        let deck = "LAYER M 1\nLAYER V 2\nLAYER N 3\nDRC INCREMENTAL CONNECT YES\nCONNECT M N BY V\n\
+                    R1 { EXT M < 0.05 OPPOSITE NOT CONNECTED }\nDISCONNECT\nCONNECT M\nR2 { EXT M < 0.05 OPPOSITE NOT CONNECTED }\n\
+                    CONNECT M N BY V\nR3 { EXT M < 0.05 OPPOSITE NOT CONNECTED }\n";
+        let dir = std::env::temp_dir().join(format!("deck-disc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        // two lines 40 apart, joined above
+        let mut drawn = Drawn::new();
+        for (l, x0, x1) in [(1, 0, 100), (1, 140, 240), (2, 40, 60), (2, 180, 200), (3, 0, 240)] {
+            drawn.entry((l, 0)).or_default().push(rect(x0, 0, x1, 100));
+        }
+        let got = run(&st, &drawn, &Texts::new(), 1000.0, &[]).0;
+        let n: Vec<_> = got.iter().map(|g| (g.not_run.clone(), g.markers.len())).collect();
+        assert_eq!(n, [(None, 0), (None, 1), (None, 0)]);
     }
 
     /// A measurement against a layer with nothing finds nothing, whatever its options; the edges not measured are all.
