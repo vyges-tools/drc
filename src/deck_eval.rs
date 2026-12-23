@@ -3660,6 +3660,18 @@ impl Ctx<'_> {
                 let (l1, l2) = (self.um(nums[0]), self.um(nums[1]));
                 let a = self.poly(ops[0])?;
                 let meets = |x: i64, y: i64| compare(x, c1, l1) && compare(y, c2, l2);
+                // a reading under which the constraints hold for no rectangle at all is not the one the deck means:
+                // short-then-long cannot hold when every side the first allows is longer than every side the second
+                // does (`>= a BY == b` with b < a); it is then left out, and the other two must agree
+                let span = |c: &str, l: i64| match c {
+                    "<" => (0, l - 1),
+                    "<=" => (0, l),
+                    ">" => (l + 1, i64::MAX),
+                    ">=" => (l, i64::MAX),
+                    _ => (l, l),
+                };
+                let (sa, sb) = (span(c1, l1), span(c2, l2));
+                let short_first_can_hold = sa.0 <= sa.1 && sb.0 <= sb.1 && sa.0 <= sb.1;
                 let mut unsettled = false;
                 let mut hits = Vec::new();
                 for c in components(&a) {
@@ -3673,20 +3685,21 @@ impl Ctx<'_> {
                     let short_long = meets(w.min(h), w.max(h));
                     let xy = meets(w, h);
                     let either = meets(w, h) || meets(h, w);
-                    if short_long != xy || short_long != either {
+                    if (short_first_can_hold && short_long != xy) || xy != either {
                         unsettled = true;
                     }
-                    hits.push(short_long);
+                    hits.push(xy);
                 }
                 if unsettled {
                     return Err(format!("form not run: {f} with a rectangle on which the side readings differ (which side the first constraint names is not settled)"));
                 }
                 let want = !f.starts_with("NOT");
+                // where the readings that can hold agree, any of them gives the answer: x-then-y is always among them
                 poly(select(&a, |ts| {
                     let hit = is_rectangle(ts) && {
                         let bb = bbox_of(ts).expect("a polygon has a tile");
                         let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
-                        meets(w.min(h), w.max(h))
+                        meets(w, h)
                     };
                     hit == want
                 }))
@@ -7080,18 +7093,21 @@ mod tests {
     /// Rule (the side readings, as for two comparisons): `RECTANGLE L >= a BY == b` with one exact side runs where
     /// the three readings agree and is not run where they differ. Under `>= 0.03 BY == 0.1`, a 40 x 100 box (x by y)
     /// meets every reading and a 40 x 30 box none: kept and left out. A 100 x 40 box meets short-then-long and either
-    /// orientation but not x-then-y: not run. Under `>= 0.05 BY == 0.004` a 4 x 90 box meets no short-then-long
-    /// reading at all (its short side is the exact one), so a layer holding one is not run; a layer holding none
-    /// runs (every reading keeps nothing).
+    /// orientation but not x-then-y: not run. Under `>= 0.05 BY == 0.004` short-then-long can hold for no rectangle
+    /// (a short side of 50 or more with a long side of 4), so it is not the deck's reading and is left out: a 90 x 4
+    /// box meets x-then-y and either orientation (kept); a 4 x 90 box meets either but not x-then-y (not run).
     #[test]
     fn rectangle_with_one_exact_side_runs_where_the_readings_agree() {
-        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { RECTANGLE A >= 0.03 BY == 0.1 }\nR2 { NOT RECTANGLE A >= 0.03 BY == 0.1 }\n\
-                    R3 { RECTANGLE B >= 0.03 BY == 0.1 }\nR4 { RECTANGLE C >= 0.05 BY == 0.004 }\nR5 { RECTANGLE A >= 0.05 BY == 0.004 }\n";
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { RECTANGLE A >= 0.03 BY == 0.1 }\nR2 { NOT RECTANGLE A >= 0.03 BY == 0.1 }\n\
+                    R3 { RECTANGLE B >= 0.03 BY == 0.1 }\nR4 { RECTANGLE C >= 0.05 BY == 0.004 }\nR5 { RECTANGLE A >= 0.05 BY == 0.004 }\n\
+                    R6 { RECTANGLE D >= 0.05 BY == 0.004 }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 40, 100)),
             ((1, 0), rect(400, 0, 440, 30)),
             ((2, 0), rect(0, 0, 100, 40)),
             ((3, 0), rect(0, 0, 4, 90)),
+            ((4, 0), rect(0, 0, 90, 4)),
+            ((4, 0), rect(0, 100, 40, 104)),
         ];
         let got = go(deck, &shapes);
         assert_eq!((&got[0].1, got[0].2, &got[1].1, got[1].2), (&None, 1, &None, 1));
@@ -7099,6 +7115,7 @@ mod tests {
             assert!(got[k].1.as_deref().is_some_and(|w| w.contains("readings differ")), "{:?}", got[k]);
         }
         assert_eq!((&got[4].1, got[4].2), (&None, 0));
+        assert_eq!((&got[5].1, got[5].2), (&None, 1), "the 90 x 4 kept, the 40 x 4 too short");
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
