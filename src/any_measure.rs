@@ -54,7 +54,7 @@ pub(crate) struct Spec {
     pub singular: bool,
     pub opposite: bool,
     /// `PROJ >= p` (database units; 0: no limit): only pairs one of whose edges projects onto the other over at
-    /// least `p`, see [`projects_at_least`].
+    /// least `p`, see [`projects_at_least`]. Negative: `NOT PROJ`, only pairs where neither projects by a unit.
     pub proj: i64,
 }
 
@@ -119,14 +119,18 @@ pub(crate) fn measure_ops(spec: &Spec, a: Operand, b: Option<Operand>) -> Result
     for (i, j) in candidates(spec, &edges, b.is_some()) {
         if let Some(f) = pair(spec, &edges[i], &edges[j])? {
             if (f.touch || across_the_measured_side(spec.kind, &f, a.polys(), b.and_then(|x| x.polys())))
-                && (spec.proj == 0 || projects_at_least(f.e1, f.e2, spec.proj) || projects_at_least(f.e2, f.e1, spec.proj))
+                && match spec.proj {
+                    0 => true,
+                    p if p > 0 => projects_at_least(f.e1, f.e2, p) || projects_at_least(f.e2, f.e1, p),
+                    _ => !(projects_at_least(f.e1, f.e2, 1) || projects_at_least(f.e2, f.e1, 1)),
+                }
             {
                 out.push(f);
             }
         }
     }
-    // a point projects onto nothing: under a projection limit no singular point is a pair
-    if spec.singular && spec.proj == 0 {
+    // a point projects onto nothing: under a projection limit no singular point is a pair; under NOT PROJ each is
+    if spec.singular && spec.proj <= 0 {
         out.extend(singular_points(&edges, &out, b.is_some()));
     }
     Ok(out)

@@ -3135,6 +3135,16 @@ impl Ctx<'_> {
                     }
                     have.remove(k);
                 }
+                // NOT PROJ: the pairs neither of whose whole edges projects onto the other by a unit (the complement
+                // of PROJ > 0 over the same pairs: corner-to-corner pairs). Square across (OPPOSITE) keeps only
+                // projecting pairs, so the two together keep none and are not run
+                if let Some(p) = have.windows(2).position(|w| w[0] == "NOT" && w[1] == "PROJ") {
+                    if enc || proj != 0 || opposite {
+                        return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
+                    }
+                    have.drain(p..p + 2);
+                    proj = -1;
+                }
                 let mut u = have.clone();
                 u.sort();
                 u.dedup();
@@ -3189,7 +3199,7 @@ impl Ctx<'_> {
                 let any_angled = angled_vals.is_some();
                 let vals = match angled_vals {
                     Some(v) => Some(v),
-                    None if edge_layer || proj > 0 => Some(ops.iter().map(|o| self.value(o)).collect::<Result<Vec<Value>, String>>()?),
+                    None if edge_layer || proj != 0 => Some(ops.iter().map(|o| self.value(o)).collect::<Result<Vec<Value>, String>>()?),
                     None => None,
                 };
                 if let Some(vals) = vals {
@@ -3224,7 +3234,7 @@ impl Ctx<'_> {
                     if kind == any_measure::Kind::Enc && matches!(operands.get(1), Some(AnyOperand::Edges(_))) {
                         return not_here("with an outer edge layer");
                     }
-                    if proj > 0 && (conn_opt.is_some() || (kind == any_measure::Kind::Int && operands.len() == 2)) {
+                    if proj != 0 && (conn_opt.is_some() || (kind == any_measure::Kind::Int && operands.len() == 2)) {
                         return not_here("with PROJ and CONNECTED or two layers");
                     }
                     let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl, proj };
@@ -6972,7 +6982,8 @@ mod tests {
         let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { EXT A B < 0.24 PROJ >= 1.001 }\n\
                     R2 { EXT A B < 0.24 OPPOSITE PROJ >= 1.001 }\nR3 { EXT A B < 0.24 PROJ >= 2.5 }\nR4 { EXT A B < 0.24 }\n\
                     R5 { EXT C D < 0.24 PROJ >= 1.0 }\nR6 { EXT A B < 0.24 ABUT < 90 OPPOSITE PROJ >= 1.001 }\n\
-                    R7 { EXT C D < 0.24 PROJ > 0 }\nR8 { EXT C D < 0.24 ABUT < 90 SINGULAR }\n";
+                    R7 { EXT C D < 0.24 PROJ > 0 }\nR8 { EXT C D < 0.24 ABUT < 90 SINGULAR }\n\
+                    R9 { EXT C D < 0.24 NOT PROJ }\nR10 { EXT C D < 0.24 }\nR11 { EXT A B < 0.24 NOT PROJ }\n";
         let at = |run: i32| {
             let shapes = vec![
                 ((1, 0), vec![(0, 0), (2000, 0), (0, 2000)]),
@@ -6983,12 +6994,20 @@ mod tests {
             go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect::<Vec<_>>()
         };
         // R6: ABUT < 90 with OPPOSITE runs on the angled layer too (it was refused), and agrees with R2
-        assert_eq!(at(900), [(None, 1), (None, 0), (None, 0), (None, 2), (None, 0), (None, 0), (None, 1), (None, 1)]);
+        let run = at(900);
+        assert_eq!(run[..8], [(None, 1), (None, 0), (None, 0), (None, 2), (None, 0), (None, 0), (None, 1), (None, 1)]);
+        // NOT PROJ is the complement over the same pairs: PROJ > 0 and NOT PROJ split the plain count, here and at
+        // the corner. On the triangle both pairs project (one by 1980, one by 212), so NOT PROJ keeps neither
+        assert_eq!((&run[8], &run[10]), (&(None, 0), &(None, 0)));
+        assert_eq!(run[6].1 + run[8].1, run[9].1);
         assert_eq!(at(1100)[4], (None, 1));
         // PROJ > 0 is a projection of one unit at least: boxes meeting only corner to corner (223.6 apart, run -100)
         // have none, so the pair the corner reading finds goes (KLayout: 2 pairs plain, 0 with a minimum of 1)
         let corner = at(-100);
         assert_eq!((&corner[6], corner[7].1 > 0), (&(None, 0), true));
+        // at the corner both of KLayout's 2 pairs project by nothing: NOT PROJ keeps both (the plain rule, R10, runs
+        // on the orthogonal measurement and reports the corner as one marker, so it is no count to split here)
+        assert_eq!((&corner[8], corner[9].1), (&(None, 2), 1));
     }
 
     /// Rule: wide-metal spacing ("space of Metal(n) lines at least one of which is wider than 0.39 um, over a
