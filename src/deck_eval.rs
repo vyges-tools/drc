@@ -1723,6 +1723,53 @@ impl Ctx<'_> {
         }
     }
 
+    /// SPACE / NOTCH of a one-layer EXT: the measured pairs whose two edges bound different polygons of the layer
+    /// (`same` false) or one polygon (`same` true). Each edge's polygon is the one holding the point a unit inside
+    /// the edge's middle. A corner point-touch, or abutting or crossing shapes, has no settled polygon pair: refused.
+    #[inline(never)]
+    fn pairs_by_polygon(&mut self, form: &str, op: &Item, r: Vec<Marker>, same: bool) -> Result<Vec<Marker>, String> {
+        let m = self.poly(op)?;
+        let comps = components(&m);
+        let mut of = vec![0usize; m.tiles.len()];
+        for (k, c) in comps.iter().enumerate() {
+            for &j in c {
+                of[j] = k;
+            }
+        }
+        let poly_at = |s: [i32; 4]| -> Result<usize, String> {
+            if s[0] == s[2] && s[1] == s[3] {
+                return Err(format!("form not run: {form} SPACE or NOTCH on a corner point-touch"));
+            }
+            let e = Edge { a: (s[0], s[1]), b: (s[2], s[3]) };
+            let (ox, oy) = crate::drc::outward_edge(&e);
+            let (mx, my) = ((s[0] + s[2]) / 2 - ox as i32, (s[1] + s[3]) / 2 - oy as i32);
+            let q = Rect { x0: mx, y0: my, x1: mx + 1, y1: my + 1 };
+            m.idx
+                .overlaps(&q)
+                .into_iter()
+                .find(|&j| {
+                    let t = m.tiles[j as usize];
+                    t.x0 <= mx && mx < t.x1 && t.y0 <= my && my < t.y1
+                })
+                .map(|j| of[j as usize])
+                .ok_or_else(|| format!("form not run: {form} with an edge not found on its layer"))
+        };
+        let mut kept = Vec::new();
+        for mk in r {
+            if let Marker::Edges { a, b, value } = mk {
+                if value == 0 && a == b {
+                    return Err(format!("form not run: {form} SPACE or NOTCH on abutting or crossing shapes"));
+                }
+                if (poly_at(a)? == poly_at(b)?) == same {
+                    kept.push(mk);
+                }
+            } else {
+                return Err(format!("form not run: {form} SPACE or NOTCH on a pair that is not two edges"));
+            }
+        }
+        Ok(kept)
+    }
+
     /// `PERIMETER L cmp n [cmp n]`, see its arm. Out of line: the arm's locals would enlarge the frame of every nested
     /// expression.
     #[inline(never)]
@@ -3213,6 +3260,8 @@ impl Ctx<'_> {
                     have.remove(p);
                     conn_opt = Some(true);
                 }
+                // SPACE / NOTCH (one-layer EXT, measured on the real tool): only pairs between two polygons / within one
+                let poly_opt = take_space_notch(&mut have, &head, ops.len(), conn_opt.is_some())?;
                 // PARA ONLY: only parallel pairs. With OPPOSITE every pair kept projects, so is parallel already.
                 if have.iter().any(|h| h == "OPPOSITE") {
                     if let Some(p) = have.windows(2).position(|w| w[0] == "PARA" && w[1] == "ONLY") {
@@ -3351,6 +3400,9 @@ impl Ctx<'_> {
                     }
                     if proj != 0 && (conn_opt.is_some() || (kind == any_measure::Kind::Int && operands.len() == 2)) {
                         return not_here("with PROJ and CONNECTED or two layers");
+                    }
+                    if poly_opt.is_some() {
+                        return not_here("with SPACE or NOTCH");
                     }
                     let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl, proj };
                     // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
@@ -3555,6 +3607,9 @@ impl Ctx<'_> {
                         }
                     }
                     r = kept;
+                }
+                if let Some(same) = poly_opt {
+                    r = self.pairs_by_polygon(&form, ops[0], r, same)?;
                 }
                 if region {
                     let rs = r
@@ -5042,6 +5097,19 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// SPACE or NOTCH among a one-layer EXT's options, taken out: `Some(true)` NOTCH (pairs within one polygon),
+/// `Some(false)` SPACE (pairs between two). On any other measurement, or with CONNECTED, the form is not run.
+#[inline(never)]
+fn take_space_notch(have: &mut Vec<String>, head: &str, nops: usize, conn: bool) -> Result<Option<bool>, String> {
+    let Some(p) = have.iter().position(|h| h == "SPACE" || h == "NOTCH") else { return Ok(None) };
+    if !(head.starts_with("EXT L ") && nops == 1) || conn {
+        return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
+    }
+    let notch = have[p] == "NOTCH";
+    have.remove(p);
+    Ok(Some(notch))
 }
 
 /// `PERIMETER L` and one or more `cmp n` (`!=` among them).
@@ -7412,6 +7480,23 @@ mod tests {
         assert_eq!(got, [(None, 2), (None, 1), (None, 1), (None, 1)], "{got:?}");
     }
 
+    /// Rule (measured on the real tool, deck corpus): one-layer EXT with SPACE keeps only pairs between two polygons,
+    /// with NOTCH only pairs within one. A U (a notch 40 wide) between two boxes 50 away: the plain check finds all
+    /// three, SPACE the two box pairs, NOTCH the notch.
+    #[test]
+    fn space_and_notch_split_pairs_by_polygon() {
+        let deck = "LAYER A 1\nR1 { EXT A < 0.06 }\nR2 { EXT A < 0.06 SPACE }\nR3 { EXT A < 0.06 NOTCH }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 40)),
+            ((1, 0), rect(0, 40, 30, 200)),
+            ((1, 0), rect(70, 40, 100, 200)),
+            ((1, 0), rect(150, 0, 250, 200)),
+            ((1, 0), rect(-150, 0, -50, 200)),
+        ];
+        let got: Vec<_> = go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(got, [(None, 3), (None, 2), (None, 1)], "{got:?}");
+    }
+
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
     /// refused at the same level (a keyword read as a layer of its name), the first reason is the one reported. A
     /// rule-local layer `centers` and an EXTENTS square off the grid: the reason names the grid, not `EXTENTS L L n`.
@@ -9316,16 +9401,20 @@ mod tests {
     }
 
     /// Rule: an expression nested deeply is computed once per level, not once per way its operand is asked for: 24
-    /// levels finish at once (three ways each, 3^24 steps, before). More would overflow a test thread's stack in a
-    /// debug build.
+    /// levels finish at once (three ways each, 3^24 steps, before). It runs on a thread with the stack deck-check
+    /// itself has (the main thread's 8 MB: evaluation is single-threaded), not a test thread's 2 MB, on which a
+    /// debug build's frames for 24 levels sit at the limit and any new local in the evaluator tips them over.
     #[test]
     fn deep_nesting_is_not_exponential() {
-        let mut e = "A".to_string();
-        for k in 0..24 {
-            e = format!("({e} {} B)", if k % 2 == 0 { "NOT INTERACT" } else { "OR" });
-        }
-        let got = go(&format!("LAYER A 1\nLAYER B 2\nR1 {{ {e} }}\n"), &[((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(500, 0, 600, 100))]);
-        assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2)], "{got:?}");
+        let run = || {
+            let mut e = "A".to_string();
+            for k in 0..24 {
+                e = format!("({e} {} B)", if k % 2 == 0 { "NOT INTERACT" } else { "OR" });
+            }
+            let got = go(&format!("LAYER A 1\nLAYER B 2\nR1 {{ {e} }}\n"), &[((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(500, 0, 600, 100))]);
+            assert_eq!(got.iter().map(|g| (g.1.is_none(), g.2)).collect::<Vec<_>>(), [(true, 2)], "{got:?}");
+        };
+        std::thread::Builder::new().stack_size(8 << 20).spawn(run).expect("a thread").join().expect("the check passes");
     }
 
     /// Rule: PUSH changes where shapes sit in the hierarchy and not the shapes: on a flat layout it is the layer.
