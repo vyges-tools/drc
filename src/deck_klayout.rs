@@ -261,7 +261,7 @@ impl Tr<'_> {
         let shielded = if all { "False" } else { "True" };
         Some(Ok((
             format!(
-                "{}.{call}({other}{d}, False, {metric}, 90, None, None, {shielded}, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.{zero})",
+                "{}.{call}({other}{d}, metrics={metric}, shielded={shielded}, zero_distance_mode=db.Region.{zero})",
                 vs[0]
             ),
             Kind::Pairs,
@@ -423,14 +423,14 @@ mod tests {
         assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
         assert!(s.contains("inp([(2, 5)])"), "{s}");
         assert!(s.contains(".sized(10)") && s.contains(" & ") && s.contains(" | "), "{s}");
-        assert!(s.contains(".space_check(50, False, db.Region.Euclidian, 90, None, None, True,"), "{s}");
-        assert!(s.contains(".width_check(40, False, db.Region.Projection, 90, None, None, True,"), "{s}");
-        assert!(s.contains(".enclosed_check(v2, 21, False, db.Region.Projection"), "{s}");
+        assert!(s.contains(".space_check(50, metrics=db.Region.Euclidian, shielded=True,"), "{s}");
+        assert!(s.contains(".width_check(40, metrics=db.Region.Projection, shielded=True,"), "{s}");
+        assert!(s.contains(".enclosed_check(v2, 21, metrics=db.Region.Projection"), "{s}");
         // with no ABUT, no pair at distance 0 (KLayout's own default takes kissing corners in)
-        assert_eq!(s.matches("db.Region.NeverIncludeZeroDistance)").count(), 3, "{s}");
+        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 3, "{s}");
         // ABUT < 90 alone: abutting edges; with SINGULAR, corner point-touches too; MEASURE ALL: shielding off
-        assert!(s.contains("True, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
-        assert!(s.contains("False, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
+        assert!(s.contains("shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
+        assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
         assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
         assert_eq!(why.len(), 9, "{why:?}");
