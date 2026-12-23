@@ -246,6 +246,10 @@ impl Tr<'_> {
     /// stitch, faces metal and no space), which are the parts of its edges on the boundary of the union of the two;
     /// with ABUT, the pairs abutting along an edge; with SINGULAR (and no OPPOSITE: a corner touch does not
     /// project), the points where the two meet at a corner only (`kisses`).
+    ///
+    /// ENC (A inside B) takes in at distance 0, with ABUT, an edge of A on B's edge from inside (KLayout's overlapping
+    /// mode), and with SINGULAR the points where A meets the outside of B at a corner only. KLayout's touching mode
+    /// would also take in two collinear edges meeting end to end (A beside B, its edge in line with B's).
     fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
         let (head, opts) = [" < n", " <= n"].iter().find_map(|c| f.split_once(c).map(|(h, o)| (format!("{h}{c}"), o.trim().to_string())))?;
         let base = head.trim_end_matches(" <= n").trim_end_matches(" < n");
@@ -335,6 +339,16 @@ impl Tr<'_> {
                 parts.push(format!("kisses({a}, {b})"));
             }
             return Some(Ok((format!("({})", parts.join(" + ")), Kind::Pairs)));
+        }
+        if call == "enclosed_check" && singular && !opposite {
+            let (a, b) = (vs[0].clone(), vs[1].clone());
+            let outside = self.fresh(format!("(db.Region({a}.bbox().enlarged(2, 2)) - {b})"));
+            return Some(Ok((
+                format!(
+                    "({a}.enclosed_check({b}, {d}, metrics={metric}, shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping) + kisses({a}, {outside}))"
+                ),
+                Kind::Pairs,
+            )));
         }
         let other = if vs.len() > 1 { format!("{}, ", vs[1]) } else { String::new() };
         let shielded = if all { "False" } else { "True" };
@@ -530,7 +544,7 @@ mod tests {
                     X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n\
                     LAYER 3Q 3\nX.10 { OFFGRID \"3Q\" 5 }\nX.11 { ANGLE (OR A B 3Q) > 0 < 90 }\nX.12 { A INTERACT B }\n\
                     X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 45 }\n\
-                    X.16 { EXT A B < 0.03 ABUT < 90 SINGULAR }\n";
+                    X.16 { EXT A B < 0.03 ABUT < 90 SINGULAR }\nX.17 { ENC A B < 0.02 ABUT < 90 SINGULAR }\n";
         let got = emit_deck(deck, &["X."]);
         let s = &got.script;
         assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
@@ -546,7 +560,9 @@ mod tests {
         assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
         assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
-        assert_eq!(why.len(), 16, "{why:?}");
+        assert_eq!(why.len(), 17, "{why:?}");
+        // ENC with SINGULAR: on B's edge from inside, and A meeting the outside of B at a corner
+        assert!(s.contains(".bbox().enlarged(2, 2)) - v") && s.contains("IncludeZeroDistanceWhenOverlapping) + kisses(v"), "{s}");
         // EXT of two layers: the open edge parts (on the boundary of the union), the abutting pairs, the corner touches
         assert!(s.contains(".edges() & v") && s.contains("kisses(v") && s.contains("1, metrics=db.Region.Euclidian, shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
         assert!(s.contains("inp([(3, -1)])") && s.contains(".grid_check(5, 5)"), "{s}");
@@ -558,7 +574,7 @@ mod tests {
         assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
         assert!(why["X.5"].is_some_and(|w| w.contains("option NOTCH")), "{why:?}");
-        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16"] {
+        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16", "X.17"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
     }
