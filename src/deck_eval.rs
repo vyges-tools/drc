@@ -6968,6 +6968,25 @@ mod tests {
         run(&st, &drawn, &Texts::new(), 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
     }
 
+    /// Rule (the reference flow's checker, KLayout 0.30.4 DRC on the box): a limit in microns between two grid steps
+    /// is rounded to the nearest database unit, half up, before it is measured. On a 0.001 grid, boxes 50 apart, 51
+    /// apart, and a corner pair 50 apart (30, 40): `space(0.0504)` flags none (limit 50), `space(0.0505)` the gap of
+    /// 50 and the corner (limit 51), `space(0.051)` still not the gap of 51.
+    #[test]
+    fn a_limit_between_grid_steps_rounds_to_the_nearest_unit() {
+        let deck = "LAYER A 1\nR1 { EXT A < 0.0504 }\nR2 { EXT A < 0.0505 ABUT < 90 SINGULAR }\nR3 { EXT A < 0.051 OPPOSITE }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 100)),
+            ((1, 0), rect(150, 0, 250, 100)),
+            ((1, 0), rect(1000, 0, 1100, 100)),
+            ((1, 0), rect(1151, 0, 1251, 100)),
+            ((1, 0), rect(3000, 0, 3100, 100)),
+            ((1, 0), rect(3130, 140, 3230, 240)),
+        ];
+        let got: Vec<(Option<String>, usize)> = go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(got, [(None, 0), (None, 2), (None, 1)]);
+    }
+
     /// Rule: `PROJ >= p` without OPPOSITE keeps the Euclidean distance and only filters the pairs by how far one
     /// WHOLE edge projects onto the other, as the reference flow's checker does (KLayout `separation` with
     /// `projection_limits`; every count below is KLayout 0.30.4's on the same shapes). A triangle whose 45-degree
