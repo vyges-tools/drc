@@ -127,6 +127,7 @@ pub const FORMS: &[&str] = &[
     "L [NOT] TOUCH L [cmp n], TOUCH L L, L [NOT] ENCLOSE L [cmp n], L [NOT] WITH EDGE L [cmp n] (any angle)",
     "L WITH WIDTH cmp n, WITH WIDTH L cmp n (any angle: an angled polygon only where its box is no wider than n)",
     "SIZE L BY [-] n [UNDEROVER|OVERUNDER] (any angle: edges of whole-unit length, corners of 90 degrees or more, every moved vertex on the grid)",
+    "SIZE L BY n TRUNCATE n [UNDEROVER|OVERUNDER] (orthogonal shapes only, where it is the same SIZE)",
     "EXT L [L] < n, INT L < n, [L] ENC L [L] < n [ABUT < a] [SINGULAR] [OPPOSITE] [REGION] (any angle; Euclidean, exact; REGION where exact and on the grid; ENC with every inner shape inside)",
 ];
 
@@ -1708,6 +1709,28 @@ impl Ctx<'_> {
 
     /// The operands' values when any of them holds angled shapes (`None`: all rectilinear, take the
     /// rectilinear path). Each operand is evaluated once either way (a layer or a derived layer is kept).
+    /// `SIZE L BY n TRUNCATE t [UNDEROVER|OVERUNDER]`, see its arm in the form table. Out of line: the form match
+    /// is on every level of a nested expression's stack.
+    #[inline(never)]
+    fn size_truncate(&mut self, form: &str, op: &Item, nums: &[f64]) -> Result<Value, String> {
+        if nums[1] <= 0.0 {
+            return Err(format!("form not run: {form} with a truncation not over 0"));
+        }
+        if self.angled_operands(&[op])?.is_some() {
+            return Err(format!("form not run: {form} on angled shapes (the truncation of an acute corner is not ported)"));
+        }
+        let d = self.um(nums[0]) as i32;
+        let a = self.poly(op)?;
+        let m = if form.ends_with("UNDEROVER") {
+            grow(&shrink(&a, d), d)
+        } else if form.ends_with("OVERUNDER") {
+            shrink(&grow(&a, d), d)
+        } else {
+            grow(&a, d)
+        };
+        Ok(Value::Poly(Rc::new(m)))
+    }
+
     fn angled_operands(&mut self, ops: &[&Item]) -> Result<Option<Vec<Rc<Vec<Polygon>>>>, String> {
         let vs: Vec<Value> = ops.iter().map(|o| self.value(o)).collect::<Result<_, _>>()?;
         if !vs.iter().any(|v| matches!(v, Value::Angled(_))) {
@@ -3478,6 +3501,13 @@ impl Ctx<'_> {
                 }
                 let a = self.poly(ops[0])?;
                 poly(if form.ends_with("- n") { shrink(&a, d) } else { grow(&a, d) })
+            }
+            // TRUNCATE t (a reading, no reference text held): it limits how far an ACUTE corner is carried out by the
+            // sizing, clipping it at t. Orthogonal shapes have no acute corner (each is 90 or 270 degrees, the same
+            // after every orthogonal size step), so on them it is the SIZE without it. On angled shapes it would act,
+            // and is not run.
+            "SIZE L BY n TRUNCATE n" | "SIZE L BY n TRUNCATE n UNDEROVER" | "SIZE L BY n TRUNCATE n OVERUNDER" => {
+                self.size_truncate(&form, ops[0], &nums)
             }
             // UNDEROVER: sized under by n, then over by n (a part narrower than 2n goes); OVERUNDER the other way
             // round (a gap narrower than 2n fills). Each step is the plain SIZE above.
@@ -6985,6 +7015,32 @@ mod tests {
         ];
         let got: Vec<(Option<String>, usize)> = go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect();
         assert_eq!(got, [(None, 0), (None, 2), (None, 1)]);
+    }
+
+    /// Rule (reading, see the SIZE ... TRUNCATE form): on orthogonal shapes TRUNCATE leaves SIZE as it is, with
+    /// UNDEROVER and OVERUNDER too; on an angled shape it is not run, naming the truncation. A 100-wide bar with a
+    /// 30-wide tab and a 20 gap to a second bar: each form gives what it gives without TRUNCATE.
+    #[test]
+    fn size_truncate_is_the_same_size_on_orthogonal_shapes() {
+        let forms = ["BY 0.02", "BY 0.02 UNDEROVER", "BY 0.02 OVERUNDER"];
+        let mut deck = String::from("LAYER A 1\nLAYER T 2\n");
+        for (k, f) in forms.iter().enumerate() {
+            let t = f.replacen("BY 0.02", "BY 0.02 TRUNCATE 0.02", 1);
+            deck += &format!("X{k} {{ (SIZE A {t}) XOR (SIZE A {f}) }}\nN{k} {{ AREA (SIZE A {t}) > 0 }}\n");
+        }
+        deck += "R { SIZE T BY 0.01 TRUNCATE 0.01 }\nZ { SIZE A BY 0.02 TRUNCATE 0 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 1000, 100)),
+            ((1, 0), rect(400, 100, 430, 160)),
+            ((1, 0), rect(0, 180, 1000, 280)),
+            ((2, 0), vec![(0, 1000), (100, 1000), (0, 1100)]),
+        ];
+        let got = go(&deck, &shapes);
+        let st: Vec<(&str, Option<usize>)> = got.iter().map(|(n, w, c)| (n.as_str(), w.is_none().then_some(*c))).collect();
+        // over: one merged shape; under-over: the tab goes, two bars; over-under: the gap fills, one shape
+        assert_eq!(st[..6], [("X0", Some(0)), ("N0", Some(1)), ("X1", Some(0)), ("N1", Some(2)), ("X2", Some(0)), ("N2", Some(1))]);
+        assert!(got[6].1.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", got[6]);
+        assert!(got[7].1.is_some());
     }
 
     /// Rule: `PROJ >= p` without OPPOSITE keeps the Euclidean distance and only filters the pairs by how far one
