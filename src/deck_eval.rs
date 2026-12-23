@@ -4781,27 +4781,12 @@ impl Ctx<'_> {
                 };
                 // twice the distance, as the middles are kept twice over; rounded to a thousandth of a unit
                 let lim = (2.0 * nums[1] * self.per_um * 1000.0).round() / 1000.0;
-                let mut by_x: Vec<usize> = (0..mb.len()).collect();
-                by_x.sort_by_key(|&i| mb[i].0);
+                let nets = apart.then_some((&na[..], &nb[..]));
+                let Some(counts) = neighbour_counts(&ma, &mb, lim, d, ops.len() > 1, nets) else {
+                    return refuse("(polygons of the two layers with one middle: whether a polygon is its own neighbour is not settled)");
+                };
                 let mut keep = Vec::new();
-                for (k, (x, y, ts)) in ma.iter().enumerate() {
-                    let from = by_x.partition_point(|&i| ((mb[i].0 - x) as f64) < -lim);
-                    let mut n = 0;
-                    for &i in by_x[from..].iter().take_while(|&&i| ((mb[i].0 - x) as f64) <= lim) {
-                        let (dx, dy) = (mb[i].0 - x, mb[i].1 - y);
-                        if (dx, dy) == (0, 0) {
-                            if ops.len() > 1 {
-                                return refuse("(polygons of the two layers with one middle: whether a polygon is its own neighbour is not settled)");
-                            }
-                            if mb[i].2 == *ts {
-                                continue;
-                            }
-                        }
-                        if apart && na[k] == nb[i] {
-                            continue;
-                        }
-                        n += i64::from(compare_f(((dx * dx + dy * dy) as f64).sqrt(), d, lim));
-                    }
+                for ((_, _, ts), n) in ma.iter().zip(counts) {
                     if compare(n, c, nums[0].round() as i64) {
                         keep.extend(ts.iter().copied());
                     }
@@ -6159,6 +6144,67 @@ fn compare(v: i64, cmp: &str, lim: i64) -> bool {
 }
 
 /// `v cmp lim` for a deck comparison word, on a real value (an angle).
+/// Polygon middles (doubled coordinates) and their tiles, as WITH NEIGHBOR measures them.
+type Mids = [(i64, i64, Vec<Rect>)];
+
+/// WITH NEIGHBOR: per middle of `ma`, how many middles of `mb` lie at a distance meeting `cmp lim` (a polygon is not
+/// its own neighbour; with `nets`, only neighbours on another net). `None` when a polygon of each of two layers has
+/// the same middle. A count is a sum, so the order of the search does not matter: under `<`, `<=` and `==` only
+/// middles within `lim` on both axes can count, and a grid of cells `lim` wide finds them (the x-only window it
+/// replaces holds whole columns of vias, near quadratic on a pad set); under `>` and `>=` the window is kept.
+#[inline(never)]
+fn neighbour_counts(ma: &Mids, mb: &Mids, lim: f64, cmp: &str, two: bool, nets: Option<(&[usize], &[usize])>) -> Option<Vec<i64>> {
+    let count_one = |k: usize, i: usize, n: &mut i64| -> Option<()> {
+        let (x, y, ts) = &ma[k];
+        let (dx, dy) = (mb[i].0 - x, mb[i].1 - y);
+        if (dx, dy) == (0, 0) {
+            if two {
+                return None;
+            }
+            if mb[i].2 == *ts {
+                return Some(());
+            }
+        }
+        if nets.is_some_and(|(na, nb)| na[k] == nb[i]) {
+            return Some(());
+        }
+        *n += i64::from(compare_f(((dx * dx + dy * dy) as f64).sqrt(), cmp, lim));
+        Some(())
+    };
+    let mut out = Vec::with_capacity(ma.len());
+    if ["<", "<=", "=="].contains(&cmp) {
+        let s = (lim.ceil() as i64).max(1);
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, m) in mb.iter().enumerate() {
+            grid.entry((m.0.div_euclid(s), m.1.div_euclid(s))).or_default().push(i);
+        }
+        for (k, (x, y, _)) in ma.iter().enumerate() {
+            let (cx, cy) = (x.div_euclid(s), y.div_euclid(s));
+            let mut n = 0;
+            for gx in cx - 1..=cx + 1 {
+                for gy in cy - 1..=cy + 1 {
+                    for &i in grid.get(&(gx, gy)).map_or(&[][..], |v| &v[..]) {
+                        count_one(k, i, &mut n)?;
+                    }
+                }
+            }
+            out.push(n);
+        }
+        return Some(out);
+    }
+    let mut by_x: Vec<usize> = (0..mb.len()).collect();
+    by_x.sort_by_key(|&i| mb[i].0);
+    for (k, (x, _, _)) in ma.iter().enumerate() {
+        let from = by_x.partition_point(|&i| ((mb[i].0 - x) as f64) < -lim);
+        let mut n = 0;
+        for &i in by_x[from..].iter().take_while(|&&i| ((mb[i].0 - x) as f64) <= lim) {
+            count_one(k, i, &mut n)?;
+        }
+        out.push(n);
+    }
+    Some(out)
+}
+
 fn compare_f(v: f64, cmp: &str, lim: f64) -> bool {
     match cmp {
         "<" => v < lim,
@@ -7269,6 +7315,43 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
 
 #[cfg(test)]
 mod tests {
+    /// WITH NEIGHBOR counts: the grid search gives the counts of a search over every pair, for each comparison it
+    /// is used for, on random middles plus a column of one x (the via column that made the x-only window quadratic);
+    /// limits that are not whole units, and middles on a cell boundary, included. One layer: a polygon is not its own
+    /// neighbour, another polygon with the same middle is.
+    #[test]
+    fn neighbour_grid_counts_as_every_pair() {
+        let mut x = 0x2545f4914f6cdd1du64;
+        let mut rnd = |m: i64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as i64
+        };
+        let tile = |i: i64| vec![Rect { x0: i as i32, y0: 0, x1: i as i32 + 1, y1: 1 }];
+        let mut mids: Vec<(i64, i64, Vec<Rect>)> = (0..300).map(|i| (rnd(400) - 200, rnd(400) - 200, tile(i))).collect();
+        mids.extend((0..60).map(|i| (17, i * 9 - 250, tile(1000 + i))));
+        mids.push((17, 2, tile(5000)));
+        mids.push((17, 2, tile(5001)));
+        for lim in [1.0, 9.0, 12.5, 40.0, 63.999] {
+            for cmp in ["<", "<=", "=="] {
+                let got = super::neighbour_counts(&mids, &mids, lim, cmp, false, None).expect("one layer is never refused");
+                for (k, (x, y, ts)) in mids.iter().enumerate() {
+                    let want = mids
+                        .iter()
+                        .filter(|m| m.2 != *ts)
+                        .filter(|m| super::compare_f((((m.0 - x).pow(2) + (m.1 - y).pow(2)) as f64).sqrt(), cmp, lim))
+                        .count() as i64;
+                    assert_eq!(got[k], want, "middle {k} ({x}, {y}) under {cmp} {lim}");
+                }
+            }
+        }
+        // two layers sharing a middle: refused, by the grid as by the window
+        let b = vec![(17, 2, tile(9000))];
+        assert!(super::neighbour_counts(&mids, &b, 5.0, "<", true, None).is_none());
+        assert!(super::neighbour_counts(&mids, &b, 5.0, ">", true, None).is_none());
+    }
+
     use super::*;
 
     fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
