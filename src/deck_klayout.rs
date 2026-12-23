@@ -140,9 +140,11 @@ impl Tr<'_> {
             let (a, b) = (region(tr, 0)?, region(tr, 1)?);
             Ok((format!("({a} {op} {b})"), Kind::Region))
         };
+        // a polygon of a selection, EXTENTS or AREA: polygons that meet at a corner only are two, as deck-check
+        // reads them (KLayout's own merge joins them, unless asked for minimum coherence)
         let select = |tr: &mut Self, m: &str| -> Result<(String, Kind), String> {
             let (a, b) = (region(tr, 0)?, region(tr, 1)?);
-            Ok((format!("{a}.{m}({b})"), Kind::Region))
+            Ok((format!("{a}.merged(True, 0).{m}({b})"), Kind::Region))
         };
         match form.as_str() {
             "L" | "COPY L" => self.operand(ops[0]),
@@ -157,10 +159,11 @@ impl Tr<'_> {
             "L INTERACT L" | "L NOT INTERACT L" => {
                 let (a, b) = (region(self, 0)?, region(self, 1)?);
                 let shared = self.fresh(format!("({a}.edges() & {b}.edges())"));
+                let a = self.fresh(format!("{a}.merged(True, 0)"));
                 Ok((if form.contains("NOT") {
                     format!("{a}.not_overlapping({b}).not_interacting({shared})")
                 } else {
-                    format!("({a}.overlapping({b}) | {a}.interacting({shared}))")
+                    format!("({a}.overlapping({b}) + {a}.interacting({shared})).merged(True, 0)")
                 }, Kind::Region))
             }
             f if f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L") => {
@@ -173,7 +176,7 @@ impl Tr<'_> {
             // the box of each polygon, merged
             "EXTENTS L" => {
                 let a = region(self, 0)?;
-                Ok((format!("{a}.extents()"), Kind::Region))
+                Ok((format!("{a}.merged(True, 0).extents()"), Kind::Region))
             }
             // ANGLE > 0 < 90: the edges neither horizontal nor vertical
             "ANGLE L > n < n" if nums == [0.0, 90.0] => {
@@ -216,7 +219,7 @@ impl Tr<'_> {
                     }
                 }
                 let p = |x: Option<i64>| x.map_or("None".to_string(), |v| v.to_string());
-                Ok((format!("{a}.with_area({}, {}, False)", p(lo), p(hi)), Kind::Region))
+                Ok((format!("{a}.merged(True, 0).with_area({}, {}, False)", p(lo), p(hi)), Kind::Region))
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
@@ -353,7 +356,7 @@ def box(rule, b):
 
 def emit(rule, v):
     if isinstance(v, db.Region):
-        for p in v.each_merged():
+        for p in v.merged(True, 0).each():
             box(rule, p.bbox())
     else:
         for e in v.each():
