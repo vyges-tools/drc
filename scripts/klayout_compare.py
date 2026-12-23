@@ -3,10 +3,11 @@
 #   klayout -b -r klayout_compare.py -rd ours=deck.markers.tsv -rd theirs=kl.tsv -rd rules=rules.tsv \
 #           -rd prec=STEPS_PER_UM -rd out=compare.tsv
 #
-# Each side's results for a rule are the union of their bounding boxes, every box grown by one deck step so that
-# an edge's box (no area) still counts. A rule agrees when neither union has area outside the other. Only rules
-# the script translated are compared. Columns: rule, ours, theirs (result counts), verdict, the area only ours
-# covers and only theirs covers (um^2), and one box of the larger difference (um), to look at first.
+# Results are compared by place, not by shape: the two tools draw one violation differently (a corner gap is one
+# pair of whole edges in deck-check, two pairs cut to the part within the distance in KLayout). A result is
+# matched when its bounding box, grown by one deck step, touches one of the other side's; a rule agrees when every
+# result on both sides is matched. Only rules the script translated are compared. Columns: rule, ours, theirs
+# (result counts), verdict, unmatched ours, unmatched theirs, and one unmatched box (um), to look at first.
 import pya
 
 prec = int(prec)  # noqa: F821
@@ -37,31 +38,29 @@ if not finished:
 translated = [w[0] for w in (l.rstrip("\n").split("\t") for l in open(rules)) if len(w) > 1 and w[1] == "translated"]  # noqa: F821
 
 
-def union(bs):
+def unmatched(mine, other):
+    """The results of `mine` that touch no result of `other` (boxes, each grown by one step)."""
     r = pya.Region()
-    for b in bs:
+    for b in other:
         r.insert(b.enlarged(1, 1))
-    return r.merged()
+    return [b for b in mine if r.interacting(pya.Region(b.enlarged(1, 1))).is_empty()]
 
 
 rows = []
 for rule in translated:
     o, t = ours_b.get(rule, []), theirs_b.get(rule, [])
-    ro, rt = union(o), union(t)
-    only_o, only_t = ro - rt, rt - ro
-    ao, at = only_o.area() / prec**2, only_t.area() / prec**2
+    uo, ut = unmatched(o, t), unmatched(t, o)
     if not o and not t:
         verdict = "both-empty"
-    elif ao == 0 and at == 0:
+    elif not uo and not ut:
         verdict = "agree"
     else:
         verdict = "differ"
     first = ""
-    big = only_o if ao >= at else only_t
-    if verdict == "differ" and not big.is_empty():
-        b = next(iter(big.each_merged())).bbox()
-        first = f"{'ours' if ao >= at else 'theirs'} {b.left / prec} {b.bottom / prec} {b.right / prec} {b.top / prec}"
-    rows.append((rule, len(o), len(t), verdict, ao, at, first))
+    if uo or ut:
+        side, b = ("ours", uo[0]) if uo else ("theirs", ut[0])
+        first = f"{side} {b.left / prec} {b.bottom / prec} {b.right / prec} {b.top / prec}"
+    rows.append((rule, len(o), len(t), verdict, len(uo), len(ut), first))
 
 with open(out, "w") as f:  # noqa: F821
     for r in rows:
