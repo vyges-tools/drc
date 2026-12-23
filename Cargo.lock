@@ -190,7 +190,7 @@ source = "git+https://github.com/vyges-tools/geom?branch=main#cf3e424f3892f60e5e
 [[package]]
 name = "vyges-layout"
 version = "0.1.57"
-source = "git+https://github.com/vyges-tools/layout?branch=main#4f7f92239f1d12e0c52e60e23e3f8fa2d68b3d60"
+source = "git+https://github.com/vyges-tools/layout?branch=main#8bd37d7c901380ab9f14624e9badb3ccabcd5d65"
 dependencies = [
  "miniz_oxide",
  "vyges-geom",
