@@ -12,3 +12,12 @@ violates it.
 
 Per-foundry rule decks, where applicable, are distributed separately under their own
 terms and are not part of this repository.
+
+Third-party test fixtures
+-------------------------
+
+tests/data/ihp-sg13g2-goldens/ holds rule test layouts from the IHP SG13G2 open-PDK design-rule
+deck (https://github.com/IHP-GmbH/davinci_IHP_PDK, commit 80d3821778f6),
+Copyright 2025 IHP PDK Authors, licensed under the Apache License, Version 2.0. They are stored
+gzip-compressed and are otherwise unmodified. See the README.md and LICENSE-APACHE-2.0 in that
+folder. They are used only by the test suite and are not part of the built program.

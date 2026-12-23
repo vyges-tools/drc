@@ -36,6 +36,11 @@ vyges-gds-view = { git = "https://github.com/vyges-tools/gds-view", branch = "ma
 # system allocator too.
 vyges-tcmalloc-lib = { git = "https://github.com/vyges-tools/tcmalloc-lib.git", branch = "main", optional = true }
 
+[dev-dependencies]
+# Inflates the gzip-compressed third-party test layouts (tests/data/ihp-sg13g2-goldens). Already in
+# the build through vyges-layout, so no new download.
+miniz_oxide = "0.8"
+
 [[bin]]
 name = "vyges-drc"
 path = "src/main.rs"

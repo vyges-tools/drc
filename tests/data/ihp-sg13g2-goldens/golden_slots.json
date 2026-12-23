@@ -1,0 +1,306 @@
+{
+  "activ_golden": [
+    "Act.a",
+    "Act.b"
+  ],
+  "activfiller_golden": [
+    "AFil.c1",
+    "AFil.c",
+    "AFil.d",
+    "AFil.e",
+    "AFil.j"
+  ],
+  "antenna_golden": [
+    "Ant.a",
+    "Ant.c",
+    "Ant.b_Metal1",
+    "Ant.e_Metal1",
+    "Ant.b_Metal2",
+    "Ant.e_Metal2",
+    "Ant.b_Metal3",
+    "Ant.e_Metal3",
+    "Ant.b_Metal4",
+    "Ant.e_Metal4",
+    "Ant.b_Metal5",
+    "Ant.e_Metal5",
+    "Ant.b_TopMetal1",
+    "Ant.e_TopMetal1",
+    "Ant.b_TopMetal2",
+    "Ant.e_TopMetal2",
+    "Ant.d_Via1",
+    "Ant.f_Via1",
+    "Ant.d_Via2",
+    "Ant.f_Via2",
+    "Ant.d_Via3",
+    "Ant.f_Via3",
+    "Ant.d_Via4",
+    "Ant.f_Via4",
+    "Ant.d_TopVia1",
+    "Ant.f_TopVia1",
+    "Ant.d_TopVia2",
+    "Ant.f_TopVia2",
+    "Ant.g",
+    "Ant.h",
+    "Ant.i"
+  ],
+  "cont_golden": [
+    "Cnt.a",
+    "Cnt.b",
+    "Cnt.c",
+    "Cnt.c.digibnd",
+    "Cnt.c.SRAM",
+    "Cnt.d",
+    "Cnt.e",
+    "Cnt.g1",
+    "Cnt.g2"
+  ],
+  "contbar_contb_golden": [
+    "CntB.b1",
+    "CntB.h1",
+    "CntB.a1",
+    "CntB.a"
+  ],
+  "copperpillar_golden": [
+    "Padc.a",
+    "Padc.b",
+    "Padc.c",
+    "Padc.f"
+  ],
+  "forbidden_golden": [
+    "forbidden.biwind",
+    "forbidden.pemwind",
+    "forbidden.baspoly",
+    "forbidden.deepco",
+    "forbidden.pempoly",
+    "forbidden.empoly",
+    "forbidden.ldmos",
+    "forbidden.pbiwind",
+    "forbidden.nodrc",
+    "forbidden.flash",
+    "forbidden.colwind"
+  ],
+  "gatpoly_golden": [
+    "Gat.a",
+    "Gat.b",
+    "Gat.d",
+    "Gat.a1",
+    "Gat.a2",
+    "Gat.g"
+  ],
+  "gatpolyfiller_golden": [
+    "GFil.d",
+    "GFil.e",
+    "GFil.i"
+  ],
+  "latchup_lu_golden": [
+    "LU.b"
+  ],
+  "lbe_golden": [
+    "LBE.a",
+    "LBE.b",
+    "LBE.b1",
+    "LBE.c",
+    "LBE.d",
+    "LBE.h"
+  ],
+  "metal1_golden": [
+    "M1.a",
+    "M1.b",
+    "M1.e",
+    "M1.f",
+    "M1.g",
+    "M1.i"
+  ],
+  "metal2_metaln_golden": [
+    "M2.a",
+    "M2.b",
+    "M2.e",
+    "M2.f",
+    "M2.g",
+    "M2.i"
+  ],
+  "metal3_metaln_golden": [
+    "M3.a",
+    "M3.b",
+    "M3.e",
+    "M3.f",
+    "M3.g",
+    "M3.i"
+  ],
+  "metal4_metaln_golden": [
+    "M4.a",
+    "M4.b",
+    "M4.e",
+    "M4.f",
+    "M4.g",
+    "M4.i"
+  ],
+  "metal5_metaln_golden": [
+    "M5.a",
+    "M5.b",
+    "M5.e",
+    "M5.f",
+    "M5.g",
+    "M5.i"
+  ],
+  "metalnfiller_golden": [
+    "M1Fil.c",
+    "M1Fil.a2",
+    "M2Fil.c",
+    "M2Fil.a2",
+    "M3Fil.c",
+    "M3Fil.a2",
+    "M4Fil.c",
+    "M4Fil.a2",
+    "M5Fil.c",
+    "M5Fil.a2"
+  ],
+  "metalslits_golden": [
+    "Slt.e1_M1",
+    "Slt.e1_M2",
+    "Slt.e1_M3",
+    "Slt.e1_M4",
+    "Slt.e1_M5",
+    "Slt.e1_TM1",
+    "Slt.e1_TM2"
+  ],
+  "mim_golden": [
+    "MIM.c",
+    "MIM.d",
+    "MIM.gR"
+  ],
+  "nbulay_nBuLay_golden": [
+    "NBL.b",
+    "NBL.c",
+    "NBL.d",
+    "NBL.e",
+    "NBL.f"
+  ],
+  "npnsubstratetie_golden": [
+    "npn13G2.bR",
+    "npn13G2L.cR",
+    "npn13G2V.cR"
+  ],
+  "nwell_golden": [
+    "NW.b",
+    "NW.b1",
+    "NW.f1",
+    "NW.f1.digibnd"
+  ],
+  "pad_golden": [
+    "Pad.m",
+    "Pad.fR_M1",
+    "Pad.fR_M2",
+    "Pad.fR_M3",
+    "Pad.fR_M4",
+    "Pad.fR_M5",
+    "Pad.fR_TM1",
+    "Pad.fR_TM2",
+    "Pad.i"
+  ],
+  "passiv_golden": [
+    "Pas.a",
+    "Pas.b",
+    "Pas.c"
+  ],
+  "pin_golden": [
+    "Pin.a",
+    "Pin.b",
+    "Pin.e",
+    "Pin.f_M2",
+    "Pin.f_M3",
+    "Pin.f_M4",
+    "Pin.f_M5",
+    "Pin.g",
+    "Pin.h"
+  ],
+  "psd_pSD_golden": [
+    "pSD.c1"
+  ],
+  "pwellblock_golden": [
+    "PWB.e",
+    "PWB.e1",
+    "PWB.f",
+    "PWB.f1"
+  ],
+  "schottkydiode_golden": [
+    "Sdiod.b",
+    "Sdiod.c",
+    "Sdiod.d",
+    "Sdiod.e"
+  ],
+  "sealring_pt1_golden": [
+    "Seal.l",
+    "Seal.n",
+    "Seal.b_metal1",
+    "Seal.b_metal2",
+    "Seal.b_metal3",
+    "Seal.b_metal4",
+    "Seal.b_metal5",
+    "Seal.b_topmetal1",
+    "Seal.b_topmetal2",
+    "Seal.b_activ",
+    "Seal.b_psd",
+    "Seal.k",
+    "Seal.m"
+  ],
+  "solderbump_golden": [
+    "Padb.a",
+    "Padb.b",
+    "Padb.c",
+    "Padb.f",
+    "Padb.d"
+  ],
+  "thickgateox_golden": [
+    "TGO.f"
+  ],
+  "topmetal1_golden": [
+    "TM1.a",
+    "TM1.b"
+  ],
+  "topmetal1filler_golden": [
+    "TM1Fil.c",
+    "TM1Fil.a1"
+  ],
+  "topmetal2_golden": [
+    "TM2.a",
+    "TM2.b",
+    "TM2.bR"
+  ],
+  "topmetal2filler_golden": [
+    "TM2Fil.c",
+    "TM2Fil.a1"
+  ],
+  "topvia1_golden": [
+    "TV1.a",
+    "TV1.b",
+    "TV1.c",
+    "TV1.d"
+  ],
+  "topvia2_golden": [
+    "TV2.a",
+    "TV2.b",
+    "TV2.c",
+    "TV2.d"
+  ],
+  "via1_golden": [
+    "V1.a",
+    "V1.b",
+    "V1.c"
+  ],
+  "via2_vian_golden": [
+    "V2.a",
+    "V2.b",
+    "V2.c"
+  ],
+  "via3_vian_golden": [
+    "V3.a",
+    "V3.b",
+    "V3.c"
+  ],
+  "via4_vian_golden": [
+    "V4.a",
+    "V4.b",
+    "V4.c"
+  ]
+}
