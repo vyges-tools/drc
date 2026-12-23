@@ -89,6 +89,10 @@ impl Tr<'_> {
         } else {
             Err(format!("layer {name} not found"))
         };
+        // each deck layer under its deck name, to look at one definition when the two tools differ
+        if let Ok((v, _)) = &got {
+            self.lines.push(format!("L[\"{}\"] = {v}", name.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
         self.done.insert(name.to_string(), got.clone());
         got
     }
@@ -236,6 +240,12 @@ impl Tr<'_> {
     ///   shapes, which does not face).
     /// - `SYMMETRIC` without `EXTENDED`: how an extension is shared, so with none it changes nothing.
     /// - `MEASURE ALL` (EXT of two layers): shape by shape, nothing between in the way: shielding off.
+    ///
+    /// EXT of two layers without MEASURE ALL is three parts, as deck-check reads it: the pairs between the edge parts
+    /// of each layer that the other leaves open on their outer side (an edge buried in the other layer, as at a
+    /// stitch, faces metal and no space), which are the parts of its edges on the boundary of the union of the two;
+    /// with ABUT, the pairs abutting along an edge; with SINGULAR (and no OPPOSITE: a corner touch does not
+    /// project), the points where the two meet at a corner only (`kisses`).
     fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
         let (head, opts) = [" < n", " <= n"].iter().find_map(|c| f.split_once(c).map(|(h, o)| (format!("{h}{c}"), o.trim().to_string())))?;
         let base = head.trim_end_matches(" <= n").trim_end_matches(" < n");
@@ -310,6 +320,22 @@ impl Tr<'_> {
                 Err(e) => return Some(Err(e)),
             }
         }
+        if call == "separation_check" && !all {
+            let (a, b) = (vs[0].clone(), vs[1].clone());
+            let u = self.fresh(format!("({a} | {b})"));
+            let ea = self.fresh(format!("({a}.edges() & {u}.edges())"));
+            let eb = self.fresh(format!("({b}.edges() & {u}.edges())"));
+            let mut parts = vec![format!("{ea}.separation_check({eb}, {d}, metrics={metric}, zero_distance_mode=db.Region.NeverIncludeZeroDistance)")];
+            if abut {
+                parts.push(format!(
+                    "{a}.separation_check({b}, 1, metrics=db.Region.Euclidian, shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"
+                ));
+            }
+            if singular && !opposite {
+                parts.push(format!("kisses({a}, {b})"));
+            }
+            return Some(Ok((format!("({})", parts.join(" + ")), Kind::Pairs)));
+        }
         let other = if vs.len() > 1 { format!("{}, ", vs[1]) } else { String::new() };
         let shielded = if all { "False" } else { "True" };
         Some(Ok((
@@ -347,11 +373,37 @@ def inp(srcs):
     return r.transformed(T) if k != 1 else r
 
 
+L = {}
 outf = open(out, "w")  # noqa: F821  (-rd out=...)
 
 
 def box(rule, b):
     outf.write(f"{rule}\t{b.left / PREC}\t{b.bottom / PREC}\t{b.right / PREC}\t{b.top / PREC}\n")
+
+
+def kisses(a, b):
+    """The points where a and b meet at a corner only: a fills one quadrant around the point, b the opposite one,
+    and neither fills the other two. The candidates are the collinear pairs touching at a point."""
+    a, b = a.merged(), b.merged()
+    out, seen = db.EdgePairs(), set()
+    near = a.separation_check(b, 1, metrics=db.Region.Euclidian, shielded=False,
+                              zero_distance_mode=db.Region.IncludeZeroDistanceWhenCollinearAndTouching)
+
+    def fills(m, p, q):
+        return not (m & db.Region(db.Box(p.x, p.y, p.x + q[0], p.y + q[1]))).is_empty()
+
+    for ep in near.each():
+        for p in (ep.first.p1, ep.first.p2):
+            if p not in (ep.second.p1, ep.second.p2) or (p.x, p.y) in seen:
+                continue
+            for qa, qb, o1, o2 in (((1, 1), (-1, -1), (-1, 1), (1, -1)), ((-1, 1), (1, -1), (1, 1), (-1, -1))):
+                diag = (fills(a, p, qa) and fills(b, p, qb)) or (fills(a, p, qb) and fills(b, p, qa))
+                off = fills(a, p, o1) or fills(a, p, o2) or fills(b, p, o1) or fills(b, p, o2)
+                if diag and not off:
+                    seen.add((p.x, p.y))
+                    out.insert(db.EdgePair(db.Edge(p, p), db.Edge(p, p)))
+                    break
+    return out
 
 
 def emit(rule, v):
@@ -477,7 +529,8 @@ mod tests {
                     X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 NOTCH }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nX.7 { EXT A < 0.03 ABUT < 89 }\n\
                     X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n\
                     LAYER 3Q 3\nX.10 { OFFGRID \"3Q\" 5 }\nX.11 { ANGLE (OR A B 3Q) > 0 < 90 }\nX.12 { A INTERACT B }\n\
-                    X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 45 }\n";
+                    X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 45 }\n\
+                    X.16 { EXT A B < 0.03 ABUT < 90 SINGULAR }\n";
         let got = emit_deck(deck, &["X."]);
         let s = &got.script;
         assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
@@ -487,13 +540,15 @@ mod tests {
         assert!(s.contains(".width_check(40, metrics=db.Region.Projection, shielded=True,"), "{s}");
         assert!(s.contains(".enclosed_check(v2, 21, metrics=db.Region.Projection"), "{s}");
         // with no ABUT, no pair at distance 0 (KLayout's own default takes kissing corners in)
-        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 3, "{s}");
+        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 4, "{s}");
         // ABUT < 90 alone: abutting edges; with SINGULAR, corner point-touches too; MEASURE ALL: shielding off
         assert!(s.contains("shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
         assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
         assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
-        assert_eq!(why.len(), 15, "{why:?}");
+        assert_eq!(why.len(), 16, "{why:?}");
+        // EXT of two layers: the open edge parts (on the boundary of the union), the abutting pairs, the corner touches
+        assert!(s.contains(".edges() & v") && s.contains("kisses(v") && s.contains("1, metrics=db.Region.Euclidian, shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
         assert!(s.contains("inp([(3, -1)])") && s.contains(".grid_check(5, 5)"), "{s}");
         assert!(s.contains(".edges().with_angle(db.Edges.OrthoEdges, True)") && s.contains(" | "), "{s}");
         // plain INTERACT leaves a point-touch out: overlap, or a shared length of edge
@@ -503,7 +558,7 @@ mod tests {
         assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
         assert!(why["X.5"].is_some_and(|w| w.contains("option NOTCH")), "{why:?}");
-        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14"] {
+        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
     }
