@@ -172,28 +172,80 @@ impl Tr<'_> {
         }
     }
 
-    /// The EXT / INT / ENC checks listed at [`Self::expr`]; `None` for any other form.
+    /// The EXT / INT / ENC checks listed at [`Self::expr`]; `None` for any other form. The options read, as deck-check
+    /// reads them on orthogonal shapes (where two touching edges meet at 0 or 90 degrees only):
+    /// - `OPPOSITE`: the Projection metric.
+    /// - `ABUT < a` (0 < a <= 90): pairs of abutting edges (distance 0, along a length) taken in; `ABUT > 0 < a`:
+    ///   none taken in, the check without ABUT. `SINGULAR`: corner point-touches taken in too, with ABUT only.
+    ///   KLayout's zero-distance mode says the same: a check measures only edges that face each other, and a pair
+    ///   at distance 0 is kept never, when the edges share more than a point (`Overlapping`), or when they share any
+    ///   point (`Touching`; its other case, an end on the other edge's line, is a perpendicular pair on orthogonal
+    ///   shapes, which does not face).
+    /// - `SYMMETRIC` without `EXTENDED`: how an extension is shared, so with none it changes nothing.
+    /// - `MEASURE ALL` (EXT of two layers): shape by shape, nothing between in the way: shielding off.
     fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
         let (head, opts) = [" < n", " <= n"].iter().find_map(|c| f.split_once(c).map(|(h, o)| (format!("{h}{c}"), o.trim().to_string())))?;
-        let incl = head.ends_with("<= n");
-        let opposite = match opts.as_str() {
-            "" => false,
-            "OPPOSITE" => true,
-            _ => return Some(Err(format!("not translated: {f} (options)"))),
-        };
-        if incl && !opposite {
-            return Some(Err(format!("not translated: {f} (<= with the Euclidean metric)")));
-        }
         let base = head.trim_end_matches(" <= n").trim_end_matches(" < n");
         let call = match base {
             "EXT L" => "space_check",
             "INT L" => "width_check",
             "EXT L L" => "separation_check",
-            "ENC L L" => "enclosed_check",
+            "INT L L" => "overlap_check",
+            "ENC L L" | "L ENC L" => "enclosed_check",
             _ => return None,
         };
-        if nums.len() != 1 {
-            return Some(Err(format!("not translated: {f}")));
+        let refuse = |why: &str| Some(Err(format!("not translated: {f} ({why})")));
+        let incl = head.ends_with("<= n");
+        let w: Vec<&str> = opts.split(' ').filter(|x| !x.is_empty()).collect();
+        let n_at = |k: usize| nums.get(k).copied();
+        let (mut opposite, mut abut, mut singular, mut extended, mut all) = (false, false, false, false, false);
+        let (mut i, mut k) = (0, 1);
+        while i < w.len() {
+            match &w[i..] {
+                ["OPPOSITE", ..] => opposite = true,
+                ["SINGULAR", ..] => singular = true,
+                ["SYMMETRIC", ..] => {}
+                ["EXTENDED", ..] => extended = true,
+                ["MEASURE", "ALL", ..] => {
+                    all = true;
+                    i += 1;
+                }
+                ["ABUT", "<", "n", ..] => {
+                    if !n_at(k).is_some_and(|a| a > 0.0 && a <= 90.0) {
+                        return refuse("ABUT limit");
+                    }
+                    abut = true;
+                    (i, k) = (i + 2, k + 1);
+                }
+                ["ABUT", ">", "n", "<", "n", ..] => {
+                    let (Some(lo), Some(hi)) = (n_at(k), n_at(k + 1)) else { return refuse("ABUT limits") };
+                    if lo != 0.0 || hi <= 0.0 || hi > 90.0 {
+                        return refuse("ABUT limits");
+                    }
+                    (i, k) = (i + 4, k + 2);
+                }
+                [o, ..] => return refuse(&format!("option {o}")),
+                [] => unreachable!("i < w.len()"),
+            }
+            i += 1;
+        }
+        if extended {
+            return refuse("EXTENDED");
+        }
+        if all && call != "separation_check" {
+            return refuse("MEASURE ALL");
+        }
+        let zero = match (abut, singular) {
+            (false, false) => "NeverIncludeZeroDistance",
+            (true, false) => "IncludeZeroDistanceWhenOverlapping",
+            (true, true) => "IncludeZeroDistanceWhenTouching",
+            (false, true) => return refuse("SINGULAR without ABUT"),
+        };
+        if incl && !opposite {
+            return refuse("<= with the Euclidean metric");
+        }
+        if k != nums.len() {
+            return refuse("numbers");
         }
         let d = self.units(nums[0]) + i64::from(incl);
         let metric = if opposite { "db.Region.Projection" } else { "db.Region.Euclidian" };
@@ -201,12 +253,19 @@ impl Tr<'_> {
         for o in ops {
             match self.operand(o) {
                 Ok((c, Kind::Region)) => vs.push(c),
-                Ok(_) => return Some(Err(format!("not translated: {f} on a check's output"))),
+                Ok(_) => return refuse("on a check's output"),
                 Err(e) => return Some(Err(e)),
             }
         }
         let other = if vs.len() > 1 { format!("{}, ", vs[1]) } else { String::new() };
-        Some(Ok((format!("{}.{call}({other}{d}, False, {metric}, 90, None, None, True)", vs[0]), Kind::Pairs)))
+        let shielded = if all { "False" } else { "True" };
+        Some(Ok((
+            format!(
+                "{}.{call}({other}{d}, False, {metric}, 90, None, None, {shielded}, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.{zero})",
+                vs[0]
+            ),
+            Kind::Pairs,
+        )))
     }
 }
 
@@ -357,21 +416,28 @@ mod tests {
         let deck = "PRECISION 1000\nLAYER A 1\nLAYER MAP 2 DATATYPE 5 1002\nLAYER B 1002\nVARIABLE W 0.05\n\
                     C = (A AND B) OR (SIZE A BY 0.01)\n\
                     X.1 { EXT C < W }\nX.2 { INT C < 0.04 OPPOSITE }\nX.3 { ENC A B <= 0.02 OPPOSITE }\n\
-                    X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 ABUT < 90 }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nY.1 { A }\n";
+                    X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 NOTCH }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nX.7 { EXT A < 0.03 ABUT < 89 }\n\
+                    X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n";
         let got = emit_deck(deck, &["X."]);
         let s = &got.script;
         assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
         assert!(s.contains("inp([(2, 5)])"), "{s}");
         assert!(s.contains(".sized(10)") && s.contains(" & ") && s.contains(" | "), "{s}");
-        assert!(s.contains(".space_check(50, False, db.Region.Euclidian, 90, None, None, True)"), "{s}");
-        assert!(s.contains(".width_check(40, False, db.Region.Projection, 90, None, None, True)"), "{s}");
+        assert!(s.contains(".space_check(50, False, db.Region.Euclidian, 90, None, None, True,"), "{s}");
+        assert!(s.contains(".width_check(40, False, db.Region.Projection, 90, None, None, True,"), "{s}");
         assert!(s.contains(".enclosed_check(v2, 21, False, db.Region.Projection"), "{s}");
+        // with no ABUT, no pair at distance 0 (KLayout's own default takes kissing corners in)
+        assert_eq!(s.matches("db.Region.NeverIncludeZeroDistance)").count(), 3, "{s}");
+        // ABUT < 90 alone: abutting edges; with SINGULAR, corner point-touches too; MEASURE ALL: shielding off
+        assert!(s.contains("True, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
+        assert!(s.contains("False, db.Region.NoOppositeFilter, db.Region.NoRectFilter, False, db.Region.IgnoreProperties, db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
         assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
-        assert_eq!(why.len(), 6, "{why:?}");
+        assert_eq!(why.len(), 9, "{why:?}");
+        assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
-        assert!(why["X.5"].is_some_and(|w| w.contains("options")), "{why:?}");
-        for r in ["X.1", "X.2", "X.3", "X.6"] {
+        assert!(why["X.5"].is_some_and(|w| w.contains("option NOTCH")), "{why:?}");
+        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
     }
