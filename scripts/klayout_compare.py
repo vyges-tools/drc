@@ -1,12 +1,13 @@
 # Rule-by-rule comparison of deck-check's markers with the results of a script from `vyges-drc deck-to-klayout`.
 # Headless:
 #   klayout -b -r klayout_compare.py -rd ours=deck.markers.tsv -rd theirs=kl.tsv -rd rules=rules.tsv \
-#           -rd prec=STEPS_PER_UM -rd out=compare.tsv
+#           -rd prec=STEPS_PER_UM -rd out=compare.tsv [-rd ran=deck.tsv]
 #
 # Results are compared by place, not by shape: the two tools draw one violation differently (a corner gap is one
 # pair of whole edges in deck-check, two pairs cut to the part within the distance in KLayout). A result is
 # matched when its bounding box, grown by one deck step, touches one of the other side's; a rule agrees when every
-# result on both sides is matched. Only rules the script translated are compared. Columns: rule, ours, theirs
+# result on both sides is matched. Only rules the script translated are compared; with `ran` (deck-check's
+# summary), a rule deck-check did not run is reported as such, not as a result of none. Columns: rule, ours, theirs
 # (result counts), verdict, unmatched ours, unmatched theirs, and one unmatched box (um), to look at first.
 import pya
 
@@ -46,9 +47,21 @@ def unmatched(mine, other):
     return [b for b in mine if r.interacting(pya.Region(b.enlarged(1, 1))).is_empty()]
 
 
+not_run = set()
+try:
+    for line in open(ran):  # noqa: F821
+        w = line.rstrip("\n").split("\t")
+        if len(w) > 1 and w[1] == "NOT RUN":
+            not_run.add(w[0])
+except NameError:
+    pass
+
 rows = []
 for rule in translated:
     o, t = ours_b.get(rule, []), theirs_b.get(rule, [])
+    if rule in not_run:
+        rows.append((rule, "-", len(t), "ours-not-run", "-", "-", ""))
+        continue
     uo, ut = unmatched(o, t), unmatched(t, o)
     if not o and not t:
         verdict = "both-empty"

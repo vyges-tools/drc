@@ -26,6 +26,7 @@ pub struct Emitted {
 enum Kind {
     Region,
     Pairs,
+    Edges,
 }
 
 struct Tr<'a> {
@@ -34,6 +35,8 @@ struct Tr<'a> {
     map: &'a LayerSources,
     vars: &'a HashMap<String, f64>,
     per_um: f64,
+    /// Whether the deck gives its grid (`PRECISION`); OFFGRID is read only then.
+    precision: bool,
     lines: Vec<String>,
     done: HashMap<String, Result<(String, Kind), String>>,
     locals: HashMap<String, Vec<Tok>>,
@@ -93,9 +96,15 @@ impl Tr<'_> {
     fn operand(&mut self, it: &Item) -> Result<(String, Kind), String> {
         match it {
             Item::Layer(n) => self.layer(n),
+            // a layer whose name starts with a digit is written in quotes (deck-check reads it so)
+            Item::Str(n) if self.is_layer(n) => self.layer(n),
             Item::Group(g) => self.expr(g).map(|(c, k)| (self.fresh(c), k)),
             _ => Err("an operand that is not a layer or a group".into()),
         }
+    }
+
+    fn is_layer(&self, n: &str) -> bool {
+        self.locals.contains_key(n) || self.map.contains_key(n) || self.defs.contains_key(n)
     }
 
     /// One expression level. The forms written, each with the KLayout operation it is:
@@ -109,6 +118,11 @@ impl Tr<'_> {
     ///   Euclidean one need not be).
     /// - `AREA A cmp n [cmp n]`: `with_area`, in square deck units.
     fn expr(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
+        let quoted: Vec<Item> = its.iter().map(|i| match i {
+            Item::Str(n) if self.is_layer(n) => Item::Layer(n.clone()),
+            other => other.clone(),
+        }).collect();
+        let its = &quoted[..];
         let form = level_form(its);
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
@@ -136,8 +150,44 @@ impl Tr<'_> {
             "L OR L" => binary(self, "|"),
             "L NOT L" => binary(self, "-"),
             "L XOR L" => binary(self, "^"),
-            "L INTERACT L" => select(self, "interacting"),
-            "L NOT INTERACT L" => select(self, "not_interacting"),
+            // INTERACT: overlapping, or sharing a length of edge; a point-touch only with SINGULAR ALSO (KLayout's
+            // `interacting` takes point-touches in; the AND of two edge sets holds no part where they meet at a point)
+            "L INTERACT L SINGULAR ALSO" => select(self, "interacting"),
+            "L NOT INTERACT L SINGULAR ALSO" => select(self, "not_interacting"),
+            "L INTERACT L" | "L NOT INTERACT L" => {
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let shared = self.fresh(format!("({a}.edges() & {b}.edges())"));
+                Ok((if form.contains("NOT") {
+                    format!("{a}.not_overlapping({b}).not_interacting({shared})")
+                } else {
+                    format!("({a}.overlapping({b}) | {a}.interacting({shared}))")
+                }, Kind::Region))
+            }
+            f if f.starts_with("OR L L") && f.split(' ').skip(1).all(|t| t == "L") => {
+                let mut vs = Vec::new();
+                for i in 0..ops.len() {
+                    vs.push(region(self, i)?);
+                }
+                Ok((format!("({})", vs.join(" | ")), Kind::Region))
+            }
+            // the box of each polygon, merged
+            "EXTENTS L" => {
+                let a = region(self, 0)?;
+                Ok((format!("{a}.extents()"), Kind::Region))
+            }
+            // ANGLE > 0 < 90: the edges neither horizontal nor vertical
+            "ANGLE L > n < n" if nums == [0.0, 90.0] => {
+                let a = region(self, 0)?;
+                Ok((format!("{a}.edges().with_angle(db.Edges.OrthoEdges, True)"), Kind::Edges))
+            }
+            // the vertices off a grid of n deck steps
+            "OFFGRID L n" => {
+                let a = region(self, 0)?;
+                if !self.precision || nums[0] < 1.0 || nums[0].fract() != 0.0 {
+                    return Err(format!("not translated: {form} (grid)"));
+                }
+                Ok((format!("{a}.grid_check({0}, {0})", nums[0] as i64), Kind::Pairs))
+            }
             "L INSIDE L" => select(self, "inside"),
             "L NOT INSIDE L" => select(self, "not_inside"),
             "L OUTSIDE L" => select(self, "outside"),
@@ -318,13 +368,17 @@ pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
     let defs = definitions(&stmts);
     let mut vars = HashMap::new();
     let mut per_um = 1000.0;
+    let mut precision = false;
     for st in &stmts {
         if let Stmt::Plain { toks, .. } = st {
             match &toks[..] {
                 [Tok::Word(h), Tok::Word(n), Tok::Num(v)] if h.eq_ignore_ascii_case("VARIABLE") => {
                     vars.insert(n.clone(), *v);
                 }
-                [Tok::Word(h), Tok::Num(v)] if h.eq_ignore_ascii_case("PRECISION") => per_um = *v,
+                [Tok::Word(h), Tok::Num(v)] if h.eq_ignore_ascii_case("PRECISION") => {
+                    per_um = *v;
+                    precision = true;
+                }
                 _ => {}
             }
         }
@@ -335,6 +389,7 @@ pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
         map: &map,
         vars: &vars,
         per_um,
+        precision,
         lines: Vec::new(),
         done: HashMap::new(),
         locals: HashMap::new(),
@@ -417,7 +472,9 @@ mod tests {
                     C = (A AND B) OR (SIZE A BY 0.01)\n\
                     X.1 { EXT C < W }\nX.2 { INT C < 0.04 OPPOSITE }\nX.3 { ENC A B <= 0.02 OPPOSITE }\n\
                     X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 NOTCH }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nX.7 { EXT A < 0.03 ABUT < 89 }\n\
-                    X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n";
+                    X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n\
+                    LAYER 3Q 3\nX.10 { OFFGRID \"3Q\" 5 }\nX.11 { ANGLE (OR A B 3Q) > 0 < 90 }\nX.12 { A INTERACT B }\n\
+                    X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 45 }\n";
         let got = emit_deck(deck, &["X."]);
         let s = &got.script;
         assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
@@ -433,11 +490,17 @@ mod tests {
         assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
         assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
-        assert_eq!(why.len(), 9, "{why:?}");
+        assert_eq!(why.len(), 15, "{why:?}");
+        assert!(s.contains("inp([(3, -1)])") && s.contains(".grid_check(5, 5)"), "{s}");
+        assert!(s.contains(".edges().with_angle(db.Edges.OrthoEdges, True)") && s.contains(" | "), "{s}");
+        // plain INTERACT leaves a point-touch out: overlap, or a shared length of edge
+        assert!(s.contains(".edges() & ") && s.contains(".overlapping(") && s.contains(".not_interacting(v"), "{s}");
+        assert!(s.contains(".extents()"), "{s}");
+        assert!(why["X.15"].is_some(), "{why:?}");
         assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
         assert!(why["X.5"].is_some_and(|w| w.contains("option NOTCH")), "{why:?}");
-        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8"] {
+        for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
     }
