@@ -1712,6 +1712,17 @@ impl Ctx<'_> {
 
     /// The operands' values when any of them holds angled shapes (`None`: all rectilinear, take the
     /// rectilinear path). Each operand is evaluated once either way (a layer or a derived layer is kept).
+    /// The form read again with words respelt as layers ([`respelt`]). Refused again: when what stopped it lies
+    /// deeper, that is the reason to report; when it is refused at this level, the respelling did not help (a
+    /// keyword whose name some layer also has, in other capitals, read as that layer) and the reason the form as
+    /// written was refused is reported instead.
+    fn respelt_again(&mut self, again: &[Item], first: String) -> Result<Value, String> {
+        match self.expr(again) {
+            Err(e) if e.starts_with(&format!("form not run: {}", level_form(again))) => Err(first),
+            got => got,
+        }
+    }
+
     /// `SIZE L BY n TRUNCATE t [UNDEROVER|OVERUNDER]`, see its arm in the form table. Out of line: the form match
     /// is on every level of a nested expression's stack.
     #[inline(never)]
@@ -1999,13 +2010,12 @@ impl Ctx<'_> {
             Err(e) if e.starts_with("form not run: ") && check_head(its).is_some() => match self.check_options(its)? {
                 Some(v) => Ok(v),
                 None => match respelt(its, &self.sy.layers) {
-                    Some(again) => self.expr(&again),
+                    Some(again) => self.respelt_again(&again, e),
                     None => Err(e),
                 },
             },
             Err(e) if e.starts_with("form not run: ") => match respelt(its, &self.sy.layers) {
-                // every word now read as a layer: what stopped it lies deeper, and that is the reason to report
-                Some(again) => self.expr(&again),
+                Some(again) => self.respelt_again(&again, e),
                 None => Err(e),
             },
             got => got,
@@ -7064,6 +7074,18 @@ mod tests {
         let got = go(deck, &[((1, 0), rect(0, 0, 40, 100)), ((2, 0), rect(-10, 0, 0, 100)), ((2, 0), rect(40, 0, 50, 100))]);
         let st: Vec<(Option<String>, usize)> = got.into_iter().map(|g| (g.1, g.2)).collect();
         assert_eq!(st, [(None, 1), (None, 1), (None, 1), (None, 1), (None, 0)]);
+    }
+
+    /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
+    /// refused at the same level (a keyword read as a layer of its name), the first reason is the one reported. A
+    /// rule-local layer `centers` and an EXTENTS square off the grid: the reason names the grid, not `EXTENTS L L n`.
+    #[test]
+    fn a_respelt_form_refused_again_reports_the_first_reason() {
+        let deck = "LAYER A 1\nR0 { centers = EXTENTS A CENTERS 0.002\n centers }\nR1 { EXTENTS A CENTERS 0.003 }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 40, 100))]);
+        assert_eq!(got[0].1, None);
+        let why = got[1].1.as_deref().unwrap();
+        assert!(why.contains("EXTENTS L CENTERS n") && why.contains("off the grid"), "{why}");
     }
 
     /// A form refused inside a deck layer names that layer, the innermost one, once: R reads Y, Y reads X, and the
