@@ -6739,6 +6739,34 @@ mod tests {
         run(&st, &drawn, &Texts::new(), 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
     }
 
+    /// Rule: wide-metal spacing ("space of Metal(n) lines at least one of which is wider than 0.39 um, over a
+    /// parallel run of more than 1.0 um, is 0.24 um") is measured in microns, whatever the layout's database unit.
+    /// Two 1.25 um wide bars, 2.2 um tall, 0.23 um apart on a 0.005 um grid (200 steps per micron); one bar is
+    /// drawn twice, on top of itself, as layouts often do. The pair is reported; 0.25 um apart it is not; and the
+    /// same numbers read as nanometres (bars 0.25 um wide, too narrow to be wide) report nothing.
+    #[test]
+    fn wide_spacing_is_in_microns_on_a_coarse_grid_and_a_twin_hides_nothing() {
+        let deck = "LAYER m 1\nwide = SIZE m BY 0.195 UNDEROVER\nR { EXT m wide < 0.24 OPPOSITE PROJ >= 1.001 }\n";
+        let at = |gap: i32, per_um: f64| {
+            let (st, _, _) = {
+                let dir = std::env::temp_dir().join(format!("deck-eval-wide-{}-{gap}-{}", std::process::id(), per_um as i64));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("d.cal"), deck).unwrap();
+                crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap()
+            };
+            let left = rect(0, 0, 250, 440);
+            let right = rect(250 + gap, 0, 500 + gap, 440);
+            let mut drawn: Drawn = BTreeMap::new();
+            drawn.entry((1, 0)).or_default().extend([left, right.clone(), right]);
+            let r = run(&st, &drawn, &Texts::new(), per_um, &[]).0;
+            assert!(r[0].not_run.is_none(), "{:?}", r[0].not_run);
+            r[0].markers.len()
+        };
+        assert!(at(46, 200.0) > 0, "0.23 um apart, both bars 1.25 um wide");
+        assert_eq!(at(50, 200.0), 0, "0.25 um apart");
+        assert_eq!(at(46, 1000.0), 0, "the same numbers in nanometres: no wide bar");
+    }
+
     /// `go` with text labels: (layer, texttype, x, y, string).
     fn go_text(deck: &str, shapes: &[Shape], labels: &[(i16, i16, i32, i32, &str)]) -> Vec<(String, Option<String>, usize)> {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
