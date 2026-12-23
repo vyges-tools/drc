@@ -1642,6 +1642,9 @@ impl Ctx<'_> {
             self.slow.push((name.to_string(), took - self.inner));
         }
         self.inner = before + took;
+        // a form refused while deriving a deck layer names the innermost such layer, once, so a rule reading it
+        // through others can be traced to the expression (a definition reading itself keeps its own marker last)
+        let v = v.map_err(|e| if e.contains(" [in layer ") || e.ends_with(READS_ITSELF) { e } else { format!("{e} [in layer {name}]") });
         self.memo.insert(name.to_string(), v.clone());
         v
     }
@@ -7043,6 +7046,17 @@ mod tests {
         assert!(got[6].1.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", got[6]);
         assert_eq!((&got[7].1, got[7].2, &got[8].1, got[8].2), (&None, 0, &None, 0), "a truncation of 0 runs, and changes nothing");
         assert!(got[9].1.is_some(), "a negative truncation is not run: {:?}", got[9]);
+    }
+
+    /// A form refused inside a deck layer names that layer, the innermost one, once: R reads Y, Y reads X, and the
+    /// form is refused in X.
+    #[test]
+    fn a_refusal_names_the_innermost_deck_layer() {
+        let deck = "LAYER A 1\nX = SHRINK A LEFT BY 0.01 RIGHT BY 0.01\nY = X OR A\nR { Y }\nS { SHRINK A LEFT BY 0.01 RIGHT BY 0.01 }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 100, 100))]);
+        let why = got[0].1.as_deref().unwrap();
+        assert!(why.ends_with(" [in layer X]") && why.matches("[in layer").count() == 1, "{why}");
+        assert!(!got[1].1.as_deref().unwrap().contains("[in layer"), "a form in the rule itself names no layer");
     }
 
     /// Rule: `PROJ >= p` without OPPOSITE keeps the Euclidean distance and only filters the pairs by how far one
