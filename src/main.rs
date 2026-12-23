@@ -914,6 +914,69 @@ fn deck_check(args: &[String]) {
     }
 }
 
+/// `deck-to-klayout TOP -o SCRIPT.py [--list RULES.tsv] [--only PREFIX,...] [--env-file FILE] [--set NAME=VALUE]...`:
+/// the rules of a deck (those whose names start with one of the prefixes) as a KLayout Python script; per rule
+/// whether it was written or why not, on standard output or in `--list`. Run the script with
+/// `klayout -b -r SCRIPT.py -rd gds=LAYOUT -rd out=RESULTS [-rd top=CELL]`.
+fn deck_to_klayout(args: &[String]) {
+    let Some(top) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        diag!("error: `deck-to-klayout` needs the deck's top file");
+        exit(2);
+    };
+    if let Some(e) = stray_argument(args, &["-o", "--list", "--only", "--env-file", "--set"], &[]) {
+        diag!("error: `deck-to-klayout`: {e}");
+        exit(2);
+    }
+    let Some(out) = opt(args, "-o") else {
+        diag!("error: `deck-to-klayout` needs -o SCRIPT.py");
+        exit(2);
+    };
+    let mut env = std::collections::HashMap::new();
+    if let Some(f) = opt(args, "--env-file") {
+        let t = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+            diag!("error: {f}: {e}");
+            exit(1);
+        });
+        for l in t.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                env.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    for w in args.windows(2) {
+        if w[0] == "--set" {
+            if let Some((k, v)) = w[1].split_once('=') {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    let only: Vec<String> = opt(args, "--only").map(|s| s.split(',').map(String::from).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    let (stmts, _, problems) = vyges_drc::deck::read_deck(std::path::Path::new(top), &env).unwrap_or_else(|e| {
+        diag!("error: {top}: {e}");
+        exit(1);
+    });
+    for p in problems.iter().take(10) {
+        diag!("deck problem: {p}");
+    }
+    let got = vyges_drc::deck_klayout::emit(&stmts, &only);
+    if let Err(e) = std::fs::write(&out, &got.script) {
+        diag!("error: {out}: {e}");
+        exit(1);
+    }
+    let list: String = got.rules.iter().map(|(r, why)| format!("{r}\t{}\n", why.as_deref().unwrap_or("translated"))).collect();
+    match opt(args, "--list") {
+        Some(f) => {
+            if let Err(e) = std::fs::write(&f, &list) {
+                diag!("error: {f}: {e}");
+                exit(1);
+            }
+        }
+        None => print!("{list}"),
+    }
+    let n = got.rules.iter().filter(|r| r.1.is_none()).count();
+    diag!("deck-to-klayout: {n} of {} rules written to {out}", got.rules.len());
+}
+
 /// `deck-scan TOP [--set NAME=VALUE]... [--env-file FILE] [--rules-out FILE]`: read a rule deck (stages 1-2
 /// of the deck reader) and report what it holds: active lines, statements, rule checks, statement heads, and
 /// what the preprocessor could not settle. `--env-file` holds NAME=VALUE lines; `--set` overrides them.
@@ -1082,6 +1145,10 @@ pub fn main() {
     }
     if args[0] == "deck-scan" {
         deck_scan(&args);
+        return;
+    }
+    if args[0] == "deck-to-klayout" {
+        deck_to_klayout(&args);
         return;
     }
     // `fill` is a generator (GDS in -> filled GDS out), not a report — handle early.

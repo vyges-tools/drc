@@ -659,7 +659,7 @@ fn text_matches(pat: &str, s: &str) -> bool {
 }
 
 /// `name = expression`: the name and the tokens of the right side.
-fn assignment(toks: &[Tok]) -> Option<(&String, &[Tok])> {
+pub(crate) fn assignment(toks: &[Tok]) -> Option<(&String, &[Tok])> {
     match (toks.first(), toks.get(1)) {
         (Some(Tok::Word(n)), Some(Tok::Sym(e))) if e == "=" => Some((n, &toks[2..])),
         _ => None,
@@ -6485,7 +6485,7 @@ pub fn drawn_of(elements: &[crate::layout::gds::Element]) -> Drawn {
 /// the layer an argument names for an output is defined there. A name the body defines that is no parameter is
 /// the call's own (`name@k` for the k-th call): two calls do not share it. A call that cannot be expanded stays as
 /// it is, with the reason in the list.
-fn expand_deck_macros(stmts: &[Stmt]) -> (Vec<Stmt>, Vec<String>) {
+pub(crate) fn expand_deck_macros(stmts: &[Stmt]) -> (Vec<Stmt>, Vec<String>) {
     let macros: HashMap<&str, (&[String], &[Vec<Tok>])> = stmts
         .iter()
         .filter_map(|st| if let Stmt::Macro { name, params, body, .. } = st { Some((name.as_str(), (&params[..], &body[..]))) } else { None })

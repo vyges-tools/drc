@@ -1,0 +1,378 @@
+//! `deck-to-klayout`: chosen rules of a rule deck written as a KLayout Python script, so that the reference
+//! flow's checker can be run on the same layout and compared with deck-check rule by rule.
+//!
+//! The deck is read by the same reader deck-check uses; each definition a rule needs is written once, in the
+//! order the rules need them. Only forms with an exact counterpart in KLayout's region operations are written;
+//! any other form leaves its rule out, with the reason, and nothing is guessed. A translated rule therefore
+//! carries our reading of the deck with it: an agreement checks the geometry engine, not the reading.
+//!
+//! The script reads the layout (`-rd gds=... -rd out=... [-rd top=...]`), brings it to the deck's grid
+//! (`PRECISION`), and writes one line per result: `rule  x0 y0 x1 y1` in microns, the result's bounding box
+//! (a polygon of a region output, merged; an edge pair; an edge).
+
+use std::collections::HashMap;
+
+use crate::deck::{items, Item, Stmt, Symbols, Tok};
+use crate::deck_eval::{assignment, definitions, expand_deck_macros, layer_map, level_form, LayerSources};
+
+/// The script, and per selected rule `None` (translated) or the reason it is not.
+pub struct Emitted {
+    pub script: String,
+    pub rules: Vec<(String, Option<String>)>,
+}
+
+/// What an expression gives in KLayout: a polygon region, edge pairs (a check), or edges.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Region,
+    Pairs,
+}
+
+struct Tr<'a> {
+    sy: &'a Symbols,
+    defs: &'a HashMap<String, Vec<Tok>>,
+    map: &'a LayerSources,
+    vars: &'a HashMap<String, f64>,
+    per_um: f64,
+    lines: Vec<String>,
+    done: HashMap<String, Result<(String, Kind), String>>,
+    locals: HashMap<String, Vec<Tok>>,
+    local_done: HashMap<String, Result<(String, Kind), String>>,
+    n: usize,
+}
+
+impl Tr<'_> {
+    fn fresh(&mut self, code: String) -> String {
+        self.n += 1;
+        let v = format!("v{}", self.n);
+        self.lines.push(format!("{v} = {code}"));
+        v
+    }
+
+    /// A limit in microns, in deck units: to the nearest unit, half up (as deck-check and the reference flow's
+    /// checker read a limit between grid steps).
+    fn units(&self, um: f64) -> i64 {
+        (um * self.per_um + 0.5).floor() as i64
+    }
+
+    fn num(&self, it: &Item) -> Option<f64> {
+        match it {
+            Item::Num(v) => Some(*v),
+            Item::Var(n) => self.vars.get(n).copied(),
+            _ => None,
+        }
+    }
+
+    /// A named layer: local to the rule, drawn (declared), or derived at deck level; each written once.
+    fn layer(&mut self, name: &str) -> Result<(String, Kind), String> {
+        if let Some(toks) = self.locals.get(name).cloned() {
+            if let Some(v) = self.local_done.get(name) {
+                return v.clone();
+            }
+            let its = items(&toks, self.sy);
+            let got = self.expr(&its).map(|(c, k)| (self.fresh(c), k));
+            self.local_done.insert(name.to_string(), got.clone());
+            return got;
+        }
+        if let Some(v) = self.done.get(name) {
+            return v.clone();
+        }
+        let got = if let Some(srcs) = self.map.get(name) {
+            let s: Vec<String> = srcs.iter().map(|(l, dt)| format!("({l}, {})", dt.map_or(-1, i32::from))).collect();
+            Ok((self.fresh(format!("inp([{}])", s.join(", "))), Kind::Region))
+        } else if let Some(toks) = self.defs.get(name).cloned() {
+            let its = items(&toks, self.sy);
+            self.expr(&its).map(|(c, k)| (self.fresh(c), k))
+        } else {
+            Err(format!("layer {name} not found"))
+        };
+        self.done.insert(name.to_string(), got.clone());
+        got
+    }
+
+    fn operand(&mut self, it: &Item) -> Result<(String, Kind), String> {
+        match it {
+            Item::Layer(n) => self.layer(n),
+            Item::Group(g) => self.expr(g).map(|(c, k)| (self.fresh(c), k)),
+            _ => Err("an operand that is not a layer or a group".into()),
+        }
+    }
+
+    /// One expression level. The forms written, each with the KLayout operation it is:
+    /// - `A AND B`, `A OR B`, `A NOT B`, `A XOR B`: the merged booleans `&`, `|`, `-`, `^`.
+    /// - `A [NOT] INTERACT B`, `A [NOT] INSIDE B`, `A [NOT] OUTSIDE B`, `A [NOT] ENCLOSE B`: `interacting`,
+    ///   `inside`, `outside`, `covering`, and their `not_` forms (polygons of A selected whole).
+    /// - `SIZE A BY d`: `sized(d)` (its default corner mode, the one deck-check's sizing matches).
+    /// - `EXT A < d`, `EXT A B < d`, `INT A < d`, `ENC A B < d`: `space_check`, `separation_check`, `width_check`,
+    ///   `A.enclosed_check(B)`, Euclidean; with OPPOSITE the Projection metric (square across, projecting pairs
+    ///   only). `<= d` only with OPPOSITE, as `< d + 1` (a projected distance is a whole number of units; a
+    ///   Euclidean one need not be).
+    /// - `AREA A cmp n [cmp n]`: `with_area`, in square deck units.
+    fn expr(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
+        let form = level_form(its);
+        let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
+        let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
+        if its.iter().any(|i| matches!(i, Item::Var(_))) && nums.len() != its.iter().filter(|i| matches!(i, Item::Num(_) | Item::Var(_))).count() {
+            return Err(format!("not translated: {form} (a variable with no value)"));
+        }
+        let region = |tr: &mut Self, i: usize| -> Result<String, String> {
+            let (c, k) = tr.operand(ops[i])?;
+            if k != Kind::Region {
+                return Err(format!("not translated: {form} on a check's output"));
+            }
+            Ok(c)
+        };
+        let binary = |tr: &mut Self, op: &str| -> Result<(String, Kind), String> {
+            let (a, b) = (region(tr, 0)?, region(tr, 1)?);
+            Ok((format!("({a} {op} {b})"), Kind::Region))
+        };
+        let select = |tr: &mut Self, m: &str| -> Result<(String, Kind), String> {
+            let (a, b) = (region(tr, 0)?, region(tr, 1)?);
+            Ok((format!("{a}.{m}({b})"), Kind::Region))
+        };
+        match form.as_str() {
+            "L" | "COPY L" => self.operand(ops[0]),
+            "L AND L" => binary(self, "&"),
+            "L OR L" => binary(self, "|"),
+            "L NOT L" => binary(self, "-"),
+            "L XOR L" => binary(self, "^"),
+            "L INTERACT L" => select(self, "interacting"),
+            "L NOT INTERACT L" => select(self, "not_interacting"),
+            "L INSIDE L" => select(self, "inside"),
+            "L NOT INSIDE L" => select(self, "not_inside"),
+            "L OUTSIDE L" => select(self, "outside"),
+            "L NOT OUTSIDE L" => select(self, "not_outside"),
+            "L ENCLOSE L" => select(self, "covering"),
+            "L NOT ENCLOSE L" => select(self, "not_covering"),
+            "SIZE L BY n" => {
+                let a = region(self, 0)?;
+                Ok((format!("{a}.sized({})", self.units(nums[0])), Kind::Region))
+            }
+            f if f.starts_with("AREA L ") => {
+                let a = region(self, 0)?;
+                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
+                if cmps.len() != nums.len() || f.split(' ').count() != 2 + 2 * cmps.len() {
+                    return Err(format!("not translated: {form}"));
+                }
+                let (mut lo, mut hi): (Option<i64>, Option<i64>) = (None, None);
+                for (c, v) in cmps.iter().zip(&nums) {
+                    let l = (v * self.per_um * self.per_um).round() as i64;
+                    match *c {
+                        "<" => hi = Some(l),
+                        "<=" => hi = Some(l + 1),
+                        ">" => lo = Some(l + 1),
+                        ">=" => lo = Some(l),
+                        _ => (lo, hi) = (Some(l), Some(l + 1)),
+                    }
+                }
+                let p = |x: Option<i64>| x.map_or("None".to_string(), |v| v.to_string());
+                Ok((format!("{a}.with_area({}, {}, False)", p(lo), p(hi)), Kind::Region))
+            }
+            f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
+        }
+    }
+
+    /// The EXT / INT / ENC checks listed at [`Self::expr`]; `None` for any other form.
+    fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
+        let (head, opts) = [" < n", " <= n"].iter().find_map(|c| f.split_once(c).map(|(h, o)| (format!("{h}{c}"), o.trim().to_string())))?;
+        let incl = head.ends_with("<= n");
+        let opposite = match opts.as_str() {
+            "" => false,
+            "OPPOSITE" => true,
+            _ => return Some(Err(format!("not translated: {f} (options)"))),
+        };
+        if incl && !opposite {
+            return Some(Err(format!("not translated: {f} (<= with the Euclidean metric)")));
+        }
+        let base = head.trim_end_matches(" <= n").trim_end_matches(" < n");
+        let call = match base {
+            "EXT L" => "space_check",
+            "INT L" => "width_check",
+            "EXT L L" => "separation_check",
+            "ENC L L" => "enclosed_check",
+            _ => return None,
+        };
+        if nums.len() != 1 {
+            return Some(Err(format!("not translated: {f}")));
+        }
+        let d = self.units(nums[0]) + i64::from(incl);
+        let metric = if opposite { "db.Region.Projection" } else { "db.Region.Euclidian" };
+        let mut vs = Vec::new();
+        for o in ops {
+            match self.operand(o) {
+                Ok((c, Kind::Region)) => vs.push(c),
+                Ok(_) => return Some(Err(format!("not translated: {f} on a check's output"))),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let other = if vs.len() > 1 { format!("{}, ", vs[1]) } else { String::new() };
+        Some(Ok((format!("{}.{call}({other}{d}, False, {metric}, 90, None, None, True)", vs[0]), Kind::Pairs)))
+    }
+}
+
+const PRELUDE: &str = r#"import klayout.db as db
+ly = db.Layout()
+ly.read(gds)  # noqa: F821  (-rd gds=...)
+try:
+    want_top = top  # noqa: F821
+except NameError:
+    want_top = ""
+cell = ly.cell(want_top) if want_top else ly.top_cell()
+# the layout brought to the deck's grid, as deck-check brings it
+k = ly.dbu * PREC
+if abs(k - round(k)) > 1e-6 or round(k) < 1:
+    raise SystemExit(f"layout grid {ly.dbu} um is not a whole number of deck steps")
+k = int(round(k))
+T = db.ICplxTrans(k)
+
+
+def inp(srcs):
+    r = db.Region()
+    for li in ly.layer_indexes():
+        i = ly.get_info(li)
+        if any(i.layer == l and (dt < 0 or i.datatype == dt) for l, dt in srcs):
+            r.insert(cell.begin_shapes_rec(li))
+    return r.transformed(T) if k != 1 else r
+
+
+outf = open(out, "w")  # noqa: F821  (-rd out=...)
+
+
+def box(rule, b):
+    outf.write(f"{rule}\t{b.left / PREC}\t{b.bottom / PREC}\t{b.right / PREC}\t{b.top / PREC}\n")
+
+
+def emit(rule, v):
+    if isinstance(v, db.Region):
+        for p in v.each_merged():
+            box(rule, p.bbox())
+    else:
+        for e in v.each():
+            box(rule, e.bbox())
+"#;
+
+/// The script for the rules whose names start with one of `prefixes` (all rules when empty).
+pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
+    let (stmts, _) = expand_deck_macros(stmts);
+    let sy = crate::deck::symbols(&stmts);
+    let (map, _) = layer_map(&stmts);
+    let defs = definitions(&stmts);
+    let mut vars = HashMap::new();
+    let mut per_um = 1000.0;
+    for st in &stmts {
+        if let Stmt::Plain { toks, .. } = st {
+            match &toks[..] {
+                [Tok::Word(h), Tok::Word(n), Tok::Num(v)] if h.eq_ignore_ascii_case("VARIABLE") => {
+                    vars.insert(n.clone(), *v);
+                }
+                [Tok::Word(h), Tok::Num(v)] if h.eq_ignore_ascii_case("PRECISION") => per_um = *v,
+                _ => {}
+            }
+        }
+    }
+    let mut tr = Tr {
+        sy: &sy,
+        defs: &defs,
+        map: &map,
+        vars: &vars,
+        per_um,
+        lines: Vec::new(),
+        done: HashMap::new(),
+        locals: HashMap::new(),
+        local_done: HashMap::new(),
+        n: 0,
+    };
+    let mut rules = Vec::new();
+    for st in &stmts {
+        let Stmt::Rule { name, body, .. } = st else { continue };
+        if !prefixes.is_empty() && !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            continue;
+        }
+        tr.locals = body.iter().filter_map(|t| assignment(t)).map(|(n, rhs)| (n.clone(), rhs.to_vec())).collect();
+        tr.local_done.clear();
+        let mut outs = Vec::new();
+        let mut why = None;
+        for toks in body {
+            if assignment(toks).is_some() {
+                continue;
+            }
+            let w: Vec<&str> = toks.iter().take(4).filter_map(|t| if let Tok::Word(w) = t { Some(w.as_str()) } else { None }).collect();
+            if w.first() == Some(&"RDB") || w == ["NET", "AREA", "RATIO", "PRINT"] {
+                continue;
+            }
+            match tr.expr(&items(toks, &sy)) {
+                Ok((c, _)) => outs.push(c),
+                Err(e) => {
+                    why = Some(e);
+                    break;
+                }
+            }
+        }
+        if why.is_none() && outs.is_empty() {
+            why = Some("no output statement".into());
+        }
+        match why {
+            // what was written for it stays: a deck-level definition is shared with the rules after it
+            Some(e) => rules.push((name.clone(), Some(e))),
+            None => {
+                let rule = name.replace('\\', "\\\\").replace('"', "\\\"");
+                for c in outs {
+                    tr.lines.push(format!("emit(\"{rule}\", {c})"));
+                }
+                rules.push((name.clone(), None));
+            }
+        }
+    }
+    let mut script = String::from("# Written by vyges-drc deck-to-klayout: the deck's rules, in KLayout region operations.\n");
+    for (r, why) in &rules {
+        script += &format!("# {r}: {}\n", why.as_deref().unwrap_or("translated"));
+    }
+    script += &format!("PREC = {}\n", per_um as i64);
+    script += PRELUDE;
+    for l in &tr.lines {
+        script += l;
+        script.push('\n');
+    }
+    script += "outf.write(\"DONE\\n\")\noutf.close()\n";
+    Emitted { script, rules }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn emit_deck(deck: &str, only: &[&str]) -> Emitted {
+        let dir = std::env::temp_dir().join(format!("deck-klayout-{}-{}", std::process::id(), deck.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (st, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        emit(&st, &only.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    /// Each form written is the KLayout operation named at [`Tr::expr`]; a definition two rules share is
+    /// written once; a form with no exact counterpart (here `<=` under the Euclidean metric, and an option)
+    /// leaves its rule out with the reason; `--only` selects by name prefix.
+    #[test]
+    fn rules_become_region_operations_or_are_left_out() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER MAP 2 DATATYPE 5 1002\nLAYER B 1002\nVARIABLE W 0.05\n\
+                    C = (A AND B) OR (SIZE A BY 0.01)\n\
+                    X.1 { EXT C < W }\nX.2 { INT C < 0.04 OPPOSITE }\nX.3 { ENC A B <= 0.02 OPPOSITE }\n\
+                    X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 ABUT < 90 }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nY.1 { A }\n";
+        let got = emit_deck(deck, &["X."]);
+        let s = &got.script;
+        assert_eq!(s.matches("inp([(1, -1)])").count(), 1, "{s}");
+        assert!(s.contains("inp([(2, 5)])"), "{s}");
+        assert!(s.contains(".sized(10)") && s.contains(" & ") && s.contains(" | "), "{s}");
+        assert!(s.contains(".space_check(50, False, db.Region.Euclidian, 90, None, None, True)"), "{s}");
+        assert!(s.contains(".width_check(40, False, db.Region.Projection, 90, None, None, True)"), "{s}");
+        assert!(s.contains(".enclosed_check(v2, 21, False, db.Region.Projection"), "{s}");
+        assert!(s.contains(".not_interacting(") && s.contains(".with_area(None, 10000, False)"), "{s}");
+        let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
+        assert_eq!(why.len(), 6, "{why:?}");
+        assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
+        assert!(why["X.5"].is_some_and(|w| w.contains("options")), "{why:?}");
+        for r in ["X.1", "X.2", "X.3", "X.6"] {
+            assert_eq!(why[r], None, "{r}: {why:?}");
+        }
+    }
+}

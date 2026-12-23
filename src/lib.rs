@@ -30,6 +30,8 @@ pub mod cluster;
 /// The rule-deck reader, from the shared vyges-loom foundation.
 pub use vyges_loom::deck;
 pub mod deck_eval;
+/// `deck-to-klayout`: chosen deck rules as a KLayout script, for a rule-by-rule comparison.
+pub mod deck_klayout;
 pub mod drc;
 pub mod mask_log;
 pub mod mask_rules;
