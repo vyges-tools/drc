@@ -1761,6 +1761,22 @@ impl Ctx<'_> {
         })
     }
 
+    /// A projection limit option, in units: `PROJ >= p` is p; `PROJ > p` is p and one unit more, the projection
+    /// being a whole number of units (the reference flow's checker rounds it so). `PROJ > 0`: the edges project
+    /// onto each other by a unit at least. None: not a projection option. A limit that keeps every pair or none
+    /// (`>=` of 0 or less, a negative `>`) is not run.
+    fn proj_limit(&self, o: &str) -> Option<Result<i64, String>> {
+        let (v, more) = match (o.strip_prefix("PROJ >= "), o.strip_prefix("PROJ > ")) {
+            (Some(v), _) => (v, 0),
+            (None, Some(v)) => (v, 1),
+            _ => return None,
+        };
+        Some(match v.parse::<f64>() {
+            Ok(x) if (more == 0 && x > 0.0) || (more == 1 && x >= 0.0) => Ok(self.um(x) + more),
+            _ => Err(format!("form not run: PROJ limit {o}")),
+        })
+    }
+
     /// `EXT|INT a [b] cmp n [cmp n] OPPOSITE [PROJ >= p]`, where an operand in brackets makes the output the
     /// measured parts of its edges (an edge layer) and no bracket makes it the measured pairs. OPPOSITE: only
     /// edges that project onto each other, measured square across.
@@ -1795,9 +1811,8 @@ impl Ctx<'_> {
             } else if o == "EXTENDED" || o == "SYMMETRIC" || o == "ABUT < 90" || o == "MEASURE" || o == "ALL" {
             } else if let (true, None, Ok(v)) = (extended, ext_value, o.parse::<f64>()) {
                 ext_value = Some(v);
-            } else if let Some(v) = o.strip_prefix("PROJ >= ") {
-                let v: f64 = v.parse().map_err(|_| format!("form not run: PROJ value {v}"))?;
-                proj = self.um(v);
+            } else if let Some(p) = self.proj_limit(o) {
+                proj = p?;
             } else {
                 return Err(format!("form not run: {head} with options {{{}}}", opts.join(", ")));
             }
@@ -3010,6 +3025,7 @@ impl Ctx<'_> {
                                 // REGION with `== d`: no other path measures exactly d
                                 || (x == "REGION" && h.ends_with("== n"))
                                 || x.starts_with("PROJ >= ")
+                                || x.starts_with("PROJ > ")
                                 || x.parse::<f64>().is_ok()
                         })
                 }) =>
@@ -3112,12 +3128,11 @@ impl Ctx<'_> {
                 // reference flow's checker on the open-PDK decks (KLayout `projection_limits`, its default metric);
                 // run by the any-angle measurement on every shape, orthogonal ones too
                 let mut proj = 0;
-                if let Some(k) = have.iter().position(|h| h.starts_with("PROJ >= ")) {
-                    let v: f64 = have[k]["PROJ >= ".len()..].parse().map_err(|_| format!("form not run: {head} PROJ value {}", have[k]))?;
-                    if enc || v <= 0.0 {
-                        return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
+                if let Some(k) = have.iter().position(|h| self.proj_limit(h).is_some()) {
+                    match self.proj_limit(&have[k]) {
+                        Some(Ok(p)) if !enc => proj = p,
+                        _ => return Err(format!("form not run: {head} with options {{{}}}", have.join(", "))),
                     }
-                    proj = self.um(v);
                     have.remove(k);
                 }
                 let mut u = have.clone();
@@ -6950,12 +6965,14 @@ mod tests {
     /// 240 Euclidean, the box's left edge pairs (it projects 1980 onto the slanted edge) and its bottom edge too,
     /// but the bottom edge projects only 212, so `PROJ >= 1.001` keeps one pair. Square across (OPPOSITE) neither
     /// pairs: no part of the slanted edge lies within 240 square across the left edge. A limit of 2.5 keeps none.
-    /// On orthogonal boxes 200 apart the filter is the shared run: 900 under 1.0, 1100 over it.
+    /// On orthogonal boxes 200 apart the filter is the shared run: 900 under 1.0, 1100 over it. `PROJ > 0`
+    /// asks for any run at all.
     #[test]
     fn proj_filters_euclidean_pairs_by_whole_edge_projection() {
         let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { EXT A B < 0.24 PROJ >= 1.001 }\n\
                     R2 { EXT A B < 0.24 OPPOSITE PROJ >= 1.001 }\nR3 { EXT A B < 0.24 PROJ >= 2.5 }\nR4 { EXT A B < 0.24 }\n\
-                    R5 { EXT C D < 0.24 PROJ >= 1.0 }\nR6 { EXT A B < 0.24 ABUT < 90 OPPOSITE PROJ >= 1.001 }\n";
+                    R5 { EXT C D < 0.24 PROJ >= 1.0 }\nR6 { EXT A B < 0.24 ABUT < 90 OPPOSITE PROJ >= 1.001 }\n\
+                    R7 { EXT C D < 0.24 PROJ > 0 }\nR8 { EXT C D < 0.24 ABUT < 90 SINGULAR }\n";
         let at = |run: i32| {
             let shapes = vec![
                 ((1, 0), vec![(0, 0), (2000, 0), (0, 2000)]),
@@ -6966,8 +6983,12 @@ mod tests {
             go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect::<Vec<_>>()
         };
         // R6: ABUT < 90 with OPPOSITE runs on the angled layer too (it was refused), and agrees with R2
-        assert_eq!(at(900), [(None, 1), (None, 0), (None, 0), (None, 2), (None, 0), (None, 0)]);
+        assert_eq!(at(900), [(None, 1), (None, 0), (None, 0), (None, 2), (None, 0), (None, 0), (None, 1), (None, 1)]);
         assert_eq!(at(1100)[4], (None, 1));
+        // PROJ > 0 is a projection of one unit at least: boxes meeting only corner to corner (223.6 apart, run -100)
+        // have none, so the pair the corner reading finds goes (KLayout: 2 pairs plain, 0 with a minimum of 1)
+        let corner = at(-100);
+        assert_eq!((&corner[6], corner[7].1 > 0), (&(None, 0), true));
     }
 
     /// Rule: wide-metal spacing ("space of Metal(n) lines at least one of which is wider than 0.39 um, over a
