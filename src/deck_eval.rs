@@ -6871,6 +6871,56 @@ fn agreed(a: Devices, b: Devices) -> Devices {
 }
 
 /// The driver: the three stages in order, for the rules named (all when `only` is empty).
+/// The rules that could find nothing on this layout: every declared layer a rule reaches, through the definitions
+/// it names (rule-local ones included), has no shape and no text drawn. A 0 from such a rule says nothing about the
+/// layout, and must not read as a clean result. Names are matched in any capitals and every word that names a
+/// layer or a definition is followed, so the walk reaches a superset of what the rule reads: it can miss a vacuous
+/// rule, never mark one that reads a drawn shape. A rule that reaches no declared layer at all is not marked.
+pub fn vacuous_rules(stmts: &[Stmt], drawn: &Drawn, texts: &Texts) -> std::collections::HashSet<String> {
+    let (stmts, _) = expand_deck_macros(stmts);
+    let (map, _) = layer_map(&stmts);
+    let up = |w: &str| w.to_ascii_uppercase();
+    let mut declared: HashMap<String, bool> = HashMap::new();
+    for (name, srcs) in &map {
+        let drawn_here = srcs.iter().any(|&(l, dt)| {
+            let hit = |&(dl, ddt): &(i16, i16)| dl == l && dt.is_none_or(|d| d == ddt);
+            drawn.iter().any(|(k, ps)| hit(k) && !ps.is_empty()) || texts.iter().any(|(k, ts)| hit(k) && !ts.is_empty())
+        });
+        *declared.entry(up(name)).or_default() |= drawn_here;
+    }
+    let mut defs: HashMap<String, Vec<&[Tok]>> = HashMap::new();
+    for (n, rhs) in stmts.iter().filter_map(|st| if let Stmt::Plain { toks, .. } = st { assignment(toks) } else { None }) {
+        defs.entry(up(n)).or_default().push(rhs);
+    }
+    let mut out = std::collections::HashSet::new();
+    for st in &stmts {
+        let Stmt::Rule { name, body, .. } = st else { continue };
+        let mut todo: Vec<&[Tok]> = body.iter().map(|t| &t[..]).collect();
+        let mut seen = std::collections::HashSet::new();
+        let (mut reached, mut any_drawn) = (false, false);
+        while let Some(toks) = todo.pop() {
+            for t in toks {
+                let (Tok::Word(w) | Tok::Str(w)) = t else { continue };
+                let w = up(w);
+                if !seen.insert(w.clone()) {
+                    continue;
+                }
+                if let Some(&d) = declared.get(&w) {
+                    reached = true;
+                    any_drawn |= d;
+                }
+                if let Some(rhs) = defs.get(&w) {
+                    todo.extend(rhs.iter().copied());
+                }
+            }
+        }
+        if reached && !any_drawn {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
     run_told(stmts, drawn, texts, per_um, only, &|_, _, _| {})
 }
@@ -7175,6 +7225,24 @@ mod tests {
         assert_eq!((&got[0].1, got[0].2), (&None, 1), "{:?}", got[0]);
         assert_eq!(got[0].2, got[2].2);
         assert!(got[1].1.as_deref().is_some_and(|w| w.contains("corner or non-parallel")), "{:?}", got[1]);
+    }
+
+    /// A rule all of whose layers, through its definitions, hold no shape is vacuous; one that reaches a drawn shape,
+    /// or one that names a layer only through a rule-local definition, is judged the same way.
+    #[test]
+    fn a_rule_reading_only_empty_layers_is_vacuous() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nD = A AND B\nE = SIZE C BY 0.01\nR1 { INT D < 0.1 }\nR2 { INT E < 0.1 }\n\
+                    R3 { x = d OR E\n x }\nR4 { INT b < 0.1 }\n";
+        let dir = std::env::temp_dir().join(format!("deck-vacuous-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), deck).unwrap();
+        let (stmts, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        let mut drawn = Drawn::new();
+        drawn.insert((3, 0), vec![vec![(0, 0), (10, 0), (10, 10), (0, 10)]]);
+        let v = vacuous_rules(&stmts, &drawn, &Texts::new());
+        let mut got: Vec<&str> = v.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, ["R1", "R4"]);
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is

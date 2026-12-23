@@ -890,8 +890,13 @@ fn deck_check(args: &[String]) {
         }
     }
     let mut not_run = 0;
+    // a rule that ran on layers holding nothing found nothing because there was nothing: said, so its 0 is not a pass
+    let vacuous = vyges_drc::deck_eval::vacuous_rules(&stmts, &drawn, &texts);
     for (r, w) in runs.iter().zip(&waived) {
         match &r.not_run {
+            None if r.markers.is_empty() && w.is_empty() && vacuous.contains(&r.name) => {
+                println!("{}\tran\t0\tvacuous: no shape on any layer it reads", r.name)
+            }
             None if !w.is_empty() => println!("{}\tran\t{}\twaived {}", r.name, r.markers.len(), w.len()),
             None => println!("{}\tran\t{}", r.name, r.markers.len()),
             Some(why) => {
