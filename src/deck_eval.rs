@@ -2696,22 +2696,16 @@ impl Ctx<'_> {
             }
             // EXPAND EDGE E [INSIDE BY i] [OUTSIDE BY o] [EXTEND BY x]: each edge made a rectangle reaching i into
             // the shape it bounds and o out of it, lengthened by x at both ends; the union is a polygon layer.
-            // CORNER FILL (the corner squares between neighbouring edges) is not run.
+            // CORNER FILL: at each point where two perpendicular edges of the layer meet, the square in the quadrant
+            // facing neither edge, as deep as the expansion on that side: o x o at a convex corner (outside both),
+            // i x i at a concave one (inside both). This is the reference flow's checker joining the expanded edges at
+            // their corners (KLayout `extended(..., joined)`: a box gains 4 o^2, an L 5 o^2 outside and 1 i^2 inside).
             "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
             | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
             | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n"
             | "EXPAND EDGE L OUTSIDE BY n CORNER FILL" | "EXPAND EDGE L INSIDE BY n CORNER FILL"
             | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n CORNER FILL" => {
                 let e = self.edges(ops[0])?;
-                // CORNER FILL fills the corner between two edges that meet; with no two edges meeting it adds
-                // nothing, the only case run (the shape of the fill is not settled)
-                if form.ends_with("CORNER FILL") {
-                    let mut ends: Vec<(i32, i32)> = e.iter().flat_map(|x| [x.a, x.b]).collect();
-                    ends.sort_unstable();
-                    if ends.windows(2).any(|w| w[0] == w[1]) {
-                        return Err(format!("form not run: {form} with edges that meet (the corner fill's shape is not settled)"));
-                    }
-                }
                 let words: Vec<&str> = form.split(' ').collect();
                 let mut k = 0;
                 let (mut inside, mut outside, mut extend) = (0i64, 0i64, 0i64);
@@ -2743,6 +2737,10 @@ impl Ctx<'_> {
                         (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
                     })
                     .collect();
+                let mut rects = rects;
+                if form.ends_with("CORNER FILL") {
+                    rects.extend(corner_fill(&e, i, o).map_err(|why| format!("form not run: {form} {why}"))?);
+                }
                 poly(Merged::from_tiles(&boolean::boolean(&rects, &[], Op::Or)))
             }
             // ENCLOSE RECTANGLE A w l: the polygons of A that hold a w x l rectangle. Held orthogonally (either way
@@ -4992,6 +4990,55 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// The edges ending at one point: each with its direction away from the point.
+type EndsAt<'a> = HashMap<(i32, i32), Vec<(i32, i32, &'a Edge)>>;
+
+/// The corner squares of `EXPAND EDGE ... CORNER FILL` (see its arm): at each point where exactly two edges meet at a
+/// right angle, the square in the quadrant facing neither edge, `o` deep where that quadrant is outside both edges,
+/// `i` where inside both. Collinear meetings add nothing. Three or more ends at a point, overlapping edges, or a
+/// quadrant outside one edge and inside the other (two shapes touching at a corner) have no settled fill: `Err`.
+fn corner_fill(e: &[Edge], i: i32, o: i32) -> Result<Vec<Rect>, String> {
+    let mut at: EndsAt = HashMap::new();
+    for x in e {
+        let d = ((x.b.0 - x.a.0).signum(), (x.b.1 - x.a.1).signum());
+        at.entry(x.a).or_default().push((d.0, d.1, x));
+        at.entry(x.b).or_default().push((-d.0, -d.1, x));
+    }
+    let mut out = Vec::new();
+    for (p, v) in at {
+        match v.as_slice() {
+            [_] => {}
+            [(ax, ay, ea), (bx, by, eb)] => {
+                if (*ax, *ay) == (-*bx, -*by) {
+                    continue;
+                }
+                if (*ax, *ay) == (*bx, *by) {
+                    return Err("with overlapping edges (no settled corner fill)".into());
+                }
+                // the quadrant facing neither edge
+                let q = (-(ax + bx), -(ay + by));
+                // inside or outside of each edge: its outward normal against the quadrant's side of it
+                let side = |ed: &Edge| {
+                    let (ox, oy) = crate::drc::outward_edge(ed);
+                    if ed.axis() == Axis::Horizontal { oy.signum() == i64::from(q.1) } else { ox.signum() == i64::from(q.0) }
+                };
+                let (sa, sb) = (side(ea), side(eb));
+                if sa != sb {
+                    return Err("with a corner outside one edge and inside the other (no settled corner fill)".into());
+                }
+                let s = if sa { o } else { i };
+                if s > 0 {
+                    let (x0, x1) = if q.0 > 0 { (p.0, p.0 + s) } else { (p.0 - s, p.0) };
+                    let (y0, y1) = if q.1 > 0 { (p.1, p.1 + s) } else { (p.1 - s, p.1) };
+                    out.push(Rect { x0, y0, x1, y1 });
+                }
+            }
+            _ => return Err("with three or more edge ends at one point (no settled corner fill)".into()),
+        }
+    }
+    Ok(out)
 }
 
 /// A distance range (each end inclusive or not) and the least shared projection.
@@ -7245,6 +7292,22 @@ mod tests {
         assert_eq!(got, ["R1", "R4"]);
     }
 
+    /// Rule (the reference flow's checker, KLayout `extended(b, e, o, i, joined = true)`, measured on these shapes):
+    /// CORNER FILL adds at each right-angle meeting the square facing neither edge. A 100 x 100 box gains 4 x 10^2
+    /// outside and nothing inside; an L (100 x 100 less a 60 x 60 corner) gains 5 x 10^2 outside and 1 x 10^2 inside.
+    /// Areas: box o 10 -> 4400, i 10 -> 3600, both -> 8000; L o -> 4400, i -> 3600, both -> 8000 (KLayout's figures).
+    #[test]
+    fn corner_fill_matches_the_klayout_joined_expansion() {
+        let l_shape = vec![(0, 0), (100, 0), (100, 40), (40, 40), (40, 100), (0, 100)];
+        for (shape, want) in [(rect(0, 0, 100, 100), [4400, 3600, 8000]), (l_shape, [4400, 3600, 8000])] {
+            for (k, form) in ["OUTSIDE BY 0.01", "INSIDE BY 0.01", "INSIDE BY 0.01 OUTSIDE BY 0.01"].iter().enumerate() {
+                let deck = format!("LAYER A 1\nX = EXPAND EDGE A {form} CORNER FILL\nR1 {{ AREA X == {} }}\n", want[k] as f64 / 1e6);
+                let got = go(&deck, &[((1, 0), shape.clone())]);
+                assert_eq!((&got[0].1, got[0].2), (&None, 1), "{form} on {:?}: {:?}", shape.len(), got[0]);
+            }
+        }
+    }
+
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
     /// refused at the same level (a keyword read as a layer of its name), the first reason is the one reported. A
     /// rule-local layer `centers` and an EXTENTS square off the grid: the reason names the grid, not `EXTENTS L L n`.
@@ -9362,7 +9425,8 @@ mod tests {
     }
 
     /// Rule: CMACRO runs the macro's body with its parameters replaced by the arguments; CORNER FILL adds
-    /// nothing where no two expanded edges meet, and is not run where they do. Invented macro.
+    /// nothing where no two expanded edges meet, and fills the corners where they do (one ring around A). Invented
+    /// macro.
     #[test]
     fn cmacro_and_corner_fill() {
         let deck = "LAYER A 1\nLAYER B 2\nDMACRO M_W LAY_X LAY_Y D_V {\n E1 = LAY_X INSIDE EDGE LAY_Y\n F1 = EXPAND EDGE E1 OUTSIDE BY D_V CORNER FILL\n F1 NOT LAY_Y\n}\n\
@@ -9371,7 +9435,7 @@ mod tests {
         let shapes = vec![((1, 0), rect(100, 0, 200, 300)), ((2, 0), rect(0, 100, 300, 200))];
         let r = go(deck, &shapes);
         assert_eq!(r[0], ("R1".into(), None, 0), "{r:?}");
-        assert!(r[1].1.as_deref().is_some_and(|w| w.contains("meet")), "{r:?}");
+        assert_eq!(r[1], ("R2".into(), None, 1), "{r:?}");
     }
 
     /// Rule: DENSITY keeps the windows whose share of L meets the constraint. A 1 x 1 layout (a box on B), L
