@@ -1817,6 +1817,38 @@ impl Ctx<'_> {
     /// `EXT|INT a [b] cmp n [cmp n] OPPOSITE [PROJ >= p]`, where an operand in brackets makes the output the
     /// measured parts of its edges (an edge layer) and no bracket makes it the measured pairs. OPPOSITE: only
     /// edges that project onto each other, measured square across.
+    /// `EXT|INT ... == d REGION`, the Euclidean metric (no OPPOSITE). A parallel pair facing over a run is at d over
+    /// that run alone (its ends, past the run, lie farther), so its region is the OPPOSITE one; a corner pair or a
+    /// pair of edges not parallel at exactly d has no settled region. So: when no such pair lies near d (any-angle
+    /// measurement, Euclidean, within a unit of d), this is the OPPOSITE form; otherwise it is not run.
+    fn exact_euclidean_region(&mut self, its: &[Item]) -> Result<Value, String> {
+        let (head, _) = check_head(its).ok_or("form not run: no comparison")?;
+        let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_))).collect();
+        let k = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found a comparison");
+        let d = its.get(k + 1).and_then(|x| self.num(x)).map(|n| self.um(n)).ok_or_else(|| format!("form not run: {head} REGION limit"))?;
+        if ops.iter().any(|o| matches!(o, Item::Bracket(_))) || d <= 0 {
+            return Err(format!("form not run: {head} REGION"));
+        }
+        let mut operands = Vec::new();
+        for o in &ops {
+            operands.push(match self.value(o)? {
+                Value::Edges(e) | Value::AngledEdges(e) => AnyOperand::Edges(e.iter().map(|x| (x.a, x.b)).collect()),
+                v => AnyOperand::Polys(as_polygons(v)?),
+            });
+        }
+        let kind = if head.starts_with("INT") { any_measure::Kind::Int } else { any_measure::Kind::Ext };
+        let spec = any_measure::Spec { kind, d, incl: true, abut: None, singular: false, opposite: false, proj: 0 };
+        let found = any_measure::measure_ops(&spec, operands[0].view(), operands.get(1).map(AnyOperand::view))?;
+        if found.iter().any(|f| !f.touch && !f.parallel && f.value >= d - 1) {
+            return Err(format!(
+                "form not run: {head} REGION with a corner or non-parallel pair at the limit (its Euclidean region is not settled)"
+            ));
+        }
+        let mut again = its.to_vec();
+        again.push(Item::Words(vec!["OPPOSITE".into()]));
+        self.opposite(&again)
+    }
+
     fn opposite(&mut self, its: &[Item]) -> Result<Value, String> {
         let (head, opts) = check_head(its).ok_or("form not run: no comparison")?;
         let internal = head.starts_with("INT");
@@ -3050,6 +3082,12 @@ impl Ctx<'_> {
                     let r = if inside { sh == ar } else { sh == 0 };
                     r != neg
                 }))
+            }
+            _ if check_head(its).is_some_and(|(h, o)| {
+                (h.starts_with("EXT ") || h.starts_with("INT ")) && h.ends_with(" == n") && o == ["REGION"]
+            }) && measurement(its).is_some() =>
+            {
+                self.exact_euclidean_region(its)
             }
             _ if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "OPPOSITE")))
                 // an operand not recognised as a layer (its name in other capitals) must not leave a check of one layer
@@ -7116,6 +7154,27 @@ mod tests {
         }
         assert_eq!((&got[4].1, got[4].2), (&None, 0));
         assert_eq!((&got[5].1, got[5].2), (&None, 1), "the 90 x 4 kept, the 40 x 4 too short");
+    }
+
+    /// Rule (Euclidean `== d REGION`): a parallel pair facing over a run is at d over that run alone, so the region
+    /// is the OPPOSITE one; a corner pair at exactly d has no settled region and is not run. Horizontal edges of two
+    /// boxes 100 apart, facing over 40 (offset 60), under `INT E == 0.1 REGION` on the edges of the union hole: the
+    /// region is the 40 x 100 run. Two boxes whose horizontal edges are 60 apart vertically and 80 along (a corner
+    /// pair at exactly 100) are not run.
+    #[test]
+    fn exact_euclidean_region_is_the_opposite_region_or_not_run() {
+        let deck = "LAYER A 1\nLAYER B 2\nEA = ANGLE A == 0\nEB = ANGLE B == 0\nR1 { EXT EA == 0.1 REGION }\nR2 { EXT EB == 0.1 REGION }\n\
+                    R3 { EXT EA == 0.1 OPPOSITE REGION }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 50)),
+            ((1, 0), rect(60, 150, 160, 200)),
+            ((2, 0), rect(0, 0, 100, 50)),
+            ((2, 0), rect(180, 110, 280, 160)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!((&got[0].1, got[0].2), (&None, 1), "{:?}", got[0]);
+        assert_eq!(got[0].2, got[2].2);
+        assert!(got[1].1.as_deref().is_some_and(|w| w.contains("corner or non-parallel")), "{:?}", got[1]);
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
