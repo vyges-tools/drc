@@ -1713,9 +1713,9 @@ impl Ctx<'_> {
     /// is on every level of a nested expression's stack.
     #[inline(never)]
     fn size_truncate(&mut self, form: &str, op: &Item, nums: &[f64]) -> Result<Value, String> {
-        if nums[1] <= 0.0 {
-            return Err(format!("form not run: {form} with a truncation not over 0"));
-        }
+        // a truncation of 0 is a value decks write (with a size of 0 too); on orthogonal shapes no value changes
+        // the result. A negative one is another form (`TRUNCATE - n`), not run by name
+        debug_assert!(nums[1] >= 0.0);
         if self.angled_operands(&[op])?.is_some() {
             return Err(format!("form not run: {form} on angled shapes (the truncation of an acute corner is not ported)"));
         }
@@ -7028,7 +7028,8 @@ mod tests {
             let t = f.replacen("BY 0.02", "BY 0.02 TRUNCATE 0.02", 1);
             deck += &format!("X{k} {{ (SIZE A {t}) XOR (SIZE A {f}) }}\nN{k} {{ AREA (SIZE A {t}) > 0 }}\n");
         }
-        deck += "R { SIZE T BY 0.01 TRUNCATE 0.01 }\nZ { SIZE A BY 0.02 TRUNCATE 0 }\n";
+        deck += "R { SIZE T BY 0.01 TRUNCATE 0.01 }\nZ { (SIZE A BY 0.02 TRUNCATE 0) XOR (SIZE A BY 0.02) }\n\
+                 Z0 { (SIZE A BY 0 TRUNCATE 0) XOR A }\nNEG { SIZE A BY 0.02 TRUNCATE -0.01 }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 1000, 100)),
             ((1, 0), rect(400, 100, 430, 160)),
@@ -7040,7 +7041,8 @@ mod tests {
         // over: one merged shape; under-over: the tab goes, two bars; over-under: the gap fills, one shape
         assert_eq!(st[..6], [("X0", Some(0)), ("N0", Some(1)), ("X1", Some(0)), ("N1", Some(2)), ("X2", Some(0)), ("N2", Some(1))]);
         assert!(got[6].1.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", got[6]);
-        assert!(got[7].1.is_some());
+        assert_eq!((&got[7].1, got[7].2, &got[8].1, got[8].2), (&None, 0, &None, 0), "a truncation of 0 runs, and changes nothing");
+        assert!(got[9].1.is_some(), "a negative truncation is not run: {:?}", got[9]);
     }
 
     /// Rule: `PROJ >= p` without OPPOSITE keeps the Euclidean distance and only filters the pairs by how far one
