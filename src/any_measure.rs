@@ -271,6 +271,29 @@ pub(crate) fn projecting(e1: (Pt, Pt), e2: (Pt, Pt)) -> bool {
     lo.max(0) < hi.min(l)
 }
 
+/// Parallel edges whose distance apart, rounded to a whole unit, is at least `d`.
+///
+/// Rule (the reference flow's checker, KLayout `euclidian_near_part_of_edge` and
+/// `projected_near_part_of_edge`): for parallel edges the test is `|e.distance(g.p1)| >= d`, where
+/// `Edge::distance` rounds the distance from the line to a whole unit, half up. Two parallel 45-degree
+/// edges 707 units apart vertically are 499.92 apart and measure as 500, so `< 500` does not hold for them;
+/// edges that are not parallel are measured exactly. Decided exactly: round(h) >= d is 2|orient| >=
+/// (2d - 1) |e1|, squared.
+fn parallel_rounded_at_least(e1: &Sided, e2: &Sided, d: i64) -> bool {
+    let d1 = (i128::from(e1.b.0) - i128::from(e1.a.0), i128::from(e1.b.1) - i128::from(e1.a.1));
+    let d2 = (i128::from(e2.b.0) - i128::from(e2.a.0), i128::from(e2.b.1) - i128::from(e2.a.1));
+    if d1.0 * d2.1 - d1.1 * d2.0 != 0 || d1 == (0, 0) || d <= 0 {
+        return false;
+    }
+    let o = seg::orient(e1.a, e1.b, e2.a).unsigned_abs();
+    let len2 = (d1.0 * d1.0 + d1.1 * d1.1) as u128;
+    let k = (2 * d - 1) as u128;
+    match (o.checked_mul(o).and_then(|x| x.checked_mul(4)), k.checked_mul(k).and_then(|x| x.checked_mul(len2))) {
+        (Some(l), Some(r)) => l >= r,
+        _ => ((o as f64) / (len2 as f64).sqrt() + 0.5).floor() >= d as f64,
+    }
+}
+
 /// Stage 3: one candidate pair.
 pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>, String> {
     let (n1, n2) = (normal(e1), normal(e2));
@@ -304,6 +327,9 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
             // each must have a part strictly on the measured side of the other (two collinear edges facing
             // apart have none: the line between them is not across the measured side)
             if !facing || !(strictly_on_side(e2, e1) && strictly_on_side(e1, e2)) {
+                return Ok(None);
+            }
+            if !spec.incl && parallel_rounded_at_least(e1, e2, spec.d) {
                 return Ok(None);
             }
             if spec.opposite {
@@ -536,6 +562,22 @@ mod tests {
 
     fn spec(kind: Kind, d: i64) -> Spec {
         Spec { kind, d, abut: Some(90.0), singular: true, opposite: false, incl: false, proj: 0 }
+    }
+
+    /// Rule (KLayout 0.30.4 on the box, both metrics): parallel 45-degree bars whose facing edges are `v`
+    /// apart vertically are v / sqrt(2) apart, rounded to a unit before the limit: v = 706 (499.2) is under
+    /// 500; v = 707 (499.92, measured 500) is not under 500 but under 501; v = 708 (500.6) under neither.
+    #[test]
+    fn parallel_distance_is_rounded_to_a_unit_before_the_limit() {
+        for (v, under500, under501) in [(706, 1, 1), (707, 0, 1), (708, 0, 0)] {
+            let a = poly(&[(0, 0), (3000, 3000), (3000, 2000), (1000, 0)]);
+            let b = poly(&[(0, v), (3000, 3000 + v), (2000, 3000 + v), (0, 1000 + v)]);
+            let ps = [a, b];
+            for opposite in [false, true] {
+                let n = |d| measure(&Spec { opposite, ..spec(Kind::Ext, d) }, &ps, None).unwrap().len();
+                assert_eq!((n(500), n(501)), (under500, under501), "v {v} opposite {opposite}");
+            }
+        }
     }
 
     /// Rule: two parallel 45-degree bars are measured across their gap exactly: gap 170 / sqrt(2) =

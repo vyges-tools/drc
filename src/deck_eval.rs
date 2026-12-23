@@ -10040,7 +10040,8 @@ mod tests {
     /// each other (outside OPPOSITE), and a vertex off the grid are not run by name. The four OPPOSITE bands
     /// around P meet at points only: four polygons. E45, the 45-degree edges of A, is an edge layer measured with
     /// the solid on the left of each edge, as the decks' `EXT (ANGLE M1 == 45) M1` and `INT (ANGLE M1 == 45)`:
-    /// each bar is 135 sqrt(2) = 190.9 wide, two bars give two width regions.
+    /// each bar is 135 sqrt(2) = 190.9 wide, measured 191 as the reference rounds a parallel pair (KLayout 0.30.4
+    /// width: none under 191, both under 192): two bars give two width regions under 0.192, none under 0.191.
     #[test]
     fn angled_ext_int_enc() {
         let deck = "LAYER A 1\nLAYER D 2\nLAYER T 3\nLAYER P 4\nLAYER Q 5\nLAYER X 6\nLAYER N 7\n\
@@ -10051,7 +10052,7 @@ mod tests {
                     R11 { ENC P Q < 0.036 ABUT < 90 SINGULAR REGION }\nR12 { ENC P Q < 0.036 ABUT < 90 OPPOSITE REGION }\n\
                     R13 { ENC X Q < 0.036 ABUT < 90 SINGULAR }\nR14 { EXT A < 0.121 ABUT < 90 CONNECTED REGION }\nR15 { EXT A < 0.121 }\n\
                     E45 = ANGLE A == 45\nR16 { (EXT E45 A < 0.121 REGION) NOT INSIDE N }\nR17 { EXT E45 A < 0.120 REGION }\n\
-                    R18 { INT E45 < 0.191 REGION }\nR19 { INT E45 < 0.190 REGION }\nR20 { ENC E45 D < 0.1 ABUT < 90 }\n";
+                    R18 { INT E45 < 0.192 REGION }\nR19 { INT E45 < 0.191 REGION }\nR20 { ENC E45 D < 0.1 ABUT < 90 }\n";
         let shapes = vec![
             ((1, 0), vec![(5000, 5000), (4865, 5135), (6865, 7135), (7000, 7000)]),
             ((1, 0), vec![(4780, 5220), (4645, 5355), (6645, 7355), (6780, 7220)]),
