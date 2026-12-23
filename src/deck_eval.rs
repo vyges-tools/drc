@@ -3643,18 +3643,19 @@ impl Ctx<'_> {
                 let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| (is_rectangle(ts) && size(ts) == (s, t)) == want))
             }
-            // RECTANGLE L c1 a BY c2 b with comparisons (not ==): the first constraint on the shorter side and the
-            // second on the longer, or the first across x and the second along y, or either orientation. The
-            // first and third agree when both are lower bounds or both upper bounds; any rectangle on which the
-            // readings differ is not run.
+            // RECTANGLE L c1 a BY c2 b with comparisons (one may be ==; both == is the arm above): the first
+            // constraint on the shorter side and the second on the longer, or the first across x and the second along
+            // y, or either orientation. The first and third agree when both are lower bounds or both upper bounds;
+            // any rectangle on which the readings differ is not run, so where they agree the reading does not matter.
             f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && f.contains(" BY ")
-                && !f.contains("==") && f.split(' ').filter(|w| ["<", "<=", ">", ">="].contains(w)).count() == 2
+                && f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).count() == 2
+                && f.split(' ').filter(|w| *w == "==").count() < 2
                 && nums.len() == 2 && !f.contains("ORTHOGONAL") && !f.contains("ASPECT") =>
             {
                 if self.angled_operands(&ops[..1])?.is_some() {
                     return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
                 }
-                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">="].contains(w)).collect();
+                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
                 let (c1, c2) = (cmps[0], cmps[1]);
                 let (l1, l2) = (self.um(nums[0]), self.um(nums[1]));
                 let a = self.poly(ops[0])?;
@@ -7074,6 +7075,30 @@ mod tests {
         let got = go(deck, &[((1, 0), rect(0, 0, 40, 100)), ((2, 0), rect(-10, 0, 0, 100)), ((2, 0), rect(40, 0, 50, 100))]);
         let st: Vec<(Option<String>, usize)> = got.into_iter().map(|g| (g.1, g.2)).collect();
         assert_eq!(st, [(None, 1), (None, 1), (None, 1), (None, 1), (None, 0)]);
+    }
+
+    /// Rule (the side readings, as for two comparisons): `RECTANGLE L >= a BY == b` with one exact side runs where
+    /// the three readings agree and is not run where they differ. Under `>= 0.03 BY == 0.1`, a 40 x 100 box (x by y)
+    /// meets every reading and a 40 x 30 box none: kept and left out. A 100 x 40 box meets short-then-long and either
+    /// orientation but not x-then-y: not run. Under `>= 0.05 BY == 0.004` a 4 x 90 box meets no short-then-long
+    /// reading at all (its short side is the exact one), so a layer holding one is not run; a layer holding none
+    /// runs (every reading keeps nothing).
+    #[test]
+    fn rectangle_with_one_exact_side_runs_where_the_readings_agree() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { RECTANGLE A >= 0.03 BY == 0.1 }\nR2 { NOT RECTANGLE A >= 0.03 BY == 0.1 }\n\
+                    R3 { RECTANGLE B >= 0.03 BY == 0.1 }\nR4 { RECTANGLE C >= 0.05 BY == 0.004 }\nR5 { RECTANGLE A >= 0.05 BY == 0.004 }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 40, 100)),
+            ((1, 0), rect(400, 0, 440, 30)),
+            ((2, 0), rect(0, 0, 100, 40)),
+            ((3, 0), rect(0, 0, 4, 90)),
+        ];
+        let got = go(deck, &shapes);
+        assert_eq!((&got[0].1, got[0].2, &got[1].1, got[1].2), (&None, 1, &None, 1));
+        for k in [2, 3] {
+            assert!(got[k].1.as_deref().is_some_and(|w| w.contains("readings differ")), "{:?}", got[k]);
+        }
+        assert_eq!((&got[4].1, got[4].2), (&None, 0));
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
