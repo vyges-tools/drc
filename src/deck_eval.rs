@@ -1835,6 +1835,31 @@ impl Ctx<'_> {
         let Some(&first) = ops.first() else {
             return Err(format!("form not run: {head} with no layer operand"));
         };
+        // angled shapes: the any-angle measurement, OPPOSITE, with PROJ decided on whole edges as the reference
+        // flow's checker decides it ([`any_measure::projects_at_least`]). Only the plain forms: one limit `< d` or
+        // `<= d`, EXT of one or two layers or INT of one, ABUT < 90 or not, no EXTENDED, MEASURE ALL, REGION or
+        // bracket. Any other form falls through to the orthogonal path, which does not run it on angled shapes.
+        let plain = !bracketed
+            && !extended
+            && !region
+            && !opts.iter().any(|o| o == "MEASURE" || o == "SYMMETRIC")
+            && range.lo.is_none()
+            && !(internal && ops.len() > 1);
+        let abut = opts.iter().any(|o| o == "ABUT < 90");
+        if let (true, Some((d, incl))) = (plain, range.hi) {
+            if let Some(vals) = self.angled_values(&ops)? {
+                let operands: Vec<AnyOperand> = vals
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Edges(e) | Value::AngledEdges(e) => Ok(AnyOperand::Edges(e.iter().map(|x| (x.a, x.b)).collect())),
+                        v => as_polygons(v).map(AnyOperand::Polys),
+                    })
+                    .collect::<Result<_, _>>()?;
+                let kind = if internal { any_measure::Kind::Int } else { any_measure::Kind::Ext };
+                let spec = any_measure::Spec { kind, d, incl, abut: abut.then_some(90.0), singular: false, opposite: true, proj };
+                return any_angle_check_between(&head, &spec, &operands, false, None, None, false);
+            }
+        }
         let mut ea = self.edges(first)?;
         let mut eb = if ops.len() > 1 { Some(self.edges(ops[1])?) } else { None };
         // EXT of two layers: an edge one layer has inside the other faces metal, not space (see [`open_parts`]).
@@ -3082,6 +3107,19 @@ impl Ctx<'_> {
                 // OPPOSITE: only pairs whose edges project onto each other, measured square across (a corner pair,
                 // a corner point-touch among them, is not opposite)
                 let opposite = have.iter().any(|h| h == "OPPOSITE");
+                // PROJ >= p (EXT and INT): the pairs one of whose WHOLE edges projects onto the other over at least p,
+                // the distance still measured as without it (Euclidean, or square across with OPPOSITE). This is the
+                // reference flow's checker on the open-PDK decks (KLayout `projection_limits`, its default metric);
+                // run by the any-angle measurement on every shape, orthogonal ones too
+                let mut proj = 0;
+                if let Some(k) = have.iter().position(|h| h.starts_with("PROJ >= ")) {
+                    let v: f64 = have[k]["PROJ >= ".len()..].parse().map_err(|_| format!("form not run: {head} PROJ value {}", have[k]))?;
+                    if enc || v <= 0.0 {
+                        return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
+                    }
+                    proj = self.um(v);
+                    have.remove(k);
+                }
                 let mut u = have.clone();
                 u.sort();
                 u.dedup();
@@ -3136,7 +3174,7 @@ impl Ctx<'_> {
                 let any_angled = angled_vals.is_some();
                 let vals = match angled_vals {
                     Some(v) => Some(v),
-                    None if edge_layer => Some(ops.iter().map(|o| self.value(o)).collect::<Result<Vec<Value>, String>>()?),
+                    None if edge_layer || proj > 0 => Some(ops.iter().map(|o| self.value(o)).collect::<Result<Vec<Value>, String>>()?),
                     None => None,
                 };
                 if let Some(vals) = vals {
@@ -3171,7 +3209,10 @@ impl Ctx<'_> {
                     if kind == any_measure::Kind::Enc && matches!(operands.get(1), Some(AnyOperand::Edges(_))) {
                         return not_here("with an outer edge layer");
                     }
-                    let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl };
+                    if proj > 0 && (conn_opt.is_some() || (kind == any_measure::Kind::Int && operands.len() == 2)) {
+                        return not_here("with PROJ and CONNECTED or two layers");
+                    }
+                    let spec = any_measure::Spec { kind, d, abut: (abut || abut_over_zero).then_some(abut_lim.unwrap_or(90.0)), singular, opposite, incl, proj };
                     // CONNECTED / NOT CONNECTED: the net of each operand polygon, from the connectivity
                     let conn = match conn_opt {
                         Some(same) => {
@@ -5369,80 +5410,243 @@ fn boxes_meet(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// A moved edge line: a point on it over a common denominator `(x, y) / l`, `l`, and the edge's direction.
-type MovedLine = ((i128, i128), i128, (i128, i128));
-
-/// SIZE BY `d` (negative: inward) on polygons holding angled edges: every edge moved square across by `d` and
-/// its neighbours' moved lines met, then the rings merged (interpretation: the reference sizes an edge square
-/// across; how it puts an off-grid result on the grid is not public). Exact or not run by name: an edge whose
-/// length is not a whole number of units moves to an irrational line (every 45-degree edge does), a corner under
-/// 90 degrees on the side it moves from has no settled treatment (extended or cut), a moved vertex off the grid,
-/// and a moved ring crossing itself (a part narrower than 2d) are each not run. Orthogonal polygons give the
-/// square-cornered result of the orthogonal SIZE.
+/// SIZE BY `d` (negative: inward) on polygons holding angled edges, as the reference flow's checker sizes them
+/// (KLayout `sized`, its default corner mode; KLayout runs the open-PDK decks). Rule, in its steps:
+/// 1. every edge moves square across by `d`, the shift rounded so a moved edge stays on the grid where it can:
+///    an orthogonal edge by `d` rounded, a 45-degree edge by `round(d / sqrt 2)` units on each axis, any other
+///    edge exactly;
+/// 2. at a corner that turns away from the moving side (convex for growing, reflex for shrinking) the two moved
+///    edges are met; a meeting point more than the shift beyond either moved edge (a bend over 90 degrees) is cut
+///    off there, two points; moved edges that cannot meet forward (a reflecting corner) are joined directly;
+/// 3. at a corner that turns toward the moving side the moved edges are joined through the old vertex (a loop
+///    the merge takes away), and collinear edges just move;
+/// 4. every new point is rounded to the grid (half away from zero), and the moved rings are merged, keeping
+///    what they wind round at least once.
+///
+/// The moved ring may cross itself, which the boolean here does not take, so the same region is built from
+/// simple pieces: per edge the quadrilateral between it and its moved copy (ending at the points step 2 or 3
+/// gave its two corners), per cut-off or directly joined corner the fan between the old vertex and its new
+/// points. Growing: the polygon with its pieces; shrinking: the polygon less them. A piece that turns over (two
+/// corners of one short edge past each other) is not run. Each polygon is sized on its own, then all merged.
 fn size_angled(ps: &[Polygon], d: i32) -> Result<Vec<Polygon>, String> {
     if d == 0 {
         return Ok(ps.to_vec());
     }
-    // within 2^24 units every product below fits 128 bits
-    if ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)).flatten().any(|q| q.0.abs() > 1 << 24 || q.1.abs() > 1 << 24) {
-        return Err("form not run: SIZE of angled shapes past 2^24 units (outside the exact range)".into());
-    }
-    let d = i128::from(d);
+    let grow = d > 0;
+    let mag = f64::from(d.unsigned_abs());
+    let round_pt = |x: f64, y: f64| -> Result<(i32, i32), String> {
+        let c = |v: f64| i32::try_from(v.round() as i64).map_err(|_| "form not run: SIZE out of range".to_string());
+        Ok((c(x)?, c(y)?))
+    };
     let mut out: Vec<Polygon> = Vec::new();
     for p in ps {
-        let mut rings: Vec<Vec<(i32, i32)>> = Vec::new();
+        let mut pieces: Vec<Polygon> = Vec::new();
         for r in std::iter::once(&p.hull).chain(&p.holes) {
             let pts = &r[..r.len() - 1];
             let n = pts.len();
-            // each edge's moved line: a point on it (x/den, y/den) and its direction; outward is the right side
-            let mut lines: Vec<MovedLine> = Vec::with_capacity(n);
+            if n < 3 {
+                continue;
+            }
+            // per edge i (pts[i] -> pts[i + 1]): unit direction and shift (the solid is on the left of every ring
+            // edge, so growing moves to the right, shrinking to the left)
+            let mut dir: Vec<(f64, f64)> = Vec::with_capacity(n);
+            let mut shift: Vec<(f64, f64)> = Vec::with_capacity(n);
             for i in 0..n {
                 let (a, b) = (pts[i], pts[(i + 1) % n]);
-                let (dx, dy) = (i128::from(b.0) - i128::from(a.0), i128::from(b.1) - i128::from(a.1));
-                let l2 = dx * dx + dy * dy;
-                let l = (l2 as f64).sqrt().round() as i128;
-                if l * l != l2 {
-                    return Err(format!(
-                        "form not run: SIZE of an angled edge ({}, {})-({}, {}): moved square across, it lands on an irrational line (off the grid)",
-                        a.0, a.1, b.0, b.1
-                    ));
-                }
-                // a + d (dy, -dx) / l, kept over the common denominator l
-                lines.push(((i128::from(a.0) * l + d * dy, i128::from(a.1) * l - d * dx), l, (dx, dy)));
+                let (dx, dy) = (f64::from(b.0) - f64::from(a.0), f64::from(b.1) - f64::from(a.1));
+                let len = dx.hypot(dy);
+                let e = (dx / len, dy / len);
+                let nrm = if grow { (e.1, -e.0) } else { (-e.1, e.0) };
+                let m = if dx == 0.0 || dy == 0.0 {
+                    mag.round()
+                } else if dx.abs() == dy.abs() {
+                    std::f64::consts::SQRT_2 * (mag * std::f64::consts::FRAC_1_SQRT_2).round()
+                } else {
+                    mag
+                };
+                dir.push(e);
+                shift.push((nrm.0 * m, nrm.1 * m));
             }
-            let mut ring: Vec<(i32, i32)> = Vec::with_capacity(n + 1);
+            let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+            // the points each vertex j gives (between edge j - 1 and edge j), and whether they close a fan
+            let mut at: Vec<(Vec<(i32, i32)>, bool)> = Vec::with_capacity(n);
+            for j in 0..n {
+                let k = (j + n - 1) % n;
+                let (ed, nd, eed, nnd) = (dir[k], shift[k], dir[j], shift[j]);
+                let v = (f64::from(pts[j].0), f64::from(pts[j].1));
+                let next_len = {
+                    let b = pts[(j + 1) % n];
+                    (f64::from(b.0) - v.0).hypot(f64::from(b.1) - v.1)
+                };
+                // the turn, with the reference's slack: under one unit of sideways move over the next edge (at least
+                // 100 units long) is no turn
+                let t = cross(ed, eed) * if grow { 1.0 } else { -1.0 } * next_len.max(100.0);
+                let away = if t <= -1.0 - 1e-10 { -1 } else if t < 1.0 + 1e-10 { 0 } else { 1 };
+                let s = (nd.0 * nnd.0 + nd.1 * nnd.1) * next_len.max(100.0);
+                let p1 = (v.0 + nd.0, v.1 + nd.1);
+                let p2 = (v.0 + nnd.0, v.1 + nnd.1);
+                if away <= 0 {
+                    if away == 0 && s >= 1.0 + 1e-10 {
+                        at.push((vec![round_pt(p1.0, p1.1)?], false));
+                    } else {
+                        at.push((vec![round_pt(p1.0, p1.1)?, pts[j], round_pt(p2.0, p2.1)?], false));
+                    }
+                    continue;
+                }
+                let (l1max, l2max) = (nd.0.hypot(nd.1), nnd.0.hypot(nnd.1));
+                let dv = cross(ed, eed);
+                let l1 = cross((nnd.0 - nd.0, nnd.1 - nd.1), eed) / dv;
+                let l2 = cross((nd.0 - nnd.0, nd.1 - nnd.1), ed) / dv;
+                if (l1 < -1e-10) != (l2 < -1e-10) {
+                    at.push((vec![round_pt(p1.0, p1.1)?, round_pt(p2.0, p2.1)?], true));
+                } else if l1 < l1max + 1e-10 && l2 < l2max + 1e-10 {
+                    at.push((vec![round_pt(p1.0 + ed.0 * l1, p1.1 + ed.1 * l1)?], false));
+                } else {
+                    let (u1, u2) = (l1.min(l1max), l2.min(l2max));
+                    at.push((vec![round_pt(p1.0 + ed.0 * u1, p1.1 + ed.1 * u1)?, round_pt(p2.0 - eed.0 * u2, p2.1 - eed.1 * u2)?], true));
+                }
+            }
+            let mut add = |ring: Vec<(i32, i32)>| {
+                let mut ring = ring;
+                ring.dedup();
+                while ring.len() > 1 && ring.first() == ring.last() {
+                    ring.pop();
+                }
+                if ring.len() < 3 {
+                    return;
+                }
+                ring.push(ring[0]);
+                let a2: i64 = ring.windows(2).map(|w| i64::from(w[0].0) * i64::from(w[1].1) - i64::from(w[1].0) * i64::from(w[0].1)).sum();
+                if a2 == 0 {
+                    return;
+                }
+                if a2 < 0 {
+                    ring.reverse();
+                }
+                pieces.push(Polygon { hull: ring, holes: Vec::new() });
+            };
             for i in 0..n {
-                let (p0, l0, u) = lines[(i + n - 1) % n];
-                let (p1, l1, v) = lines[i];
-                // the corner's turn: an inside angle under 90 degrees on the moving side has no settled treatment
-                let cross = u.0 * v.1 - u.1 * v.0;
-                let dot = u.0 * v.0 + u.1 * v.1;
-                if dot < 0 && ((d > 0 && cross > 0) || (d < 0 && cross < 0)) {
-                    return Err(format!("form not run: SIZE at a corner under 90 degrees at ({}, {}) (corner treatment not settled)", pts[i].0, pts[i].1));
+                let j = (i + 1) % n;
+                let last = *at[i].0.last().expect("a vertex gives a point");
+                let first = at[j].0[0];
+                add(vec![pts[i], pts[j], first, last]);
+                if at[i].1 {
+                    let mut fan = vec![pts[i]];
+                    fan.extend(&at[i].0);
+                    add(fan);
                 }
-                // meet: p0/l0 + s u = p1/l1 + t v; s = cross(p1/l1 - p0/l0, v) / cross(u, v)
-                let (wx, wy) = (p1.0 * l0 - p0.0 * l1, p1.1 * l0 - p0.1 * l1); // over l0 l1
-                let sn = wx * v.1 - wy * v.0; // s = sn / (l0 l1 cross)
-                let den = l0 * l1 * cross;
-                let (xn, yn) = (p0.0 * l1 * cross + sn * u.0, p0.1 * l1 * cross + sn * u.1); // over l0 l1 cross
-                if den == 0 || xn % den != 0 || yn % den != 0 {
-                    return Err(format!("form not run: SIZE moves the vertex at ({}, {}) off the grid", pts[i].0, pts[i].1));
-                }
-                let (x, y) = (xn / den, yn / den);
-                ring.push((i32::try_from(x).map_err(|_| "form not run: SIZE out of range".to_string())?, i32::try_from(y).map_err(|_| "form not run: SIZE out of range".to_string())?));
             }
-            ring.push(ring[0]);
-            rings.push(ring);
         }
-        let hull = rings.remove(0);
-        // a ring that turned over (its signed area changed sign) is a part narrower than 2d: not settled here
-        let a2 = |r: &[(i32, i32)]| -> i128 { r.windows(2).map(|w| i128::from(w[0].0) * i128::from(w[1].1) - i128::from(w[1].0) * i128::from(w[0].1)).sum() };
-        if a2(&hull) <= 0 || rings.iter().any(|h| a2(h) >= 0) {
-            return Err("form not run: SIZE turns a ring over (a part narrower than twice the size)".into());
+        let turned = |e: crate::layout::boolean_any::Refusal| match e {
+            crate::layout::boolean_any::Refusal::SelfOverlap { .. } => "form not run: SIZE moves two corners of a short edge past each other".to_string(),
+            e => refused(e),
+        };
+        if let Some((q, (a, b))) = snapped_by_the_reference(&pieces, p) {
+            return Err(format!(
+                "form not run: SIZE: the edge ({}, {})-({}, {}) passes within half a unit of ({}, {}), where the reference's merge cuts it (snap rounding not ported)",
+                a.0, a.1, b.0, b.1, q.0, q.1
+            ));
         }
-        out.push(Polygon { hull, holes: rings });
+        let swept = ba::boolean_polygons(&pieces, &[], Op::Or).map_err(turned)?;
+        let me = std::slice::from_ref(p);
+        out.extend(if grow { ba::boolean_polygons(me, &swept, Op::Or) } else { ba::boolean_polygons(me, &swept, Op::Not) }.map_err(refused)?);
     }
     ba::boolean_polygons(&out, &[], Op::Or).map_err(refused)
+}
+
+/// An edge, end to end.
+type SnapEdge = ((i32, i32), (i32, i32));
+
+/// The reference's merge (KLayout's edge processor) is a snap rounding: every grid point that is a vertex or a
+/// crossing of its input is a cut point of each edge passing "fuzzily" through it, which moves that edge onto it.
+/// The fuzzy test, for an edge that is not orthogonal: the point lies in the edge's closed bounding box, is not an
+/// end point, and is nearer the edge's line than half the reach of a unit pixel's diagonal across it (exactly
+/// half counts on a falling edge, on one side). The boolean here is exact, so wherever an angled edge passes
+/// fuzzily but not exactly through such a point the two results differ: returns that point and edge, from the
+/// pieces of one sized polygon and the polygon itself.
+fn snapped_by_the_reference(pieces: &[Polygon], p: &Polygon) -> Option<((i32, i32), SnapEdge)> {
+    let mut edges: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    for q in pieces.iter().chain(std::iter::once(p)) {
+        for r in std::iter::once(&q.hull).chain(&q.holes) {
+            edges.extend(r.windows(2).filter(|w| w[0] != w[1]).map(|w| (w[0], w[1])));
+        }
+    }
+    let angled = |e: &((i32, i32), (i32, i32))| e.0 .0 != e.1 .0 && e.0 .1 != e.1 .1;
+    if !edges.iter().any(angled) {
+        return None;
+    }
+    let bb = |e: &((i32, i32), (i32, i32))| (e.0 .0.min(e.1 .0), e.0 .1.min(e.1 .1), e.0 .0.max(e.1 .0), e.0 .1.max(e.1 .1));
+    // edges bucketed on a grid of cells over their boxes
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for e in &edges {
+        let b = bb(e);
+        (x0, y0, x1, y1) = (x0.min(b.0), y0.min(b.1), x1.max(b.2), y1.max(b.3));
+    }
+    let span = i64::from(x1) - i64::from(x0) + i64::from(y1) - i64::from(y0) + 2;
+    let cell = (span / (edges.len() as f64).sqrt().ceil() as i64).max(4);
+    let key = |x: i32, y: i32| ((i64::from(x) - i64::from(x0)) / cell, (i64::from(y) - i64::from(y0)) / cell);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        let b = bb(e);
+        let (k0, k1) = (key(b.0, b.1), key(b.2, b.3));
+        for cx in k0.0..=k1.0 {
+            for cy in k0.1..=k1.1 {
+                grid.entry((cx, cy)).or_default().push(i);
+            }
+        }
+    }
+    // the hot points: vertices, and crossings of two edges that fall on the grid
+    let mut hot: BTreeSet<(i32, i32)> = edges.iter().flat_map(|e| [e.0, e.1]).collect();
+    for ids in grid.values() {
+        for (n, &i) in ids.iter().enumerate() {
+            for &j in &ids[n + 1..] {
+                let ((p, p2), (q, q2)) = (edges[i], edges[j]);
+                let (r, sv) = ((i128::from(p2.0) - i128::from(p.0), i128::from(p2.1) - i128::from(p.1)), (i128::from(q2.0) - i128::from(q.0), i128::from(q2.1) - i128::from(q.1)));
+                let den = r.0 * sv.1 - r.1 * sv.0;
+                if den == 0 {
+                    continue;
+                }
+                let w = (i128::from(q.0) - i128::from(p.0), i128::from(q.1) - i128::from(p.1));
+                let (tn, un) = (w.0 * sv.1 - w.1 * sv.0, w.0 * r.1 - w.1 * r.0);
+                let inside = |n: i128| if den > 0 { 0 <= n && n <= den } else { den <= n && n <= 0 };
+                if !inside(tn) || !inside(un) {
+                    continue;
+                }
+                let (xn, yn) = (i128::from(p.0) * den + r.0 * tn, i128::from(p.1) * den + r.1 * tn);
+                if xn % den == 0 && yn % den == 0 {
+                    if let (Ok(x), Ok(y)) = (i32::try_from(xn / den), i32::try_from(yn / den)) {
+                        hot.insert((x, y));
+                    }
+                }
+            }
+        }
+    }
+    for &q in &hot {
+        let Some(ids) = grid.get(&key(q.0, q.1)) else { continue };
+        for &i in ids {
+            let e = edges[i];
+            if !angled(&e) || q == e.0 || q == e.1 {
+                continue;
+            }
+            let b = bb(&e);
+            if q.0 < b.0 || q.0 > b.2 || q.1 < b.1 || q.1 > b.3 {
+                continue;
+            }
+            let d = (i64::from(e.1 .0) - i64::from(e.0 .0), i64::from(e.1 .1) - i64::from(e.0 .1));
+            let falling = (d.0 < 0) != (d.1 < 0);
+            let o = if falling { (1i64, 1i64) } else { (-1, 1) };
+            let a1 = 2 * ((i64::from(q.0) - i64::from(e.0 .0)) * d.1 - (i64::from(q.1) - i64::from(e.0 .1)) * d.0);
+            let a2 = o.0 * d.1 - o.1 * d.0;
+            if a1 == 0 {
+                continue;
+            }
+            let with_equal = falling && ((a1 < 0) != (a2 < 0));
+            if a1.abs() < a2.abs() || (a1.abs() == a2.abs() && with_equal) {
+                return Some((q, e));
+            }
+        }
+    }
+    None
 }
 
 /// Where an integer point lies against a polygon (holes taken out), exactly: inside `Some(true)`, outside
@@ -6737,6 +6941,33 @@ mod tests {
             drawn.entry(*k).or_default().push(p.clone());
         }
         run(&st, &drawn, &Texts::new(), 1000.0, &[]).0.into_iter().map(|r| (r.name, r.not_run, r.markers.len())).collect()
+    }
+
+    /// Rule: `PROJ >= p` without OPPOSITE keeps the Euclidean distance and only filters the pairs by how far one
+    /// WHOLE edge projects onto the other, as the reference flow's checker does (KLayout `separation` with
+    /// `projection_limits`; every count below is KLayout 0.30.4's on the same shapes). A triangle whose 45-degree
+    /// edge ends at (2000, 0) and a box whose corner (2000, 300) is 212 from that edge's line, inside its span: under
+    /// 240 Euclidean, the box's left edge pairs (it projects 1980 onto the slanted edge) and its bottom edge too,
+    /// but the bottom edge projects only 212, so `PROJ >= 1.001` keeps one pair. Square across (OPPOSITE) neither
+    /// pairs: no part of the slanted edge lies within 240 square across the left edge. A limit of 2.5 keeps none.
+    /// On orthogonal boxes 200 apart the filter is the shared run: 900 under 1.0, 1100 over it.
+    #[test]
+    fn proj_filters_euclidean_pairs_by_whole_edge_projection() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { EXT A B < 0.24 PROJ >= 1.001 }\n\
+                    R2 { EXT A B < 0.24 OPPOSITE PROJ >= 1.001 }\nR3 { EXT A B < 0.24 PROJ >= 2.5 }\nR4 { EXT A B < 0.24 }\n\
+                    R5 { EXT C D < 0.24 PROJ >= 1.0 }\nR6 { EXT A B < 0.24 ABUT < 90 OPPOSITE PROJ >= 1.001 }\n";
+        let at = |run: i32| {
+            let shapes = vec![
+                ((1, 0), vec![(0, 0), (2000, 0), (0, 2000)]),
+                ((2, 0), rect(2000, 300, 3750, 3100)),
+                ((3, 0), rect(10000, 0, 11000, 2000)),
+                ((4, 0), rect(11200, 2000 - run, 12000, 5000 - run)),
+            ];
+            go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect::<Vec<_>>()
+        };
+        // R6: ABUT < 90 with OPPOSITE runs on the angled layer too (it was refused), and agrees with R2
+        assert_eq!(at(900), [(None, 1), (None, 0), (None, 0), (None, 2), (None, 0), (None, 0)]);
+        assert_eq!(at(1100)[4], (None, 1));
     }
 
     /// Rule: wide-metal spacing ("space of Metal(n) lines at least one of which is wider than 0.39 um, over a
@@ -9895,28 +10126,108 @@ mod tests {
         assert!(why("R13").contains("at a point only"), "{got:?}");
     }
 
-    /// Rule (interpretation): SIZE moves every edge square across. On a pentagon whose slanted edge is (-40, 30)
-    /// (length 50) growing by 30 moves that edge by (18, 24) and every corner lands on the grid: the result is the
-    /// pentagon B exactly. A 45-degree edge moves to an irrational line, and a corner under 90 degrees has no
-    /// settled treatment: each is not run by name.
+    /// Rule: SIZE on angled shapes as the reference flow's checker (KLayout `sized`) gives it, each result below
+    /// taken from KLayout 0.30.4 on the same shape. A pentagon whose slanted edge is (-40, 30), length 50, grown by
+    /// 30: every corner lands on the grid, the pentagon B. A diamond (45-degree edges) grown by 10: each edge moves
+    /// round(10 / sqrt 2) = 7 units on each axis, so (1100, -14) (1214, 100) (1100, 214) (986, 100). A triangle
+    /// with a 37-degree corner grown by 10: the corner is cut off 10 beyond each moved edge, (1990, -10)
+    /// (1986, 2) (2042, 44) (2050, 40) (2050, -10). Not run, by name, until the reference's snap-rounding merge is
+    /// ported: the pentagon, 60 tall, under-over by 30 (KLayout: nothing left), whose shrink pieces cross between
+    /// grid points; and a chamfered box shrunk by 6, where KLayout's merge snaps the moved chamfer onto the corner
+    /// (53, 27) beside it and squares the corner.
     #[test]
     fn angled_size() {
-        let deck = "LAYER A 1\nLAYER B 2\nLAYER D 3\nLAYER T 4\nR1 { (SIZE A BY 0.03) XOR B }\nR2 { SIZE A BY 0.03 }\n\
-                    R3 { SIZE D BY 0.01 }\nR4 { SIZE T BY 0.01 }\nR5 { SIZE A BY 0.03 UNDEROVER }\n";
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER D 3\nLAYER T 4\nLAYER E 5\nLAYER F 6\nLAYER C 7\n\
+                    R1 { (SIZE A BY 0.03) XOR B }\nR2 { SIZE A BY 0.03 }\nR3 { (SIZE D BY 0.01) XOR E }\n\
+                    R4 { (SIZE T BY 0.01) XOR F }\nR5 { SIZE A BY 0.03 UNDEROVER }\nR6 { SIZE C BY -0.006 }\n";
         let shapes = vec![
             ((1, 0), vec![(0, 0), (80, 0), (80, 30), (40, 60), (0, 60)]),
             ((2, 0), vec![(-30, -30), (110, -30), (110, 45), (50, 90), (-30, 90)]),
             ((3, 0), vec![(1100, 0), (1200, 100), (1100, 200), (1000, 100)]),
+            ((5, 0), vec![(1100, -14), (1214, 100), (1100, 214), (986, 100)]),
             ((4, 0), vec![(2000, 0), (2040, 0), (2040, 30)]),
+            ((6, 0), vec![(1990, -10), (2050, -10), (2050, 40), (2042, 44), (1986, 2)]),
+            ((7, 0), vec![(52, 21), (67, 21), (67, 39), (47, 39), (47, 26)]),
         ];
         let got = go(deck, &shapes);
-        let why = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.1.clone()).unwrap_or_default();
-        assert_eq!((&got[0].1, got[0].2), (&None, 0), "{got:?}");
-        assert_eq!((&got[1].1, got[1].2), (&None, 1), "{got:?}");
-        assert!(why("R3").contains("irrational line"), "{got:?}");
-        assert!(why("R4").contains("corner under 90 degrees"), "{got:?}");
-        // shrinking the pentagon by 30 turns it over (60 tall): not run by name
-        assert!(why("R5").contains("turns a ring over") || why("R5").contains("off the grid"), "{got:?}");
+        let c: Vec<(Option<String>, usize)> = got.iter().map(|g| (g.1.clone(), g.2)).collect();
+        assert_eq!(c[..4], [(None, 0), (None, 1), (None, 0), (None, 0)], "{got:?}");
+        assert!(c[4].0.as_deref().is_some_and(|w| w.contains("off-grid intersection")), "{got:?}");
+        assert!(c[5].0.as_deref().is_some_and(|w| w.contains("snap rounding") && w.contains("(53, 27)")), "{got:?}");
+    }
+
+    /// Oracle (KLayout, not run by default): SIZE on angled shapes against the reference flow's checker. The cases
+    /// come from `tests/data/size_oracle_klayout.py` (KLayout `Region.sized`, default corner mode, on random merged shapes with
+    /// 45-degree chamfers, diamonds and other slants); each must give the same region, XOR empty. Run with
+    /// `SIZE_ORACLE=cases.txt cargo test -- --ignored size_matches_the_klayout_oracle --nocapture`.
+    #[test]
+    #[ignore]
+    fn size_matches_the_klayout_oracle() {
+        let path = std::env::var("SIZE_ORACLE").expect("SIZE_ORACLE names a cases file");
+        let text = std::fs::read_to_string(path).unwrap();
+        let ring = |l: &str| -> Vec<(i32, i32)> {
+            let v: Vec<i32> = l.split_whitespace().skip(1).map(|t| t.parse().unwrap()).collect();
+            let mut r: Vec<(i32, i32)> = v.chunks(2).map(|c| (c[0], c[1])).collect();
+            r.push(r[0]);
+            r
+        };
+        // KLayout writes hulls clockwise, holes counter-clockwise; ours run the other way round. Each hole goes with
+        // the hull around it (the hull its first point lies inside).
+        let polys = |hulls: &[Vec<(i32, i32)>], holes: &[Vec<(i32, i32)>]| -> Vec<Polygon> {
+            let mut ps: Vec<Polygon> = hulls.iter().map(|h| Polygon { hull: h.iter().rev().copied().collect(), holes: Vec::new() }).collect();
+            for h in holes {
+                let k = ps.iter().position(|p| point_in_polygon(p, h[0]) == Some(true)).expect("a hole lies in a hull");
+                ps[k].holes.push(h.iter().rev().copied().collect());
+            }
+            ps
+        };
+        let (mut same, mut differ, mut not_run, mut cases) = (0, 0, 0, 0);
+        let mut first_bad: Vec<String> = Vec::new();
+        for block in text.split("case ").skip(1) {
+            let mut lines = block.lines();
+            let head: Vec<i64> = lines.next().unwrap().split_whitespace().map(|t| t.parse().unwrap()).collect();
+            let (id, d) = (head[0], head[1] as i32);
+            let (mut ih, mut io, mut oh, mut oo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for l in lines {
+                match l.split_whitespace().next() {
+                    Some("in") => ih.push(ring(l)),
+                    Some("inhole") => io.push(ring(l)),
+                    Some("out") => oh.push(ring(l)),
+                    Some("outhole") => oo.push(ring(l)),
+                    _ => {}
+                }
+            }
+            cases += 1;
+            let input = polys(&ih, &io);
+            let want = polys(&oh, &oo);
+            match size_angled(&input, d) {
+                Err(e) => {
+                    not_run += 1;
+                    if std::env::var("SIZE_ORACLE_SHOW_NOT_RUN").is_ok() && first_bad.len() < 12 {
+                        first_bad.push(format!("case {id} d {d}: not run: {e}"));
+                    }
+                }
+                Ok(got) => match ba::boolean_polygons(&got, &want, Op::Xor) {
+                    Ok(x) if x.is_empty() => same += 1,
+                    // KLayout's output crossing itself between grid points: compare the point sets instead
+                    Err(crate::layout::boolean_any::Refusal::OffGrid { .. }) if {
+                        let key = |ps: &[Polygon]| -> std::collections::BTreeSet<(i32, i32)> { ps.iter().flat_map(|p| p.hull.iter().chain(p.holes.iter().flatten()).copied()).collect() };
+                        key(&got) == key(&want)
+                    } => same += 1,
+                    x => {
+                        differ += 1;
+                        if first_bad.len() < 12 {
+                            first_bad.push(format!("case {id} d {d}: xor {x:?}\n  ours {got:?}\n  klayout {want:?}"));
+                        }
+                    }
+                },
+            }
+        }
+        eprintln!("SIZE oracle: {cases} cases, {same} same, {differ} differ, {not_run} not run");
+        for b in &first_bad {
+            eprintln!("{b}");
+        }
+        assert_eq!(differ, 0, "{first_bad:#?}");
     }
 
     /// Rule: an angled polygon's area is compared exactly, half units included: the triangle (0,0) (1,0) (0,1)

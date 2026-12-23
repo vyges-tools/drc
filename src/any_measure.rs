@@ -53,6 +53,9 @@ pub(crate) struct Spec {
     pub abut: Option<f64>,
     pub singular: bool,
     pub opposite: bool,
+    /// `PROJ >= p` (database units; 0: no limit): only pairs one of whose edges projects onto the other over at
+    /// least `p`, see [`projects_at_least`].
+    pub proj: i64,
 }
 
 /// An edge and the side it is measured on: `side > 0` the left of `a -> b`, `side < 0` the right.
@@ -115,15 +118,38 @@ pub(crate) fn measure_ops(spec: &Spec, a: Operand, b: Option<Operand>) -> Result
     let mut out = Vec::new();
     for (i, j) in candidates(spec, &edges, b.is_some()) {
         if let Some(f) = pair(spec, &edges[i], &edges[j])? {
-            if f.touch || across_the_measured_side(spec.kind, &f, a.polys(), b.and_then(|x| x.polys())) {
+            if (f.touch || across_the_measured_side(spec.kind, &f, a.polys(), b.and_then(|x| x.polys())))
+                && (spec.proj == 0 || projects_at_least(f.e1, f.e2, spec.proj) || projects_at_least(f.e2, f.e1, spec.proj))
+            {
                 out.push(f);
             }
         }
     }
-    if spec.singular {
+    // a point projects onto nothing: under a projection limit no singular point is a pair
+    if spec.singular && spec.proj == 0 {
         out.extend(singular_points(&edges, &out, b.is_some()));
     }
     Ok(out)
+}
+
+/// `PROJ >= p` on edges at any angle, as the reference flow's checker (KLayout `projection_limits`) decides it:
+/// on the two WHOLE edges, before any distance; `b` projected onto the line of `a`, the projection clipped to `a`,
+/// and its length rounded to a whole database unit. The pair passes when this holds one way round or the other
+/// (the caller tries both). For parallel edges it is the length of their shared run.
+pub(crate) fn projects_at_least(a: (Pt, Pt), b: (Pt, Pt), p: i64) -> bool {
+    let d = ((a.1 .0 - a.0 .0) as f64, (a.1 .1 - a.0 .1) as f64);
+    let l2 = d.0 * d.0 + d.1 * d.1;
+    if l2 == 0.0 {
+        return false;
+    }
+    let t = |q: Pt| (((q.0 - a.0 .0) as f64) * d.0 + ((q.1 - a.0 .1) as f64) * d.1) / l2;
+    let (t1, t2) = (t(b.0), t(b.1));
+    // wholly before or wholly past `a`: no projection (a negative length, under any limit above 0)
+    if (t1 < 0.0 && t2 < 0.0) || (t1 > 1.0 && t2 > 1.0) {
+        return false;
+    }
+    let len = l2.sqrt() * (t2.clamp(0.0, 1.0) - t1.clamp(0.0, 1.0)).abs();
+    len.round() as i64 >= p
 }
 
 /// Stage 1: ring edges with their measured sides.
@@ -490,8 +516,26 @@ mod tests {
         Polygon { hull: h, holes: vec![] }
     }
 
+    /// Rule (the reference flow's checker, KLayout `edge_projection`): the projected length is taken on whole
+    /// edges, `b` onto `a`'s line clipped to `a`, rounded to a whole unit; a pair passes when either way round
+    /// reaches the limit. Parallel edges: their shared run. A slanted edge across a long one: its shadow. An edge
+    /// wholly beyond the other's end: none.
+    #[test]
+    fn projection_on_whole_edges_either_way() {
+        let (a, b) = (((0, 0), (1000, 0)), ((300, 50), (2000, 50)));
+        assert!(projects_at_least(a, b, 700) && !projects_at_least(a, b, 701), "shared run 700");
+        let (long, slant) = (((0, 0), (10000, 0)), ((100, 10), (403, 413)));
+        assert!(projects_at_least(long, slant, 303) && !projects_at_least(long, slant, 304), "shadow 303");
+        // the slanted edge's own length (504.2) bounds the other way round
+        assert!(projects_at_least(slant, long, 504) && !projects_at_least(slant, long, 505));
+        assert!(!projects_at_least(a, ((1001, 5), (2000, 5)), 1), "wholly past the end");
+        // rounded to a whole unit: 600 / sqrt(1.000001) = 599.9997 projects as 600
+        let (tilted, flat) = (((0, 0), (1000, 1)), ((0, 10), (600, 10)));
+        assert!(projects_at_least(tilted, flat, 600) && !projects_at_least(tilted, flat, 601));
+    }
+
     fn spec(kind: Kind, d: i64) -> Spec {
-        Spec { kind, d, abut: Some(90.0), singular: true, opposite: false, incl: false }
+        Spec { kind, d, abut: Some(90.0), singular: true, opposite: false, incl: false, proj: 0 }
     }
 
     /// Rule: two parallel 45-degree bars are measured across their gap exactly: gap 170 / sqrt(2) =
@@ -645,7 +689,7 @@ mod oracle {
                     _ => false,
                 })
                 .collect();
-            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true, incl: false }, &po, None)
+            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true, incl: false, proj: 0 }, &po, None)
                 .unwrap()
                 .into_iter()
                 .filter(|f| (on(mid(f.e1), &pa) && on(mid(f.e2), &pb)) || (on(mid(f.e1), &pb) && on(mid(f.e2), &pa)))
@@ -675,7 +719,7 @@ mod oracle {
             let e = m.edges();
             let mut rect = ext_pairs(&e, &e, d, &m, &m, None);
             rect.extend(corner_touches(&m, &m));
-            let any = measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: true, opposite: false, incl: false }, &ps, None).unwrap();
+            let any = measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: true, opposite: false, incl: false, proj: 0 }, &ps, None).unwrap();
             // the orthogonal measurement tests a pair's midpoint against single tiles of the merged layer, so a
             // midpoint on a seam between two tiles reads as space: a pair across material it keeps
             let through = |r: &[crate::mask_rules::Marker]| {
@@ -695,7 +739,7 @@ mod oracle {
             }
             // INT, square across
             let rect = narrow(&m, d);
-            let any = measure(&Spec { kind: Kind::Int, d, abut: Some(90.0), singular: false, opposite: true, incl: false }, &ps, None).unwrap();
+            let any = measure(&Spec { kind: Kind::Int, d, abut: Some(90.0), singular: false, opposite: true, incl: false, proj: 0 }, &ps, None).unwrap();
             assert_eq!(rect.is_empty(), any.is_empty(), "INT d {d} {shapes:?}\nrect {rect:?}\nany {any:?}");
             // ENC: the shapes inside a box around them, some sides close
             let bb = crate::mask_rules::bbox_of(&m.tiles).unwrap();
@@ -704,7 +748,7 @@ mod oracle {
             let pb = ba::boolean_any(&outer, &[], Op::Or).unwrap();
             let mb = Merged::from_tiles(&ba::tiles_of(&pb).unwrap());
             let rect = within(&m, &mb, d);
-            let any = measure(&Spec { kind: Kind::Enc, d, abut: Some(90.0), singular: true, opposite: false, incl: false }, &ps, Some(&pb)).unwrap();
+            let any = measure(&Spec { kind: Kind::Enc, d, abut: Some(90.0), singular: true, opposite: false, incl: false, proj: 0 }, &ps, Some(&pb)).unwrap();
             assert_eq!(rect.is_empty(), any.is_empty(), "ENC d {d} {shapes:?} {outer:?}\nrect {rect:?}\nany {any:?}");
             runs += 3;
             fired += usize::from(!any.is_empty());
@@ -809,7 +853,7 @@ mod klayout_cases {
                 ("width_proj", Kind::Int, &a, None, true),
                 ("enc", Kind::Enc, &inner, Some(&b), false),
             ] {
-                let spec = Spec { kind, d, abut: Some(90.0), singular: false, opposite, incl: false };
+                let spec = Spec { kind, d, abut: Some(90.0), singular: false, opposite, incl: false, proj: 0 };
                 match measure(&spec, x, y.map(|v| v.as_slice())) {
                     Ok(fs) => {
                         let touch = fs.iter().filter(|q| q.touch).count();
