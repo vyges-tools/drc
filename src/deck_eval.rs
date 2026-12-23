@@ -3161,6 +3161,11 @@ impl Ctx<'_> {
                     }
                     have.remove(k);
                 }
+                // SYMMETRIC without EXTENDED: it only says how an extension is shared between the two ends, so with no
+                // extension it changes nothing, as the OPPOSITE path reads it (`opposite`)
+                if !have.iter().any(|h| h == "EXTENDED") {
+                    have.retain(|h| h != "SYMMETRIC");
+                }
                 // NOT PROJ: the pairs neither of whose whole edges projects onto the other by a unit (the complement
                 // of PROJ > 0 over the same pairs: corner-to-corner pairs). Square across (OPPOSITE) keeps only
                 // projecting pairs, so the two together keep none and are not run
@@ -7046,6 +7051,19 @@ mod tests {
         assert!(got[6].1.as_deref().is_some_and(|w| w.contains("angled")), "{:?}", got[6]);
         assert_eq!((&got[7].1, got[7].2, &got[8].1, got[8].2), (&None, 0, &None, 0), "a truncation of 0 runs, and changes nothing");
         assert!(got[9].1.is_some(), "a negative truncation is not run: {:?}", got[9]);
+    }
+
+    /// Rule (reading, as the OPPOSITE path reads it): SYMMETRIC without EXTENDED changes nothing, on the REGION
+    /// form too, which runs in another path. A 40-wide bar between two edge-layer strips: with and without it, the
+    /// same width region; on the polygon layer, the same.
+    #[test]
+    fn symmetric_without_extended_changes_nothing_on_region() {
+        let deck = "LAYER A 1\nLAYER B 2\nE = A COIN EDGE B\nR1 { INT E < 0.05 ABUT < 90 OPPOSITE SYMMETRIC REGION }\n\
+                    R2 { INT E < 0.05 ABUT < 90 OPPOSITE REGION }\nR3 { INT A < 0.05 ABUT < 90 OPPOSITE SYMMETRIC REGION }\n\
+                    R4 { INT A < 0.05 ABUT < 90 OPPOSITE REGION }\nR5 { (INT A < 0.05 OPPOSITE SYMMETRIC REGION) XOR (INT A < 0.05 OPPOSITE REGION) }\n";
+        let got = go(deck, &[((1, 0), rect(0, 0, 40, 100)), ((2, 0), rect(-10, 0, 0, 100)), ((2, 0), rect(40, 0, 50, 100))]);
+        let st: Vec<(Option<String>, usize)> = got.into_iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(st, [(None, 1), (None, 1), (None, 1), (None, 1), (None, 0)]);
     }
 
     /// A form refused inside a deck layer names that layer, the innermost one, once: R reads Y, Y reads X, and the
