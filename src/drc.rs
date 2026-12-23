@@ -752,6 +752,38 @@ pub fn check_library(
     check_library_parts(lib, top, rules).map(|(v, _)| v)
 }
 
+/// Copy every shape on a `union` source layer onto that union's target layer, before any rule runs.
+/// The source shapes stay where they are, so rules on the sources still see each source alone.
+pub fn add_unions(cell: &mut crate::layout::gds::Cell, rules: &Rules) {
+    if rules.union.is_empty() {
+        return;
+    }
+    let mut copies = Vec::new();
+    for e in &cell.elements {
+        let layer = match e {
+            Element::Boundary { layer, datatype, .. } | Element::Path { layer, datatype, .. } => Layer::new(*layer, *datatype),
+            Element::Box { layer, boxtype, .. } => Layer::new(*layer, *boxtype),
+            _ => continue,
+        };
+        for u in rules.union.iter().filter(|u| u.sources.contains(&layer)) {
+            let mut c = e.clone();
+            match &mut c {
+                Element::Boundary { layer, datatype, .. } | Element::Path { layer, datatype, .. } => {
+                    *layer = u.target.num;
+                    *datatype = u.target.dt;
+                }
+                Element::Box { layer, boxtype, .. } => {
+                    *layer = u.target.num;
+                    *boxtype = u.target.dt;
+                }
+                _ => {}
+            }
+            copies.push(c);
+        }
+    }
+    cell.elements.extend(copies);
+}
+
 /// As [`check_library`], but also hands back the flattened cell.
 ///
 /// Rendering violation views needs the same geometry the checks ran on. Flattening it a
@@ -774,7 +806,8 @@ pub fn check_library_run(
     run: &Run,
 ) -> Result<(Vec<Violation>, crate::layout::gds::Cell), String> {
     let top = pick_top(lib, top)?;
-    let cell = flat(lib, &top)?;
+    let mut cell = flat(lib, &top)?;
+    add_unions(&mut cell, rules);
     (run.progress)(&format!("{top}: {} shapes", cell.elements.len()));
 
     // shapes per layer: a rectilinear polygon as the rectangles that tile it, so coverage, grid and
@@ -1965,6 +1998,34 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].rule, v[0].value, v[0].limit), ("space", 60, 100));
         assert!(v[0].b.is_some());
+    }
+
+    /// A spacing rule that counts drawn metal and its filler together ("drawing + filler space")
+    /// is written on a union layer. The gap between a drawn and a filler shape then counts; the
+    /// drawn layer's own rules still see the drawn shapes alone.
+    #[test]
+    fn union_counts_drawn_and_filler_together_and_leaves_the_sources_alone() {
+        let mut filler = rect_elem(68, 160, 0, 260, 100);
+        if let Element::Boundary { datatype, .. } = &mut filler {
+            *datatype = 22;
+        }
+        let lib = lib_with(vec![rect_elem(68, 0, 0, 100, 100), filler]);
+        let on_union = Rules::parse("union 1068/0 68/0 68/22\nspace 1068/0 100\n").unwrap();
+        let v = check_library(&lib, None, &on_union).unwrap();
+        assert_eq!(v.len(), 1, "drawn to filler, 60 apart: {v:?}");
+        assert_eq!((v[0].layer, v[0].value, v[0].limit), (1068, 60, 100));
+        let drawn_only = Rules::parse("union 1068/0 68/0 68/22\nspace 68/0 100\n").unwrap();
+        assert!(check_library(&lib, None, &drawn_only).unwrap().is_empty(), "the drawn layer alone has one shape");
+    }
+
+    #[test]
+    fn union_refuses_a_target_that_is_a_source_or_feeds_another_union() {
+        assert!(Rules::parse("union 68/0 68/0 68/22\n").is_err());
+        assert!(Rules::parse("union 1068/0\n").is_err());
+        assert!(Rules::parse("union 1068/0 68/0\nunion 2068/0 1068/0\n").is_err());
+        let r = Rules::parse("union 1068/0 68/0 68/22\nspace 1068/0 100\n").unwrap();
+        assert!(r.covers(Layer::new(68, 22)), "a union source is checked through its target");
+        assert!(!Rules::parse("union 1068/0 68/0 68/22\nspace 70 100\n").unwrap().covers(Layer::new(68, 22)), "but only if the target has a rule");
     }
 
     #[test]

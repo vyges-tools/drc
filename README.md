@@ -73,6 +73,8 @@ corner     19     21              # every via 21 corner must lie on the merged m
 sep        19     1 143 145 0 100  # tip (edge ≤143) within 100 of a side (edge ≥145) on layer 19
 c2c        19     80              # corner-to-corner spacing on layer 19 must be ≥ 80 dbu
 runlen     20     129 140         # parallel run at ≤129-dbu spacing must be ≥140 dbu long
+union      1008/0 8/0 8/22        # layer 1008/0 = drawn 8/0 plus filler 8/22, for rules on both
+space      1008/0 180             # drawn and filler shapes 180 apart, gaps between the two included
 fill       70     30 100000 600 400   # top layer 70 to 30% per window (600-fill, 400-gap)
 ```
 
@@ -115,6 +117,10 @@ the checker — the checker ignores it.
   metal's full width (its shorter dimension) with edges coincident on both sides;
   flags a cut that is narrower, shifted, or protruding past the metal edge. The
   generic form of an advanced-node "via lands on the full wire width" rule.
+- **union** — `union <target> <source>...`: every shape on a source layer is also a
+  shape on `target` before any rule runs. Write a rule that counts several drawn layers as
+  one (a "drawing + filler" spacing) on the target; rules on each source still see that
+  source alone. A target may not be a source, nor feed another union.
 - **venc** — asymmetric via enclosure: every `inner` shape must be enclosed by the
   **merged** `outer` region so that, on **at least one axis**, both opposite margins are ≥
   `minor` and at least one is ≥ `major` (the generic advanced-node via **line-end / side**

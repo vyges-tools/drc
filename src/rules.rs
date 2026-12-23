@@ -235,6 +235,18 @@ pub struct Rules {
     pub runlen: Vec<RunLen>,
     /// metal-fill rules (consumed by the `fill` generator, not the checker).
     pub fill: Vec<Fill>,
+    /// layers made as the union of others (`union <target> <source>...`), for rules that count
+    /// several drawn layers as one, such as drawn metal and its filler. The sources are unchanged.
+    pub union: Vec<Union>,
+}
+
+/// `union <target> <source>...`: every shape on a source layer is also a shape on `target` before
+/// any rule runs. A rule written on `target` then sees them together (a spacing between a drawn
+/// shape and a filler shape counts), while rules on the sources still see each source alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Union {
+    pub target: Layer,
+    pub sources: Vec<Layer>,
 }
 
 #[derive(Debug)]
@@ -291,6 +303,12 @@ impl Rules {
     /// clean, it was not examined. Those are very different claims and only one of them is
     /// true.
     pub fn covers(&self, layer: Layer) -> bool {
+        self.covers_directly(layer)
+            || self.union.iter().any(|u| u.sources.contains(&layer) && self.covers_directly(u.target))
+    }
+
+    /// As [`Rules::covers`], without counting a layer that only feeds a union.
+    fn covers_directly(&self, layer: Layer) -> bool {
         self.width.contains_key(&layer)
             || self.space.contains_key(&layer)
             || self.area.contains_key(&layer)
@@ -524,6 +542,21 @@ impl Rules {
                         space,
                         min_run,
                     });
+                }
+                "union" => {
+                    // `union <target> <source> [<source>...]`
+                    let what = "union: expected `<target layer> <source layer> [<source layer>...]`";
+                    let sources = toks[2..].iter().map(|t| Layer::parse(t).ok_or_else(|| err(what))).collect::<Result<Vec<_>, _>>()?;
+                    if sources.is_empty() {
+                        return Err(err(what));
+                    }
+                    if sources.contains(&layer) {
+                        return Err(err("union: the target cannot also be a source"));
+                    }
+                    if r.union.iter().any(|u| u.sources.contains(&layer) || sources.contains(&u.target)) {
+                        return Err(err("union: a union's target cannot feed another union"));
+                    }
+                    r.union.push(Union { target: layer, sources });
                 }
                 "fill" => {
                     // `fill <layer> <target_pct> <window> <size> <gap>`

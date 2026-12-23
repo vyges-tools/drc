@@ -84,7 +84,7 @@ fn compare(case: &str, rule_id: &str, line: &str) -> (usize, usize, usize) {
     let slot = slots()[case].iter().position(|r| r == rule_id).unwrap_or_else(|| panic!("{rule_id} not in {case}")) + 1;
     let gold = golden_markers(&lib, slot as i16);
     let rules = Rules::parse(&format!("{line}\n")).unwrap();
-    let tol: i64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    let tol: i64 = line.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
     let ours: Vec<Box4> = check_library(&lib, None, &rules)
         .unwrap()
         .iter()
@@ -129,18 +129,20 @@ const AGREE: &[(&str, &str, &str)] = &[
     ("topvia2_golden", "TV2.d", "enclosure 134/0 133/0 500"),
 ];
 
-/// Spacing rules that count drawn and filler shapes together ("drawing + filler space"). The simple
-/// deck names one datatype, so for now we check only that we report nothing false.
-const SPACE_DRAWN_ONLY: &[(&str, &str, &str)] = &[
-    ("metal1_golden", "M1.b", "space 8/0 180"),
-    ("metal2_metaln_golden", "M2.b", "space 10/0 210"),
-    ("metal3_metaln_golden", "M3.b", "space 30/0 210"),
-    ("metal4_metaln_golden", "M4.b", "space 50/0 210"),
-    ("metal5_metaln_golden", "M5.b", "space 67/0 210"),
-    ("activ_golden", "Act.b", "space 1/0 210"),
-    ("gatpoly_golden", "Gat.b", "space 5/0 180"),
-    ("topmetal1_golden", "TM1.b", "space 126/0 1640"),
-    ("topmetal2_golden", "TM2.b", "space 134/0 2000"),
+/// Spacing rules on drawn shapes and their filler together. The design manual words them "(drawing +
+/// filler) space or notch"; the IHP full deck and these layouts follow that wording. (The reference
+/// flow's minimal SG13G2 deck checks drawn shapes only, minus slits and SRAM areas, so it reports no
+/// drawn-to-filler gap.) Written with a `union` layer: the filler datatype is 22.
+const SPACE_DRAWN_AND_FILLER: &[(&str, &str, &str)] = &[
+    ("metal1_golden", "M1.b", "union 1008/0 8/0 8/22\nspace 1008/0 180"),
+    ("metal2_metaln_golden", "M2.b", "union 1010/0 10/0 10/22\nspace 1010/0 210"),
+    ("metal3_metaln_golden", "M3.b", "union 1030/0 30/0 30/22\nspace 1030/0 210"),
+    ("metal4_metaln_golden", "M4.b", "union 1050/0 50/0 50/22\nspace 1050/0 210"),
+    ("metal5_metaln_golden", "M5.b", "union 1067/0 67/0 67/22\nspace 1067/0 210"),
+    ("activ_golden", "Act.b", "union 1001/0 1/0 1/22\nspace 1001/0 210"),
+    ("gatpoly_golden", "Gat.b", "union 1005/0 5/0 5/22\nspace 1005/0 180"),
+    ("topmetal1_golden", "TM1.b", "union 1126/0 126/0 126/22\nspace 1126/0 1640"),
+    ("topmetal2_golden", "TM2.b", "union 1134/0 134/0 134/22\nspace 1134/0 2000"),
 ];
 
 #[test]
@@ -156,12 +158,12 @@ fn agrees_with_the_golden_markers_both_ways() {
 }
 
 #[test]
-fn drawn_only_spacing_reports_nothing_false() {
+fn drawn_and_filler_spacing_agrees_both_ways() {
     let mut bad = Vec::new();
-    for (case, id, line) in SPACE_DRAWN_ONLY {
-        let (extra, _missed, n) = compare(case, id, line);
-        if extra != 0 || n == 0 {
-            bad.push(format!("{id} ({case}): {extra} extra of {n}"));
+    for (case, id, deck) in SPACE_DRAWN_AND_FILLER {
+        let (extra, missed, n) = compare(case, id, deck);
+        if extra != 0 || missed != 0 || n == 0 {
+            bad.push(format!("{id} ({case}): {extra} extra, {missed} missed of {n}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
