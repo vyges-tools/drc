@@ -1723,6 +1723,22 @@ impl Ctx<'_> {
         }
     }
 
+    /// `PERIMETER L cmp n [cmp n]`, see its arm. Out of line: the arm's locals would enlarge the frame of every nested
+    /// expression.
+    #[inline(never)]
+    fn perimeter_select(&mut self, form: &str, op: &Item, nums: &[f64]) -> Result<Value, String> {
+        if self.angled_operands(&[op])?.is_some() {
+            return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
+        }
+        let cmps: Vec<&str> = form.split(' ').filter(|w| ["<", "<=", ">", ">=", "==", "!="].contains(w)).collect();
+        let lims: Vec<i64> = nums.iter().map(|n| self.um(*n)).collect();
+        let a = self.poly(op)?;
+        Ok(Value::Poly(Rc::new(select(&a, |ts| {
+            let per: i64 = Merged::from_tiles(ts).edges().iter().map(|e| e.len()).sum();
+            cmps.iter().zip(&lims).all(|(c, l)| if *c == "!=" { per != *l } else { compare(per, c, *l) })
+        }))))
+    }
+
     /// `SIZE L BY n TRUNCATE t [UNDEROVER|OVERUNDER]`, see its arm in the form table. Out of line: the form match
     /// is on every level of a nested expression's stack.
     #[inline(never)]
@@ -1822,16 +1838,31 @@ impl Ctx<'_> {
     /// pair of edges not parallel at exactly d has no settled region. So: when no such pair lies near d (any-angle
     /// measurement, Euclidean, within a unit of d), this is the OPPOSITE form; otherwise it is not run.
     fn exact_euclidean_region(&mut self, its: &[Item]) -> Result<Value, String> {
+        self.no_pair_off_the_run_at_the_limit(its, "REGION")?;
+        let mut again = its.to_vec();
+        again.push(Item::Words(vec!["OPPOSITE".into()]));
+        self.opposite(&again)
+    }
+
+    /// For `== d` under the Euclidean metric: `Ok` when no corner or non-parallel pair lies within a unit of d (the
+    /// any-angle measurement, Euclidean), so the pairs at d are parallel ones facing over a run, at d over that run
+    /// alone, and the form is its OPPOSITE twin. A bracketed operand is measured by what it holds. `what` names the
+    /// output in the refusal.
+    fn no_pair_off_the_run_at_the_limit(&mut self, its: &[Item], what: &str) -> Result<(), String> {
         let (head, _) = check_head(its).ok_or("form not run: no comparison")?;
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_))).collect();
         let k = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found a comparison");
-        let d = its.get(k + 1).and_then(|x| self.num(x)).map(|n| self.um(n)).ok_or_else(|| format!("form not run: {head} REGION limit"))?;
-        if ops.iter().any(|o| matches!(o, Item::Bracket(_))) || d <= 0 {
-            return Err(format!("form not run: {head} REGION"));
+        let d = its.get(k + 1).and_then(|x| self.num(x)).map(|n| self.um(n)).ok_or_else(|| format!("form not run: {head} {what} limit"))?;
+        if d <= 0 || ops.is_empty() {
+            return Err(format!("form not run: {head} {what}"));
         }
         let mut operands = Vec::new();
         for o in &ops {
-            operands.push(match self.value(o)? {
+            let v = match o {
+                Item::Bracket(b) => self.expr(b)?,
+                o => self.value(o)?,
+            };
+            operands.push(match v {
                 Value::Edges(e) | Value::AngledEdges(e) => AnyOperand::Edges(e.iter().map(|x| (x.a, x.b)).collect()),
                 v => AnyOperand::Polys(as_polygons(v)?),
             });
@@ -1841,12 +1872,10 @@ impl Ctx<'_> {
         let found = any_measure::measure_ops(&spec, operands[0].view(), operands.get(1).map(AnyOperand::view))?;
         if found.iter().any(|f| !f.touch && !f.parallel && f.value >= d - 1) {
             return Err(format!(
-                "form not run: {head} REGION with a corner or non-parallel pair at the limit (its Euclidean region is not settled)"
+                "form not run: {head} {what} with a corner or non-parallel pair at the limit (its Euclidean output is not settled)"
             ));
         }
-        let mut again = its.to_vec();
-        again.push(Item::Words(vec!["OPPOSITE".into()]));
-        self.opposite(&again)
+        Ok(())
     }
 
     fn opposite(&mut self, its: &[Item]) -> Result<Value, String> {
@@ -2036,7 +2065,8 @@ impl Ctx<'_> {
             Err(e) if e.starts_with("form not run: ") && measurement(its).is_some() && (its.iter().any(|i| matches!(i, Item::Bracket(_))) || e.contains("outer edge layer")) && !e.contains("angled") => {
                 match self.check_options(its)? {
                     Some(v) => Ok(v),
-                    None => self.edge_directed(its).map_err(|_| e),
+                    // its own reason where the form was read and only the layout stops it
+                    None => self.edge_directed(its).map_err(|e2| if e2.contains("corner or non-parallel pair at the limit") { e2 } else { e }),
                 }
             }
             Err(e) if e.starts_with("form not run: ") && check_head(its).is_some() => match self.check_options(its)? {
@@ -3611,6 +3641,12 @@ impl Ctx<'_> {
                     cmps.iter().zip(&lims).all(|(c, l)| compare(ar, c, *l))
                 }))
             }
+            // PERIMETER: the polygons whose perimeter (holes included) meets the constraint (one or two, `!=` too), in
+            // whole database units. Angled shapes are not run: a perimeter of square roots has no exact comparison.
+            f if perimeter_form(f) =>
+            {
+                self.perimeter_select(f, ops[0], &nums)
+            }
             // Shapes are rectilinear here, so ORTHOGONAL ONLY (rectangles with orthogonal edges only) changes nothing.
             // RECTANGLE L ASPECT cmp r: the rectangles whose longer side over shorter side meets the comparison
             "RECTANGLE L ASPECT == n" | "RECTANGLE L ASPECT < n" | "RECTANGLE L ASPECT <= n" | "RECTANGLE L ASPECT > n"
@@ -4293,7 +4329,15 @@ impl Ctx<'_> {
             }
         }
         if !opts.iter().any(|o| o == "OPPOSITE") {
-            return refuse("without OPPOSITE");
+            // `== d` alone: at exactly d the Euclidean pairs are the OPPOSITE ones where no pair off a run is near d
+            let exact = check_head(its).is_some_and(|(h, o)| h.ends_with("== n") && o.is_empty());
+            if !exact {
+                return refuse("without OPPOSITE");
+            }
+            self.no_pair_off_the_run_at_the_limit(its, "edges")?;
+            let mut again = its.to_vec();
+            again.push(Item::Words(vec!["OPPOSITE".into()]));
+            return self.edge_directed(&again);
         }
         let marked: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
         // none marked: the pairs themselves (an ENC whose outer operand is an edge layer comes here)
@@ -4998,6 +5042,14 @@ pub fn level_form(its: &[Item]) -> String {
         })
         .collect();
     v.join(" ")
+}
+
+/// `PERIMETER L` and one or more `cmp n` (`!=` among them).
+#[inline(never)]
+fn perimeter_form(f: &str) -> bool {
+    let Some(rest) = f.strip_prefix("PERIMETER L ") else { return false };
+    let w: Vec<&str> = rest.split(' ').collect();
+    w.chunks(2).all(|c| c.len() == 2 && ["<", "<=", ">", ">=", "==", "!="].contains(&c[0]) && c[1] == "n")
 }
 
 /// The edges ending at one point: each with its direction away from the point.
@@ -7280,6 +7332,13 @@ mod tests {
         assert_eq!((&got[0].1, got[0].2), (&None, 1), "{:?}", got[0]);
         assert_eq!(got[0].2, got[2].2);
         assert!(got[1].1.as_deref().is_some_and(|w| w.contains("corner or non-parallel")), "{:?}", got[1]);
+        // the same with the edges of one operand: in brackets, the parts measured, as with OPPOSITE
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nR1 { INT [A] == 0.04 }\nR2 { INT [A] == 0.04 OPPOSITE }\nR3 { EXT [B] C == 0.1 }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 40, 100)), ((2, 0), rect(0, 0, 100, 50)), ((3, 0), rect(180, 110, 280, 160))];
+        let got = go(deck, &shapes);
+        assert_eq!((&got[0].1, got[0].2), (&None, got[1].2), "{got:?}");
+        assert!(got[0].2 > 0, "{got:?}");
+        assert!(got[2].1.as_deref().is_some_and(|w| w.contains("corner or non-parallel")), "{got:?}");
     }
 
     /// A rule all of whose layers, through its definitions, hold no shape is vacuous; one that reaches a drawn shape,
@@ -7333,6 +7392,24 @@ mod tests {
         assert!(any_measure::nearest_at_ends(h, ((20, 5), (20, 15))));
         assert!(!any_measure::nearest_at_ends(h, ((20, -5), (20, 15))));
         assert!(!any_measure::nearest_at_ends(((20, -5), (20, 15)), h));
+    }
+
+    /// Rule: PERIMETER keeps the polygons whose perimeter meets the constraint, holes included. A 40 x 100 box
+    /// (280), a 60 x 60 box (240) and a 100 x 100 ring with a 20 x 20 hole (400 + 80).
+    #[test]
+    fn perimeter_selects_by_the_whole_boundary() {
+        let deck = "LAYER A 1\nR1 { PERIMETER A != 0.28 }\nR2 { PERIMETER A == 0.48 }\nR3 { PERIMETER A > 0.24 < 0.4 }\nR4 { PERIMETER A <= 0.24 }\n";
+        // the ring drawn as four boxes, merged into one polygon with a hole
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 40, 100)),
+            ((1, 0), rect(200, 0, 260, 60)),
+            ((1, 0), rect(1000, 0, 1100, 40)),
+            ((1, 0), rect(1000, 60, 1100, 100)),
+            ((1, 0), rect(1000, 40, 1040, 60)),
+            ((1, 0), rect(1060, 40, 1100, 60)),
+        ];
+        let got: Vec<_> = go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(got, [(None, 2), (None, 1), (None, 1), (None, 1)], "{got:?}");
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is
