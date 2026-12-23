@@ -3222,6 +3222,14 @@ impl Ctx<'_> {
                     have.drain(p..p + 2);
                     proj = -1;
                 }
+                // CORNER TO CORNER: of those pairs, the ones nearest at an end of each edge (reading D4)
+                if let Some(p) = have.windows(3).position(|w| w == ["CORNER", "TO", "CORNER"]) {
+                    if enc || proj != 0 || opposite {
+                        return Err(format!("form not run: {head} with options {{{}}}", have.join(", ")));
+                    }
+                    have.drain(p..p + 3);
+                    proj = -2;
+                }
                 let mut u = have.clone();
                 u.sort();
                 u.dedup();
@@ -7306,6 +7314,25 @@ mod tests {
                 assert_eq!((&got[0].1, got[0].2), (&None, 1), "{form} on {:?}: {:?}", shape.len(), got[0]);
             }
         }
+    }
+
+    /// Rule (reading D4): CORNER TO CORNER keeps the pairs nearest at an end of each edge. Boxes meeting corner to
+    /// corner (both of KLayout's pairs are end to end) keep 2, as NOT PROJ does: on orthogonal shapes a pair that
+    /// faces across both measured sides without projecting is always nearest end to end, so the two agree there.
+    /// The end-versus-inside test itself: a horizontal edge ending 10 short of a vertical one is nearest an end of
+    /// each when the vertical one starts above it, and an end and an inside point when it runs past it.
+    #[test]
+    fn corner_to_corner_keeps_only_end_to_end_pairs() {
+        let deck = "LAYER C 3\nLAYER D 4\nR1 { EXT C D < 0.24 CORNER TO CORNER }\nR2 { EXT C D < 0.24 NOT PROJ }\n\
+                    R3 { EXT C D < 0.24 ABUT < 90 CORNER TO CORNER }\nR4 { EXT C D < 0.24 OPPOSITE CORNER TO CORNER }\n";
+        let shapes = vec![((3, 0), rect(10000, 0, 11000, 2000)), ((4, 0), rect(11200, 2100, 12000, 5100))];
+        let got: Vec<_> = go(deck, &shapes).into_iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(got[..3], [(None, 2), (None, 2), (None, 2)], "{got:?}");
+        assert!(got[3].0.is_some(), "{got:?}");
+        let h = ((0, 0), (10, 0));
+        assert!(any_measure::nearest_at_ends(h, ((20, 5), (20, 15))));
+        assert!(!any_measure::nearest_at_ends(h, ((20, -5), (20, 15))));
+        assert!(!any_measure::nearest_at_ends(((20, -5), (20, 15)), h));
     }
 
     /// A form refused as written is read again with its words respelt as layers in other capitals; when that is

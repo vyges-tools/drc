@@ -54,7 +54,8 @@ pub(crate) struct Spec {
     pub singular: bool,
     pub opposite: bool,
     /// `PROJ >= p` (database units; 0: no limit): only pairs one of whose edges projects onto the other over at
-    /// least `p`, see [`projects_at_least`]. Negative: `NOT PROJ`, only pairs where neither projects by a unit.
+    /// least `p`, see [`projects_at_least`]. -1: `NOT PROJ`, only pairs where neither projects by a unit. -2:
+    /// `CORNER TO CORNER`, those of them whose nearest points are an end of each edge ([`nearest_at_ends`]).
     pub proj: i64,
 }
 
@@ -122,7 +123,8 @@ pub(crate) fn measure_ops(spec: &Spec, a: Operand, b: Option<Operand>) -> Result
                 && match spec.proj {
                     0 => true,
                     p if p > 0 => projects_at_least(f.e1, f.e2, p) || projects_at_least(f.e2, f.e1, p),
-                    _ => !(projects_at_least(f.e1, f.e2, 1) || projects_at_least(f.e2, f.e1, 1)),
+                    -1 => !(projects_at_least(f.e1, f.e2, 1) || projects_at_least(f.e2, f.e1, 1)),
+                    _ => !(projects_at_least(f.e1, f.e2, 1) || projects_at_least(f.e2, f.e1, 1)) && nearest_at_ends(f.e1, f.e2),
                 }
             {
                 out.push(f);
@@ -134,6 +136,28 @@ pub(crate) fn measure_ops(spec: &Spec, a: Operand, b: Option<Operand>) -> Result
         out.extend(singular_points(&edges, &out, b.is_some()));
     }
     Ok(out)
+}
+
+/// `CORNER TO CORNER` (reading D4 of the sign-off scope, KLayout-checked on joint geometry): the two edges are
+/// nearest at an end of each, not at an end of one and inside the other. Exact: no end of either edge lies
+/// strictly closer to the inside of the other edge than the nearest two ends lie to each other.
+pub(crate) fn nearest_at_ends(a: (Pt, Pt), b: (Pt, Pt)) -> bool {
+    let d2 = |p: Pt, q: Pt| {
+        let (dx, dy) = (i128::from(p.0) - i128::from(q.0), i128::from(p.1) - i128::from(q.1));
+        dx * dx + dy * dy
+    };
+    let ends = [d2(a.0, b.0), d2(a.0, b.1), d2(a.1, b.0), d2(a.1, b.1)].into_iter().min().expect("four pairs");
+    // a point nearer the inside of a segment than `ends`: its foot falls strictly between the ends, and its distance
+    // across, squared (cross^2 / len^2), is under `ends`
+    let inside_nearer = |p: Pt, (s, t): (Pt, Pt)| {
+        let (ux, uy) = (i128::from(t.0) - i128::from(s.0), i128::from(t.1) - i128::from(s.1));
+        let (vx, vy) = (i128::from(p.0) - i128::from(s.0), i128::from(p.1) - i128::from(s.1));
+        let len2 = ux * ux + uy * uy;
+        let dot = ux * vx + uy * vy;
+        let cross = ux * vy - uy * vx;
+        len2 > 0 && dot > 0 && dot < len2 && cross * cross < ends * len2
+    };
+    !(inside_nearer(a.0, b) || inside_nearer(a.1, b) || inside_nearer(b.0, a) || inside_nearer(b.1, a))
 }
 
 /// `PROJ >= p` on edges at any angle, as the reference flow's checker (KLayout `projection_limits`) decides it:
