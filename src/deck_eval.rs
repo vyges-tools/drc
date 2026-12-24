@@ -842,49 +842,54 @@ fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize,
 /// tile of the layer.
 type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
 
+/// The value of a group holding only numbers and + - * / (products first), to a part in 1e9.
+pub(crate) fn constant(g: &[Item], num: &dyn Fn(&Item) -> Option<f64>) -> Option<f64> {
+    let mut v: Vec<f64> = Vec::new();
+    let mut ops: Vec<&str> = Vec::new();
+    for (k, it) in g.iter().enumerate() {
+        if k % 2 == 0 {
+            v.push(match it {
+                Item::Group(h) => constant(h, num)?,
+                _ => num(it)?,
+            });
+        } else {
+            match it {
+                Item::Sym(o) if ["+", "-", "*", "/"].contains(&o.as_str()) => ops.push(o.as_str()),
+                _ => return None,
+            }
+        }
+    }
+    if v.len() != ops.len() + 1 || ops.is_empty() {
+        return None;
+    }
+    // products first, then sums, left to right
+    let (mut terms, mut signs) = (vec![v[0]], Vec::new());
+    for (o, x) in ops.iter().zip(&v[1..]) {
+        match *o {
+            "*" => *terms.last_mut()? *= x,
+            "/" if *x != 0.0 => *terms.last_mut()? /= x,
+            "/" => return None,
+            s => {
+                signs.push(s);
+                terms.push(*x);
+            }
+        }
+    }
+    let mut r = terms[0];
+    for (s, t) in signs.iter().zip(&terms[1..]) {
+        r = if *s == "+" { r + t } else { r - t };
+    }
+    Some((r * 1e9).round() / 1e9)
+}
+
 impl Ctx<'_> {
     fn um(&self, v: f64) -> i64 {
         (v * self.per_um).round() as i64
     }
 
-    /// The value of a group holding only numbers and + - * / (products first), to a part in 1e9.
+    /// [`constant`] with this deck's variables.
     fn constant(&self, g: &[Item]) -> Option<f64> {
-        let mut v: Vec<f64> = Vec::new();
-        let mut ops: Vec<&str> = Vec::new();
-        for (k, it) in g.iter().enumerate() {
-            if k % 2 == 0 {
-                v.push(match it {
-                    Item::Group(h) => self.constant(h)?,
-                    _ => self.num(it)?,
-                });
-            } else {
-                match it {
-                    Item::Sym(o) if ["+", "-", "*", "/"].contains(&o.as_str()) => ops.push(o.as_str()),
-                    _ => return None,
-                }
-            }
-        }
-        if v.len() != ops.len() + 1 || ops.is_empty() {
-            return None;
-        }
-        // products first, then sums, left to right
-        let (mut terms, mut signs) = (vec![v[0]], Vec::new());
-        for (o, x) in ops.iter().zip(&v[1..]) {
-            match *o {
-                "*" => *terms.last_mut()? *= x,
-                "/" if *x != 0.0 => *terms.last_mut()? /= x,
-                "/" => return None,
-                s => {
-                    signs.push(s);
-                    terms.push(*x);
-                }
-            }
-        }
-        let mut r = terms[0];
-        for (s, t) in signs.iter().zip(&terms[1..]) {
-            r = if *s == "+" { r + t } else { r - t };
-        }
-        Some((r * 1e9).round() / 1e9)
+        constant(g, &|i| self.num(i))
     }
 
     fn num(&self, it: &Item) -> Option<f64> {
@@ -10290,17 +10295,17 @@ mod tests {
     /// Rule (readings D2/D5): OPPOSITE EXTENDED SYMMETRIC v widens both edges by v/2 at each end before the facing
     /// test, and the widened runs must overlap (touching is not facing). A's right edge (x 100, y 0..20) and C's
     /// left edge (x 130, y 30..50) are 30 apart across and 10 apart along: they face at 0.012 (6 per end, overlap
-    /// 2) and 0.016, not at 0.010 (overlap 0) or 0.008, nor without EXTENDED. A measured part is clipped to its own edge, so a next step (CH) sees no metal past A's
+    /// 2) and 0.018, not at 0.010 (overlap 0) or 0.008, nor without EXTENDED. A measured part is clipped to its own edge, so a next step (CH) sees no metal past A's
     /// corner. ABUT < 90 and SYMMETRIC alone change
     /// nothing for an OPPOSITE pair; EXTENDED without SYMMETRIC does not run.
     #[test]
     fn opposite_extended_symmetric_widens_each_end_by_half() {
-        let deck = "LAYER A 1\nX16 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+        let deck = "LAYER A 1\nX16 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 }\n\
                     X12 { EXT A < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.012 }\nX10 { EXT A < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.010 }\n\
                     X8 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.008 }\nPL { EXT A < 0.04 ABUT < 90 OPPOSITE SYMMETRIC }\n\
-                    ES { EXT A < 0.04 OPPOSITE EXTENDED 0.016 }\nNEAR { EXT A < 0.03 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
-                    LAYER B 2\nCH { EXT (EXT [A] < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.016) B < 0.02 OPPOSITE }\n";
-        // B faces only where A's right edge would be if the widened run (y 22..28) were not clipped to it
+                    ES { EXT A < 0.04 OPPOSITE EXTENDED 0.018 }\nNEAR { EXT A < 0.03 OPPOSITE EXTENDED SYMMETRIC 0.018 }\n\
+                    LAYER B 2\nCH { EXT (EXT [A] < 0.04 OPPOSITE EXTENDED SYMMETRIC 0.018) B < 0.02 OPPOSITE }\n";
+        // B faces only where A's right edge would be if the widened run (y 21..29) were not clipped to it
         let shapes = vec![((1, 0), rect(0, 0, 100, 20)), ((1, 0), rect(130, 30, 230, 50)), ((2, 0), rect(110, 22, 120, 28))];
         let got = go(deck, &shapes);
         let simple: Vec<(&str, Option<usize>)> =
@@ -10434,16 +10439,16 @@ mod tests {
     /// Rule (interpretation): LENGTH's result is an edge layer, and its operand may be an edge layer, each edge
     /// measured as that layer holds it. So `EXT (LENGTH E < l) A < d ... OPPOSITE` checks only the line ends E
     /// shorter than l against all of A (the line-end spacing rules split by end width). Two rows of wire pairs end
-    /// to end: 30 wide ends 60 apart, 50 wide ends 65 apart. SHORT (ends < 0.042, space < 0.07): the 30 wide pair,
-    /// each end against the other wire (2). LONG (ends >= 0.042, space < 0.067): the 50 wide pair (2). A wire's
+    /// to end: 30 wide ends 60 apart, 50 wide ends 65 apart. SHORT (ends < 0.044, space < 0.07): the 30 wide pair,
+    /// each end against the other wire (2). LONG (ends >= 0.044, space < 0.068): the 50 wide pair (2). A wire's
     /// long sides are not ends (WITH LENGTH), and the far ends face nothing. An edge layer is still not a polygon
     /// layer: CONVEX EDGE of a LENGTH does not run.
     #[test]
     fn length_of_an_edge_layer_feeds_a_check() {
         let deck = "LAYER A 1\nE = CONVEX EDGE A ANGLE1 == 90 ANGLE2 == 90 WITH LENGTH <= 0.06\n\
-                    SHORT { EXT (LENGTH E < 0.042) A < 0.07 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
-                    LONG { EXT (LENGTH E >= 0.042) A < 0.067 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
-                    ENDS { LENGTH E < 0.042 }\nNR { CONVEX EDGE (LENGTH A < 0.042) ANGLE1 == 90 ANGLE2 == 90 }\n";
+                    SHORT { EXT (LENGTH E < 0.044) A < 0.07 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 }\n\
+                    LONG { EXT (LENGTH E >= 0.044) A < 0.068 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 }\n\
+                    ENDS { LENGTH E < 0.044 }\nNR { CONVEX EDGE (LENGTH A < 0.044) ANGLE1 == 90 ANGLE2 == 90 }\n";
         let shapes = vec![
             ((1, 0), rect(0, 0, 200, 30)),
             ((1, 0), rect(260, 0, 360, 30)),
@@ -10969,14 +10974,14 @@ mod tests {
         assert_eq!(c, [1, 0, 0], "{got:?}");
     }
 
-    /// Rule: option values are written as the deck writes them (90, 0.016), so a not-run reason names them.
+    /// Rule: option values are written as the deck writes them (90, 0.018), so a not-run reason names them.
     #[test]
     fn option_values_written_plainly() {
         let sy = Symbols { layers: ["A".to_string()].into_iter().collect(), variables: Default::default() };
-        let toks = crate::deck::tokens("EXT A < 0.1 OPPOSITE EXTENDED 0.016 ABUT < 90");
+        let toks = crate::deck::tokens("EXT A < 0.1 OPPOSITE EXTENDED 0.018 ABUT < 90");
         let (h, o) = check_head(&items(&toks, &sy)).unwrap();
         assert_eq!(h, "EXT L < n");
-        assert_eq!(o, ["OPPOSITE", "EXTENDED", "0.016", "ABUT < 90"]);
+        assert_eq!(o, ["OPPOSITE", "EXTENDED", "0.018", "ABUT < 90"]);
     }
 
     /// Rule (interpretation): EXT/INT/ENC compare strictly in microns (0.1 = 100 units); a form or option set

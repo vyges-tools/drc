@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::deck::{items, Item, Stmt, Symbols, Tok};
-use crate::deck_eval::{assignment, bare_group, definitions, expand_deck_macros, layer_map, level_form, measurement, respelt, LayerSources};
+use crate::deck_eval::{assignment, bare_group, check_head, constant, definitions, expand_deck_macros, layer_map, level_form, measurement, respelt, LayerSources};
 
 /// The script, and per selected rule `None` (translated) or the reason it is not.
 pub struct Emitted {
@@ -170,11 +170,23 @@ impl Tr<'_> {
             Item::Str(n) if self.is_layer(n) => Item::Layer(n.clone()),
             other => other.clone(),
         }).collect();
+        // a number written as a sum or a product is that number
+        let mut quoted: Vec<Item> = quoted
+            .into_iter()
+            .map(|i| if let Item::Group(g) = &i { constant(g, &|x| self.num(x)).map_or(i, Item::Num) } else { i })
+            .collect();
+        // `A LENGTH == n` is `LENGTH A == n`
+        if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), Item::Cmp(_), ..] = &quoted[..] {
+            if matches!(w.iter().map(String::as_str).collect::<Vec<_>>()[..], ["ANGLE" | "LENGTH" | "AREA"] | ["NOT", "LENGTH"]) {
+                let (a, w) = (a.clone(), Item::Words(w.clone()));
+                (quoted[0], quoted[1]) = (w, a);
+            }
+        }
         let its = &quoted[..];
         let form = level_form(its);
-        // a measured layer's bare name in parentheses asks for its edges that are NOT measured
-        if measurement(its).is_some() && its.iter().any(bare_group) {
-            return Err(format!("not translated: {form} (a bare name in parentheses)"));
+        // a measured layer's bare name in parentheses asks for its edges that are NOT measured, one in brackets for those that are
+        if measurement(its).is_some() && its.iter().any(|i| bare_group(i) || matches!(i, Item::Bracket(_))) {
+            return self.marked(its, &form);
         }
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
@@ -260,6 +272,46 @@ impl Tr<'_> {
                 let e = edges(self, 0)?;
                 Ok((format!("{e}.with_length({lo}, {hi}, {})", if f.starts_with("NOT") { "True" } else { "False" }), Kind::Edges))
             }
+            // the whole edges of A on an edge of B over a run; with ENDPOINT also (only) those that meet one end to end
+            // (deck-check does not run an end on the middle of an edge)
+            "L TOUCH EDGE L" | "L NOT TOUCH EDGE L" | "L TOUCH EDGE L ENDPOINT ONLY" | "L TOUCH EDGE L ENDPOINT ALSO" | "L NOT TOUCH EDGE L ENDPOINT ALSO" => {
+                let (a, b) = (edges(self, 0)?, edges(self, 1)?);
+                let want = if form.starts_with("L NOT") { "False" } else { "True" };
+                let ends = if form.ends_with("ONLY") { "\"only\"" } else if form.ends_with("ALSO") { "\"also\"" } else { "None" };
+                Ok((format!("touching({a}, {b}, {want}, {ends})"), Kind::Edges))
+            }
+            "L OR EDGE L" => {
+                let (a, b) = (edges(self, 0)?, edges(self, 1)?);
+                Ok((format!("({a} + ({b} - {a}))"), Kind::Edges))
+            }
+            // the polygons of A with an edge of B on their boundary over a run
+            "L WITH EDGE L" | "L NOT WITH EDGE L" => {
+                let (a, b) = (region(self, 0)?, edges(self, 1)?);
+                Ok((format!("with_edge({a}, {b}, {})", if form.starts_with("L NOT") { "False" } else { "True" }), Kind::Region))
+            }
+            "FLATTEN L" => self.operand(ops[0]),
+            // partly inside: some area in common, not all
+            "L CUT L" | "L NOT CUT L" => {
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let cut = self.fresh(format!("{a}.merged(True, 0).not_outside({b}).not_inside({b})"));
+                Ok((if form == "L CUT L" { cut } else { format!("({a} - {cut})") }, Kind::Region))
+            }
+            f if f.starts_with("CONVEX EDGE L ") => {
+                let a = region(self, 0)?;
+                let c = self.convex(its).ok_or_else(|| format!("not translated: {form}"))?;
+                Ok((format!("convex({a}, {c})"), Kind::Edges))
+            }
+            // the polygons of A with so many others whose box's middle is so near theirs
+            f if f.starts_with("WITH NEIGHBOR L ") => {
+                let t: Vec<&str> = f.split(' ').skip(3).collect();
+                let t = if t.first() == Some(&"L") { &t[1..] } else { &t[..] };
+                let [c, "n", "SPACE", near @ ("<" | "<="), "n", "CENTERS"] = t else { return Err(format!("not translated: {form}")) };
+                let a = region(self, 0)?;
+                let b = if ops.len() > 1 { region(self, 1)? } else { "None".into() };
+                // twice the distance, to a thousandth of a unit, as deck-check takes it
+                let lim = (2.0 * nums[1] * self.per_um * 1000.0).round() / 1000.0;
+                Ok((format!("neighbours({a}, {b}, \"{c}\", {}, \"{near}\", {lim:?})", nums[0].round() as i64), Kind::Region))
+            }
             // the parts of A's edges on an edge of B; NOT: the rest
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (edges(self, 0)?, edges(self, 1)?);
@@ -344,9 +396,20 @@ impl Tr<'_> {
             "L NOT OUTSIDE L" => select(self, "not_outside"),
             "L ENCLOSE L" => select(self, "covering"),
             "L NOT ENCLOSE L" => select(self, "not_covering"),
-            "SIZE L BY n" => {
+            // TRUNCATE acts on acute corners only, and deck-check does not run it on angled shapes. UNDEROVER: in, then out
+            f if f.starts_with("SIZE L BY ") || f.starts_with("L SIZE BY ") => {
+                let w: Vec<&str> = f.split(' ').skip(3).collect();
+                let (neg, w) = if w.first() == Some(&"-") { (true, &w[1..]) } else { (false, &w[..]) };
+                let d = self.units(nums.first().copied().unwrap_or(0.0)) * if neg { -1 } else { 1 };
+                let w = if let ["n", "TRUNCATE", "n", r @ ..] = w { r } else if let ["n", r @ ..] = w { r } else { return Err(format!("not translated: {form}")) };
+                let steps = match w {
+                    [] => format!(".sized({d})"),
+                    ["UNDEROVER"] if !neg => format!(".sized({}).sized({d})", -d),
+                    ["OVERUNDER"] if !neg => format!(".sized({d}).sized({})", -d),
+                    _ => return Err(format!("not translated: {form}")),
+                };
                 let a = region(self, 0)?;
-                Ok((format!("{a}.sized({})", self.units(nums[0])), Kind::Region))
+                Ok((format!("{a}{steps}"), Kind::Region))
             }
             f if f.starts_with("AREA L ") => {
                 let (lo, hi) = self.limits(f, &nums, self.per_um * self.per_um)?;
@@ -355,6 +418,91 @@ impl Tr<'_> {
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
+    }
+
+    /// EXT, INT or ENC with one operand marked, giving edges of that operand: `[A]` the measured parts, `(A)` the rest. With
+    /// OPPOSITE only, one limit, and the options deck-check reads for it.
+    fn marked(&mut self, its: &[Item], form: &str) -> Result<(String, Kind), String> {
+        let refuse = |why: &str| Err(format!("not translated: {form} ({why})"));
+        let (kind, ops) = measurement(its).expect("the caller checked");
+        let (head, opts) = check_head(its).expect("a measurement has a comparison");
+        let on: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
+        let [target] = on[..] else { return refuse("both operands marked") };
+        if !opts.iter().any(|o| o == "OPPOSITE") {
+            return refuse("marked, without OPPOSITE");
+        }
+        if let Some(o) = opts.iter().find(|o| !["OPPOSITE", "SYMMETRIC", "MEASURE", "ALL", "ABUT > 0 < 90", "ABUT < 90", "ABUT == 0"].contains(&o.as_str())) {
+            return refuse(&format!("marked, option {o}"));
+        }
+        let at = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found one");
+        let (Some(Item::Cmp(c)), Some(n)) = (its.get(at), its.get(at + 1).and_then(|i| self.num(i))) else { return refuse("the limit") };
+        let d = match c.as_str() {
+            _ if head.matches(" n").count() != 1 => return refuse("a range"),
+            "<" => self.units(n),
+            "<=" | "==" => self.units(n) + 1,
+            _ => return refuse("the comparison"),
+        };
+        // a bracket first in EXT or INT is measured by the path of the pairs themselves, which takes no edges at distance 0
+        let pairs_path = kind != "ENC" && matches!(ops[0], Item::Bracket(_)) && !opts.iter().any(|o| o == "ABUT == 0" || o == "ABUT > 0 < 90");
+        let every = pairs_path && opts.iter().any(|o| o == "MEASURE");
+        let abut = !pairs_path && c != "==" && opts.iter().any(|o| o == "ABUT < 90" || o == "ABUT == 0");
+        let mut vs = Vec::new();
+        for o in &ops {
+            let (v, k) = match o {
+                Item::Group(g) | Item::Bracket(g) => self.expr(g).map(|(c, k)| (self.fresh(c), k))?,
+                o => self.operand(o)?,
+            };
+            if k == Kind::Pairs {
+                return refuse("on a check's output");
+            }
+            vs.push(v);
+        }
+        let py = |b: bool| if b { "True" } else { "False" };
+        Ok((
+            format!(
+                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {})",
+                vs[0],
+                vs.get(1).map_or("None", |v| v),
+                py(bare_group(ops[target])),
+                py(c == "=="),
+                py(abut),
+                py(every)
+            ),
+            Kind::Edges,
+        ))
+    }
+
+    /// The constraints of CONVEX EDGE as Python lists: the two angles, the two neighbours' lengths, the edge's own, the number
+    /// of convex ends.
+    fn convex(&self, its: &[Item]) -> Option<String> {
+        let at = its.iter().position(|i| matches!(i, Item::Layer(_) | Item::Group(_)))? + 1;
+        let mut by: HashMap<String, Vec<String>> = HashMap::new();
+        let mut key = "COUNT".to_string();
+        let mut i = at;
+        while i < its.len() {
+            match (&its[i], its.get(i + 1).and_then(|x| self.num(x))) {
+                (Item::Words(w), _) => {
+                    key = w.join(" ");
+                    if !["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2", "WITH LENGTH"].contains(&key.as_str()) {
+                        return None;
+                    }
+                    i += 1;
+                }
+                (Item::Cmp(c), Some(v)) if ["<", "<=", ">", ">=", "=="].contains(&c.as_str()) => {
+                    let v = if key.contains("LENGTH") { self.units(v).to_string() } else { format!("{v:?}") };
+                    by.entry(key.clone()).or_default().push(format!("(\"{c}\", {v})"));
+                    i += 2;
+                }
+                _ => return None,
+            }
+        }
+        let has = |k: &str| by.contains_key(k);
+        let ends = ["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2"].iter().any(|k| has(k));
+        if has("COUNT") == (has("ANGLE1") || has("ANGLE2")) || (has("COUNT") && ends) {
+            return None;
+        }
+        let l = |k: &str| format!("[{}]", by.get(k).map_or(String::new(), |v| v.join(", ")));
+        Some(["ANGLE1", "ANGLE2", "LENGTH1", "LENGTH2", "WITH LENGTH", "COUNT"].map(l).join(", "))
     }
 
     /// The EXT / INT / ENC checks listed at [`Self::expr`]; `None` for any other form. The options read, as deck-check
@@ -374,7 +522,7 @@ impl Tr<'_> {
     /// - `EXTENDED SYMMETRIC v`, with OPPOSITE: both edges longer by v / 2 at each end before they are paired; and an edge
     ///   layer as an operand, with OPPOSITE: `facing`, on the edges themselves, measured through anything.
     /// - `REGION`, with OPPOSITE: the area between each pair over the run they share, measured through anything too. `SPACE` (EXT of one layer): only
-    ///   pairs between two polygons.
+    ///   pairs between two polygons; `NOTCH`: only pairs within one.
     ///
     /// EXT of two layers without MEASURE ALL is three parts, as deck-check reads it: the pairs between the edge parts
     /// of each layer that the other leaves open on their outer side (an edge buried in the other layer, as at a
@@ -395,6 +543,7 @@ impl Tr<'_> {
         let base = head.trim_end_matches(" <= n").trim_end_matches(" < n").trim_end_matches(" == n");
         let call = match base {
             "EXT L" if opts.split(' ').any(|o| o == "SPACE") => "isolated_check",
+            "EXT L" if opts.split(' ').any(|o| o == "NOTCH") => "notch_check",
             "EXT L" => "space_check",
             "INT L" => "width_check",
             "EXT L L" => "separation_check",
@@ -421,6 +570,7 @@ impl Tr<'_> {
                 }
                 ["SYMMETRIC", ..] => symmetric = true,
                 ["SPACE", ..] if call == "isolated_check" => {}
+                ["NOTCH", ..] if call == "notch_check" => {}
                 ["REGION", ..] => area = true,
                 // ENC: what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule
                 // that has none and a shape partly outside
@@ -538,14 +688,18 @@ impl Tr<'_> {
             format!(
                 "{}.{call}({other}{d}, metrics={metric}, shielded={shielded}, zero_distance_mode=db.Region.{zero}){end}",
                 // with shielding off, or between polygons only, KLayout takes the shapes as drawn: merged first
-                if call == "isolated_check" || through { format!("{}.merged(True, 0)", vs[0]) } else { vs[0].clone() }
+                if call == "isolated_check" || call == "notch_check" || through { format!("{}.merged(True, 0)", vs[0]) } else { vs[0].clone() }
             ),
             kind,
         )))
     }
 }
 
-const PRELUDE: &str = r#"import klayout.db as db
+const PRELUDE: &str = r#"from bisect import bisect_left
+from math import atan2, ceil, degrees, gcd, sqrt
+
+import klayout.db as db
+
 ly = db.Layout()
 ly.read(gds)  # noqa: F821  (-rd gds=...)
 try:
@@ -634,19 +788,8 @@ def open_edges(e, m, whole):
     if not whole:
         part.merged_semantics = False
         return part
-    lines = {}
-    for x in part.each():
-        v = x.p1.x == x.p2.x
-        lo, hi = sorted((x.p1.y, x.p2.y) if v else (x.p1.x, x.p2.x))
-        lines.setdefault((v, x.p1.x if v else x.p1.y), []).append((lo, hi))
-    out = db.Edges()
-    out.merged_semantics = False
-    for x in e.each():
-        v = x.p1.x == x.p2.x
-        lo, hi = sorted((x.p1.y, x.p2.y) if v else (x.p1.x, x.p2.x))
-        if any(a < hi and lo < b for a, b in lines.get((v, x.p1.x if v else x.p1.y), ())):
-            out.insert(x)
-    return out
+    lines = Lines(part)
+    return raw_edges(x for x in e.each() if lines.shares(x))
 
 
 def facing(check, a, b, d, x, every):
@@ -667,6 +810,165 @@ def facing(check, a, b, d, x, every):
     if b is None:
         return getattr(longer(ea), check)(d, **more)
     return getattr(longer(ea), check)(longer(eb), d, **more)
+
+
+HOLDS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "==": lambda a, b: a == b}
+
+
+def on_line(x):
+    """The line an edge lies on, and where on it."""
+    d = x.d()
+    g = gcd(d.x, d.y)
+    u, v = d.x // g, d.y // g
+    if (u, v) < (0, 0):
+        u, v = -u, -v
+    return (u, v, u * x.p1.y - v * x.p1.x), sorted((u * x.p1.x + v * x.p1.y, u * x.p2.x + v * x.p2.y))
+
+
+class Lines:
+    """Edges by the line they lie on: whether one shares a run with any of them."""
+
+    def __init__(self, e):
+        self.at = {}
+        for x in e.each():
+            k, (lo, hi) = on_line(x)
+            self.at.setdefault(k, []).append((lo, hi))
+        for k, v in self.at.items():
+            v.sort()
+            m = [list(v[0])]
+            for lo, hi in v[1:]:
+                if lo <= m[-1][1]:
+                    m[-1][1] = max(m[-1][1], hi)
+                else:
+                    m.append([lo, hi])
+            self.at[k] = m
+
+    def shares(self, x):
+        k, (lo, hi) = on_line(x)
+        v = self.at.get(k, ())
+        i = bisect_left(v, [hi]) - 1
+        return i >= 0 and v[i][1] > lo
+
+
+def raw_edges(xs):
+    r = db.Edges(list(xs))
+    r.merged_semantics = False
+    return r
+
+
+def touching(a, b, want, ends):
+    """The edges of a that share a run with one of b; ends "also": or meet one end to end, "only": meet one so and share none."""
+    lines, at = Lines(b), {}
+    if ends:
+        for y in b.each():
+            for p in (y.p1, y.p2):
+                at.setdefault((p.x, p.y), []).append(y)
+
+    def runs_with(x, y):
+        (k, (a0, a1)), (m, (b0, b1)) = on_line(x), on_line(y)
+        return k == m and a0 < b1 and b0 < a1
+
+    def yes(x):
+        run = lines.shares(x)
+        if not ends:
+            return run
+        met = any(not runs_with(x, y) for p in (x.p1, x.p2) for y in at.get((p.x, p.y), ()))
+        return (met and not run) if ends == "only" else (met or run)
+
+    return raw_edges(x for x in a.each() if yes(x) == want)
+
+
+def with_edge(a, e, want):
+    lines = Lines(e)
+    return db.Region([p for p in a.merged(True, 0).each() if any(lines.shares(x) for x in p.each_edge()) == want])
+
+
+def measured(kind, a, b, target, rest, d, exact, abut, every):
+    """The parts of the edges of the target operand in a pair under d apart, square across (at d - 1, exact); rest: the others."""
+    ea, eb = edges_of(a), None if b is None else edges_of(b)
+    whole = eb if target else ea
+    more = {"metrics": db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
+    fa, fb = ea, eb
+    if kind == "EXT" and b is not None and not every:
+        fa = open_edges(ea, b, False) if isinstance(b, db.Region) else ea
+        fb = open_edges(eb, a, False) if isinstance(a, db.Region) else eb
+    if kind == "ENC":
+        # the outside of a facing the inside of b: as EXT with the edges of b turned round, a where it lies in b
+        fa = ea - open_edges(ea, b, False) if isinstance(b, db.Region) else ea
+        fb = raw_edges(x.swapped_points() for x in eb.each())
+    if b is not None:
+        p = fa.overlap_check(fb, d, **more) if kind == "INT" else fa.separation_check(fb, d, **more)
+    elif kind == "INT" and isinstance(a, db.Region):
+        p = a.merged(True, 0).width_check(d, shielded=False, **more)
+    else:
+        p = fa.width_check(d, **more) if kind == "INT" else fa.space_check(d, **more)
+    if exact:
+        p = p.with_distance(d - 1, False)
+    parts = p.edges() if b is None else p.second_edges() if target else p.first_edges()
+    if abut and b is not None and kind != "INT":
+        s, on = (1 if kind == "ENC" else -1), by_way(eb)
+        for k, x in by_way(ea).items():
+            if (s * k[0], s * k[1]) in on:
+                parts += x & on[(s * k[0], s * k[1])]
+    return whole - parts if rest else whole & parts
+
+
+def convex(a, angle1, angle2, len1, len2, own, count):
+    """The edges of a by the angle inside the shape at each end and the length of the edge there; which end is the first is
+    not settled, so an edge that meets different constraints one way round only is said on the log."""
+    def ok(v, cs):
+        return all(HOLDS[c](v, n) for c, n in cs)
+
+    def inside(x, y):
+        u, v = x.d(), y.d()
+        t = degrees(atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y))
+        return round(180.0 + t, 6)  # KLayout keeps the shape on the right of each edge
+
+    out = []
+    for p in a.merged(True, 0).each():
+        for r in [list(p.each_edge(0))] + [list(p.each_edge(h + 1)) for h in range(p.holes())]:
+            for i, x in enumerate(r):
+                if not ok(x.length(), own):
+                    continue
+                before, after = r[i - 1], r[(i + 1) % len(r)]
+                p1, p2 = inside(before, x), inside(x, after)
+                if count:
+                    if ok((p1 < 180) + (p2 < 180), count):
+                        out.append(x)
+                    continue
+                e1, e2 = (p1, before.length()), (p2, after.length())
+                one, two = [ok(s[0], angle1) and ok(s[1], len1) and ok(t[0], angle2) and ok(t[1], len2) for s, t in ((e1, e2), (e2, e1))]
+                if one != two:
+                    print(f"CONVEX EDGE at {x}: meets its constraints one way round only, not settled")
+                if one or two:
+                    out.append(x)
+    return raw_edges(out)
+
+
+def neighbours(a, b, cmp, n, near, lim):
+    """The polygons of a with a number of others (of b, or of a) whose box's middle is within lim, all lengths doubled."""
+    def middle(p):
+        q = p.bbox()
+        return q.left + q.right, q.bottom + q.top
+
+    pa = list(a.merged(True, 0).each())
+    pb = pa if b is None else list(b.merged(True, 0).each())
+    s, at = max(1, ceil(lim)), {}
+    for i, p in enumerate(pb):
+        x, y = middle(p)
+        at.setdefault((x // s, y // s), []).append((x, y, i))
+    out = []
+    for k, p in enumerate(pa):
+        x, y = middle(p)
+        c = 0
+        for gx in range(x // s - 1, x // s + 2):
+            for gy in range(y // s - 1, y // s + 2):
+                for u, v, i in at.get((gx, gy), ()):
+                    if not (b is None and i == k):
+                        c += HOLDS[near](sqrt((u - x) ** 2 + (v - y) ** 2), lim)
+        if HOLDS[cmp](c, n):
+            out.append(p)
+    return db.Region(out)
 
 
 def opened(a, w):
@@ -863,7 +1165,7 @@ mod tests {
         assert!(s.contains(".width_check(40, metrics=db.Region.Projection, shielded=True,"), "{s}");
         assert!(s.contains(".enclosed_check(v2, 21, metrics=db.Region.Projection"), "{s}");
         // with no ABUT, no pair at distance 0 (KLayout's own default takes kissing corners in)
-        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 4, "{s}");
+        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 5, "{s}");
         // ABUT < 90 alone: abutting edges; with SINGULAR, corner point-touches too; MEASURE ALL: shielding off
         assert!(s.contains("shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
         assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
@@ -882,7 +1184,7 @@ mod tests {
         assert!(why["X.15"].is_some(), "{why:?}");
         assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
-        assert!(why["X.5"].is_some_and(|w| w.contains("option NOTCH")), "{why:?}");
+        assert!(why["X.5"].is_none() && s.contains(".notch_check(30, metrics=db.Region.Euclidian"), "{why:?}");
         for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16", "X.17"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
@@ -945,18 +1247,44 @@ mod tests {
     #[test]
     fn widened_and_edge_layer_checks() {
         let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\nE = LENGTH A < 0.05\n\
-                    R.01 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\nR.02 { EXT A B < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    R.01 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 }\nR.02 { EXT A B < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 }\n\
                     R.03 { INT E == 0.02 ABUT < 90 OPPOSITE }\nR.04 { EXT E B < 0.02 ABUT < 90 OPPOSITE MEASURE ALL }\nR.05 { EXPAND EDGE E BY 0.01 }\n\
-                    R.21 { EXT A < 0.04 OPPOSITE EXTENDED 0.016 }\nR.22 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 REGION }\n\
-                    R.23 { INT (A) == 0.02 ABUT < 90 OPPOSITE }\nR.24 { EXT E < 0.02 ABUT < 90 SINGULAR }\nR.25 { EXT (A) B < 0.02 ABUT < 90 OPPOSITE }\n";
+                    R.21 { EXT A < 0.04 OPPOSITE EXTENDED 0.018 }\nR.22 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.018 REGION }\n\
+                    R.23 { INT (A) == 0.02 ABUT < 90 SINGULAR }\nR.24 { EXT E < 0.02 ABUT < 90 SINGULAR }\nR.25 { EXT (A) (B) < 0.02 ABUT < 90 OPPOSITE }\n";
         let got = emit_deck(deck, &["R."]);
         let s = &got.script;
         for (r, why) in &got.rules {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
         for has in [
-            "facing(\"space_check\", v1, None, 40, 8, False)", "facing(\"separation_check\", v1, v2, 40, 8, False)", ", None, 21, 0, False).with_distance(20, False)",
+            "facing(\"space_check\", v1, None, 40, 9, False)", "facing(\"separation_check\", v1, v2, 40, 9, False)", ", None, 21, 0, False).with_distance(20, False)",
             ", v2, 20, 0, True)", ".extended(0, 0, 10, 10, False)",
+        ] {
+            assert!(s.contains(has), "{has}\n{s}");
+        }
+    }
+
+    /// Edges that touch, marked operands, CONVEX EDGE, the ways to size, WITH NEIGHBOR, a number written as a sum.
+    #[test]
+    fn touching_marked_convex_and_sizing_forms() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { A TOUCH EDGE B ENDPOINT ONLY }\nR.02 { A NOT TOUCH EDGE B }\nR.03 { A NOT WITH EDGE B }\nR.04 { INT (A) == 0.02 ABUT < 90 OPPOSITE }\n\
+                    R.05 { ENC [A] B < 0.02 ABUT < 90 OPPOSITE }\nR.06 { EXT [A] B < 0.02 ABUT < 90 OPPOSITE MEASURE ALL }\n\
+                    R.07 { CONVEX EDGE A ANGLE1 < 180 LENGTH1 >= 0.02 ANGLE2 < 180 LENGTH2 >= 0.02 WITH LENGTH <= 0.05 }\nR.08 { CONVEX EDGE A == 2 WITH LENGTH <= 0.05 }\n\
+                    R.09 { SIZE A BY ((0.05-0.01)/2) TRUNCATE ((0.05-0.01)/2) UNDEROVER }\nR.10 { A SIZE BY - 0.01 }\nR.11 { WITH NEIGHBOR A > 1 SPACE < 0.1 CENTERS }\n\
+                    R.12 { EXT A < 0.02 NOTCH ABUT < 90 SINGULAR }\nR.13 { A LENGTH == 0.02 }\nR.14 { A CUT B }\nR.15 { A OR EDGE B }\n\
+                    R.21 { CONVEX EDGE A LENGTH1 < 0.02 }\nR.22 { SIZE A BY 0.01 INSIDE OF B }\nR.23 { WITH NEIGHBOR A > 1 SPACE < 0.1 CENTERS NOT CONNECTED }\n\
+                    R.24 { EXT [A] < 0.02 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.01 }\n";
+        let got = emit_deck(deck, &["R."]);
+        let s = &got.script;
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [
+            ", True, \"only\")", ", False, None)", "measured(\"INT\", ", ", None, 0, True, 21, True, False, False)", "0, False, 20, False, True, False)",
+            "0, False, 20, False, False, True)", "convex(v1, [(\"<\", 180.0)], [(\"<\", 180.0)], [(\">=\", 20)], [(\">=\", 20)], [(\"<=\", 50)], [])",
+            "convex(v1, [], [], [], [], [(\"<=\", 50)], [(\"==\", 2.0)])", "v1.sized(-20).sized(20)", "v1.sized(-10)", "neighbours(v1, None, \">\", 1, \"<\", 200.0)",
+            ".notch_check(20, ", ".with_length(20, 21, False)",
         ] {
             assert!(s.contains(has), "{has}\n{s}");
         }
