@@ -868,9 +868,9 @@ impl Tr<'_> {
                 ["SPACE", ..] if call == "isolated_check" => {}
                 ["NOTCH", ..] if call == "notch_check" => {}
                 ["REGION", ..] => area = true,
-                // ENC: what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule
-                // that has none and a shape partly outside
-                ["INSIDE", "ALSO", ..] if call == "enclosed_check" => i += 1,
+                // what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule that has
+                // none and a shape partly outside (ENC) or layers that overlap (EXT)
+                ["INSIDE", "ALSO", ..] if ["enclosed_check", "separation_check"].contains(&call) => i += 1,
                 ["EXTENDED", ..] => extended = true,
                 ["MEASURE", "ALL", ..] => {
                     all = true;
@@ -1840,7 +1840,7 @@ mod tests {
     }
 
     /// The forms that read a cell's layers, a rectangle and an angle range, each as deck-check reads it; the same words
-    /// where deck-check has another reading or none (a WITH LAYER that is derived, INSIDE ALSO on EXT, an angle
+    /// where deck-check has another reading or none (a WITH LAYER that is derived, INSIDE ALSO on INT, an angle
     /// range not of 0, 45 and 90) leave the rule out.
     #[test]
     fn cell_rectangle_and_angle_forms() {
@@ -1849,15 +1849,15 @@ mod tests {
                     R.3 { A NOT INSIDE CELL \"*\" WITH LAYER WD }\nR.4 { NOT RECTANGLE A ORTHOGONAL ONLY }\n\
                     R.5 { RECTANGLE A == 0.02 BY == 0.03 }\nR.6 { ENC A B < 0.02 ABUT < 90 SINGULAR INSIDE ALSO }\n\
                     R.7 { EXT A B < 0.02 ABUT < 90 SINGULAR INSIDE ALSO }\nR.8 { ANGLE A > 0 < 45 }\nR.9 { ANGLE A > 10 < 45 }\n\
-                    R.10 { ENC A B < 0.02 ABUT < 90 SINGULAR }\n";
+                    R.10 { ENC A B < 0.02 ABUT < 90 SINGULAR }\nR.11 { INT A B < 0.02 ABUT < 90 INSIDE ALSO }\n";
         let got = emit_deck(deck, &["R."]);
         let s = &got.script;
         let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
-        for r in ["R.1", "R.2", "R.4", "R.5", "R.6", "R.8", "R.10"] {
+        for r in ["R.1", "R.2", "R.4", "R.5", "R.6", "R.7", "R.8", "R.10"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
         assert!(why["R.3"].is_some_and(|w| w.contains("WD is not a drawn layer")), "{why:?}");
-        assert!(why["R.7"].is_some_and(|w| w.contains("option INSIDE")), "{why:?}");
+        assert!(why["R.11"].is_some_and(|w| w.contains("option INSIDE")), "{why:?}");
         assert!(why["R.9"].is_some_and(|w| w.contains("ANGLE")), "{why:?}");
         assert!(s.contains("= absent(v2, \"W\")") && s.contains("emit(\"R.1\", (v1 if v3 else db.Region()))"), "{s}");
         assert!(s.contains("emit(\"R.2\", db.Region())"), "{s}");

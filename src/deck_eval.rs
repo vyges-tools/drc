@@ -4565,6 +4565,17 @@ impl Ctx<'_> {
             }
             return Ok(Some(found));
         }
+        // EXT A B ... INSIDE ALSO: the same. It can add only where the two layers share an area, so without one the check is the
+        // one without it; with one, a pair found stands (not its region: that would be a layer with parts left out).
+        if form.starts_with("EXT L L ") && form.contains("INSIDE ALSO") && !bracket && ops.len() == 2 {
+            let shared = self.expr(&[ops[0].clone(), Item::Words(vec!["AND".into()]), ops[1].clone()])?;
+            let apart = as_polygons(shared)?.is_empty();
+            let found = self.expr(&without(&["INSIDE", "ALSO"]))?;
+            if !apart && (has("REGION") || !matches!(&found, Value::Results(r) if !r.is_empty())) {
+                return Err(format!("form not run: {form} with the two layers overlapping (what INSIDE ALSO adds is not settled)"));
+            }
+            return Ok(Some(found));
+        }
         if strips_form(&form) {
             let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
             return self.centre_strips(its, &form, &ops, &nums).map(Some);
@@ -11139,5 +11150,23 @@ mod tests {
             assert_eq!(one(&format!("EXT A B < 0.05 {o}OPPOSITE MEASURE ALL"), &a, &b), Ok(1), "{o}");
             assert_eq!(one(&format!("EXT A B < 0.03 {o}OPPOSITE MEASURE ALL"), &a, &b), Ok(0), "{o}");
         }
+    }
+
+    /// EXT with INSIDE ALSO: the check without it where the layers share no area; where they do, a pair found stands, and
+    /// with none found, or with REGION, the rule is not run.
+    #[test]
+    fn spacing_with_inside_also() {
+        let a = [rect(0, 0, 100, 100)];
+        for o in ["ABUT < 90 SINGULAR INSIDE ALSO", "ABUT < 90 OPPOSITE INSIDE ALSO SINGULAR"] {
+            let f = |b: &[Vec<(i32, i32)>]| one(&format!("EXT A B < 0.03 {o}"), &a, b);
+            assert_eq!(f(&[rect(120, 0, 200, 100)]), Ok(1), "near");
+            assert_eq!(f(&[rect(150, 0, 200, 100)]), Ok(0), "far");
+            assert_eq!(f(&[rect(100, 0, 200, 100)]), Ok(1), "abutting");
+            assert_eq!(f(&[rect(50, 0, 200, 100), rect(-50, 0, -10, 100)]), Ok(1), "overlapping, and a pair elsewhere");
+            assert!(f(&[rect(50, 0, 200, 100)]).is_err(), "overlapping, no pair");
+        }
+        let region = |b: &[Vec<(i32, i32)>]| one("EXT A B < 0.03 OPPOSITE REGION INSIDE ALSO", &a, b);
+        assert_eq!(region(&[rect(120, 0, 200, 100)]), Ok(1));
+        assert!(region(&[rect(50, 0, 200, 100), rect(-50, 0, -10, 100)]).is_err());
     }
 }
