@@ -297,8 +297,15 @@ impl Tr<'_> {
                 Ok((if form == "L CUT L" { cut } else { format!("({a} - {cut})") }, Kind::Region))
             }
             f if f.starts_with("CONVEX EDGE L ") => {
-                let a = region(self, 0)?;
                 let c = self.convex(its).ok_or_else(|| format!("not translated: {form}"))?;
+                // of an edge layer a free end is at angle 0: those that turn into another of the layer
+                if let (e, Kind::Edges) = self.operand(ops[0])? {
+                    if ["[(\">=\", 0.0)], [(\">\", 0.0)], [], [], [], []", "[(\">\", 0.0)], [(\">=\", 0.0)], [], [], [], []"].contains(&c.as_str()) {
+                        return Ok((format!("turning({e})"), Kind::Edges));
+                    }
+                    return Err(format!("not translated: {form} (of an edge layer)"));
+                }
+                let a = region(self, 0)?;
                 Ok((format!("convex({a}, {c})"), Kind::Edges))
             }
             // the polygons of A with so many others whose box's middle is so near theirs
@@ -390,6 +397,27 @@ impl Tr<'_> {
                 }
                 Ok((format!("{a}.grid_check({0}, {0})", nums[0] as i64), Kind::Pairs))
             }
+            // the polygons of A sharing a run of edge with B from outside, none of its area (deck-check does not run a polygon
+            // that does both, nor a touch at a point)
+            "L TOUCH L" | "TOUCH L L" | "L NOT TOUCH L" => {
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let on = self.fresh(format!("with_edge({a}, edges_of({b}), True).not_overlapping({b})"));
+                Ok((if form == "L NOT TOUCH L" { format!("({a}.merged(True, 0) - {on})") } else { on }, Kind::Region))
+            }
+            // the polygons of A by the number of polygons of B met, touched or held
+            f if ["L INTERACT L ", "L NOT INTERACT L ", "L TOUCH L ", "L ENCLOSE L "].iter().any(|h| f.starts_with(h)) => {
+                let w: Vec<&str> = f.split(' ').filter(|x| !["L", "NOT"].contains(x)).collect();
+                let (how, c, points) = match w[..] {
+                    [how, c @ ("<" | "<=" | ">" | ">=" | "=="), "n"] => (how, c, false),
+                    ["INTERACT", c @ ("<" | "<=" | ">" | ">=" | "=="), "n", "SINGULAR", "ALSO"] => ("INTERACT", c, true),
+                    _ => return Err(format!("not translated: {form}")),
+                };
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let want = if f.starts_with("L NOT") { "False" } else { "True" };
+                let how = if points { "POINTS" } else { how };
+                Ok((format!("counted({a}, {b}, \"{how}\", \"{c}\", {}, {want})", nums[0].round() as i64), Kind::Region))
+            }
+            "EXTENT" => Ok(("everything()".into(), Kind::Region)),
             "L INSIDE L" => select(self, "inside"),
             "L NOT INSIDE L" => select(self, "not_inside"),
             "L OUTSIDE L" => select(self, "outside"),
@@ -883,6 +911,52 @@ def with_edge(a, e, want):
     return db.Region([p for p in a.merged(True, 0).each() if any(lines.shares(x) for x in p.each_edge()) == want])
 
 
+def counted(a, b, how, cmp, n, want):
+    """The polygons of a by how many of b each meets (area or a run of edge in common; POINTS: a point too), touches, encloses."""
+    sb, out = db.Shapes(), []
+    sb.insert(b.merged(True, 0))
+
+    def meets(p, q):
+        u, v = p.bbox(), q.bbox()
+        if p.is_box() and q.is_box():
+            ox, oy = min(u.right, v.right) - max(u.left, v.left), min(u.top, v.top) - max(u.bottom, v.bottom)
+            area, run = min(ox, oy) > 0, min(ox, oy) == 0 and max(ox, oy) > 0
+        else:
+            area = not (db.Region(p) & db.Region(q)).is_empty()
+            lines = None if area else Lines(db.Region(q).edges())
+            run = not area and any(lines.shares(x) for x in p.each_edge())
+        if how == "TOUCH":
+            return run
+        return area or run or (how == "POINTS" and not db.Region(p).interacting(db.Region(q)).is_empty())
+
+    for p in a.merged(True, 0).each():
+        near = [s.polygon for s in sb.each_touching(p.bbox())]
+        if how == "ENCLOSE":
+            k = sum(q.bbox().inside(p.bbox()) and (db.Region(q) - db.Region(p)).is_empty() for q in near)
+        else:
+            k = sum(meets(p, q) for q in near)
+        if HOLDS[cmp](k, n) == want:
+            out.append(p)
+    return db.Region(out)
+
+
+def turning(e):
+    """The edges that meet another of the layer at an angle, at one end or both."""
+    at = {}
+    for x in e.each():
+        for p in (x.p1, x.p2):
+            at.setdefault((p.x, p.y), set()).add(on_line(x)[0][:2])
+    return raw_edges(x for x in e.each() if any(len(at[p.x, p.y]) > 1 for p in (x.p1, x.p2)))
+
+
+def everything():
+    """The box around every shape drawn, on a layer of the deck or not."""
+    b = db.Box()
+    for li in ly.layer_indexes():
+        b += db.Region(cell.begin_shapes_rec(li)).bbox()
+    return db.Region(b.transformed(T)) if not b.empty() else db.Region()
+
+
 def measured(kind, a, b, target, rest, d, exact, abut, every):
     """The parts of the edges of the target operand in a pair under d apart, square across (at d - 1, exact); rest: the others."""
     ea, eb = edges_of(a), None if b is None else edges_of(b)
@@ -1287,6 +1361,25 @@ mod tests {
             ".notch_check(20, ", ".with_length(20, 21, False)",
         ] {
             assert!(s.contains(has), "{has}\n{s}");
+        }
+    }
+
+    /// TOUCH, the forms that count, EXTENT, and CONVEX EDGE of an edge layer.
+    #[test]
+    fn touch_and_counted_forms() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { A TOUCH B }\nR.02 { A NOT TOUCH B }\nR.03 { A INTERACT B == 2 }\nR.04 { A NOT INTERACT B > 1 }\nR.05 { A TOUCH B >= 1 }\n\
+                    R.06 { A ENCLOSE B < 3 }\nR.07 { A INTERACT B == 1 SINGULAR ALSO }\nR.08 { EXTENT }\n\
+                    R.09 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 >= 0 ANGLE2 > 0 }\nR.21 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 > 90 ANGLE2 > 0 }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [
+            "with_edge(v1, edges_of(v2), True).not_overlapping(v2)", "counted(v1, v2, \"INTERACT\", \"==\", 2, True)", "\"INTERACT\", \">\", 1, False)",
+            "\"TOUCH\", \">=\", 1, True)", "\"ENCLOSE\", \"<\", 3, True)", "\"POINTS\", \"==\", 1, True)", "emit(\"R.08\", everything())", "turning(",
+        ] {
+            assert!(got.script.contains(has), "{has}\n{}", got.script);
         }
     }
 }
