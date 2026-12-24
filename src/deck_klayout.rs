@@ -187,6 +187,14 @@ impl Tr<'_> {
                 (quoted[0], quoted[1]) = (w, a);
             }
         }
+        // the operation written first: `COIN OUTSIDE EDGE A B` is `A COIN OUTSIDE EDGE B`
+        if let [Item::Words(w), Item::Layer(_) | Item::Group(_), Item::Layer(_) | Item::Group(_), ..] = &quoted[..] {
+            let k = w.join(" ");
+            let k = k.strip_prefix("NOT ").unwrap_or(&k);
+            if ["COIN OUTSIDE EDGE", "COIN INSIDE EDGE", "ENCLOSE", "CUT", "WITH EDGE", "INSIDE", "OUTSIDE", "TOUCH", "OR EDGE"].contains(&k) {
+                quoted.swap(0, 1);
+            }
+        }
         let its = &quoted[..];
         let form = level_form(its);
         if form.contains("INTERSECTING ONLY") {
@@ -318,7 +326,8 @@ impl Tr<'_> {
                 let (a, b) = (region(self, 0)?, edges(self, 1)?);
                 Ok((format!("edge_count({a}, {b}, \"{c}\", {}, {})", nums[0].round() as i64, if f.starts_with("L NOT") { "False" } else { "True" }), Kind::Region))
             }
-            "FLATTEN L" => self.operand(ops[0]),
+            "FLATTEN L" | "PUSH L" => self.operand(ops[0]),
+            f if f.starts_with("PUSH L LOCATE ") => self.operand(ops[0]),
             // partly inside: some area in common, not all
             "L CUT L" | "L NOT CUT L" => {
                 let (a, b) = (region(self, 0)?, region(self, 1)?);
@@ -352,6 +361,12 @@ impl Tr<'_> {
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 let (a, b) = (edges(self, 0)?, edges(self, 1)?);
                 Ok((format!("({a} {} {b})", if form.starts_with("L NOT") { "-" } else { "&" }), Kind::Edges))
+            }
+            // ... with B on the same side of the edge as A (INSIDE), or on the other (OUTSIDE)
+            "L COIN INSIDE EDGE L" | "L NOT COIN INSIDE EDGE L" | "L COIN OUTSIDE EDGE L" | "L NOT COIN OUTSIDE EDGE L" => {
+                let (a, b) = (edges(self, 0)?, edges(self, 1)?);
+                let py = |b: bool| if b { "True" } else { "False" };
+                Ok((format!("coin_side({a}, {b}, {}, {})", py(form.contains("INSIDE")), py(!form.starts_with("L NOT"))), Kind::Edges))
             }
             // the parts of A's edges with B on both sides, or on neither (one on B's boundary is neither; KLayout's
             // outside_part takes some of those in, so they are taken off by name). B merged: a seam between shapes as drawn is no
@@ -488,10 +503,17 @@ impl Tr<'_> {
                 let a = region(self, 0)?;
                 Ok((format!("{a}{steps}"), Kind::Region))
             }
-            f if f.starts_with("AREA L ") => {
+            f if f.starts_with("AREA L ") || f.starts_with("NOT AREA L ") => {
                 let (lo, hi) = self.limits(f, &nums, self.per_um * self.per_um)?;
                 let a = region(self, 0)?;
-                Ok((format!("{a}.merged(True, 0).with_area({lo}, {hi}, False)"), Kind::Region))
+                Ok((format!("{a}.merged(True, 0).with_area({lo}, {hi}, {})", if f.starts_with("NOT") { "True" } else { "False" }), Kind::Region))
+            }
+            // a strip w wide in the middle between the two edges of each pair
+            f if f.starts_with("INT L ") && f.contains(" n OPPOSITE REGION CENTERLINE n") && nums.len() == 2 => {
+                let plain = f.replacen(" REGION CENTERLINE n", "", 1);
+                let plain = plain.strip_suffix(" PARA ONLY").unwrap_or(&plain);
+                let (pairs, _) = self.check(plain, &ops, &nums[..1]).unwrap_or_else(|| Err(format!("not translated: {form}")))?;
+                Ok((format!("strips({pairs}, {})", self.units(nums[1])), Kind::Region))
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
@@ -716,9 +738,11 @@ impl Tr<'_> {
         if all && call != "separation_check" && !(call == "overlap_check" && opposite) {
             return refuse("MEASURE ALL");
         }
-        if area && !opposite {
-            return refuse("REGION without OPPOSITE");
+        // at exactly n the pairs are those square across (deck-check does not run a layout with a corner pair at n)
+        if equal && w == ["REGION"] {
+            opposite = true;
         }
+        // (without OPPOSITE the region of a pair is settled only in part: deck-check runs what does not depend on the rest)
         if equal && (!opposite || self.units(nums[0]) <= 0) {
             return refuse("== without OPPOSITE");
         }
@@ -1016,6 +1040,38 @@ def centres(a, side):
             print(f"EXTENTS ... CENTERS: the square in {b} is off the grid, left out")
             continue
         out.insert(db.Box(x // 2, y // 2, x // 2 + side, y // 2 + side))
+    return out.merged()
+
+
+def coin_side(a, b, same, want):
+    """The parts of a's edges on an edge of b running the same way (both shapes on one side) or the other way; or the rest."""
+    wa, wb, out = {}, {}, db.Edges()
+    for e, w in ((a, wa), (b, wb)):
+        for x in e.each():
+            d = x.d()
+            g = gcd(d.x, d.y)
+            w.setdefault((d.x // g, d.y // g), []).append(x)
+    for (u, v), xs in wa.items():
+        ys = db.Edges(wb.get((u, v) if same else (-u, -v), []))
+        out += (db.Edges(xs) & ys) if want else (db.Edges(xs) - ys)
+    return out
+
+
+def strips(pairs, w):
+    """A strip w wide halfway between the edges of each pair, over the run they share. One off the grid is said on the log."""
+    out = db.Region()
+    for q in pairs.each():
+        a, b = q.first.bbox(), q.second.bbox()
+        flat = a.height() == 0
+        lo, hi = (max(a.left, b.left), min(a.right, b.right)) if flat else (max(a.bottom, b.bottom), min(a.top, b.top))
+        m = a.bottom + b.bottom if flat else a.left + b.left
+        if hi <= lo:
+            continue
+        if (m - w) % 2:
+            print(f"CENTERLINE: the strip between {q} is off the grid, left out")
+            continue
+        s, e = (m - w) // 2, (m + w) // 2
+        out.insert(db.Box(lo, s, hi, e) if flat else db.Box(s, lo, e, hi))
     return out.merged()
 
 
@@ -1462,7 +1518,7 @@ mod tests {
                     R.05 { A NOT INSIDE EDGE B }\nR.06 { HOLES A <= 0.1 }\nR.07 { A WITH WIDTH >= 0.02 < 0.03 }\nR.08 { EXPAND EDGE A INSIDE BY 0.01 OUTSIDE BY 0.02 }\n\
                     R.09 { INT A == 0.02 ABUT < 90 OPPOSITE }\nR.10 { INT A < 0.02 ABUT < 90 OPPOSITE REGION }\nR.11 { EXT A < 0.02 SPACE ABUT < 90 SINGULAR }\n\
                     R.12 { A INT B < 0.02 ABUT < 90 OPPOSITE MEASURE ALL }\nR.13 { A OR PC_X }\n\
-                    R.21 { ANGLE A == 30 }\nR.22 { INT A == 0.02 ABUT < 90 SINGULAR }\nR.23 { INT A < 0.02 ABUT < 90 SINGULAR REGION }\nR.24 { HOLES A INNER }\n";
+                    R.21 { ANGLE A == 30 }\nR.22 { INT A == 0.02 ABUT < 90 SINGULAR }\nR.14 { INT A < 0.02 ABUT < 90 SINGULAR REGION }\nR.24 { HOLES A INNER }\n";
         let got = emit_deck(deck, &["R."]);
         let s = &got.script;
         for (r, why) in &got.rules {
@@ -1574,6 +1630,22 @@ mod tests {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
         for has in [", 20)", ".holes() > 0", "\"<=\", 50, \">=\", 30)", "\"==\", 2, False)", "\"ENCLOSE\", \"!=\", 1, True)", "\"INT\", 10, \"triangles\")"] {
+            assert!(got.script.contains(has), "{has}");
+        }
+    }
+
+    /// Edges by side, the operation written first, strips, regions of pairs not square across.
+    #[test]
+    fn sides_strips_and_regions() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { COIN OUTSIDE EDGE A B }\nR.02 { A NOT COIN INSIDE EDGE B }\nR.03 { OR EDGE A B }\nR.04 { NOT AREA A <= 0.01 }\n\
+                    R.05 { INT A == 0.02 OPPOSITE REGION CENTERLINE 0.004 }\nR.06 { INT A == 0.02 REGION }\nR.07 { EXT A B < 0.02 ABUT < 90 SINGULAR REGION }\n\
+                    R.08 { PUSH A LOCATE B }\nR.21 { INT A == 0.02 }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in ["False, True)", "True, False)", "with_area(None, 10001, True)", "strips(", ", 4)", ".with_distance(20, False).polygons()", ").polygons()"] {
             assert!(got.script.contains(has), "{has}");
         }
     }

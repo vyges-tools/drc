@@ -838,8 +838,7 @@ mod oracle {
             let mut rect = ext_pairs(&e, &e, d, &m, &m, None);
             rect.extend(corner_touches(&m, &m));
             let any = measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: true, opposite: false, incl: false, proj: 0 }, &ps, None).unwrap();
-            // the orthogonal measurement tests a pair's midpoint against single tiles of the merged layer, so a
-            // midpoint on a seam between two tiles reads as space: a pair across material it keeps
+            // (none may be a pair whose gap is all material: the orthogonal measurement once kept some)
             let through = |r: &[crate::mask_rules::Marker]| {
                 r.iter().all(|mk| match mk {
                     crate::mask_rules::Marker::Edges { a, b, value } if *value > 0 => {
@@ -871,7 +870,7 @@ mod oracle {
             runs += 3;
             fired += usize::from(!any.is_empty());
         }
-        assert!(runs > 4000 && fired > 200 && seams < runs / 50, "{runs} {fired} {seams}");
+        assert!(runs > 4000 && fired > 200 && seams == 0, "{runs} {fired} {seams}");
         eprintln!("oracle: {runs} measurements, {fired} with a pair, {seams} rectilinear seam cases");
     }
 }

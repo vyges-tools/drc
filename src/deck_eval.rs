@@ -61,7 +61,7 @@ use crate::layout::edges::{edges_and, edges_not, Axis, Edge, EdgeCover};
 use crate::layout::geom::Rect;
 use crate::layout::index::RegionIndex;
 use crate::mask_rules::{
-    axis_span, bbox_of, components, corner_touches, covered_runs, every_polygon, ext_pairs_lim, grown, narrow_lim, open_parts, open_runs, wide_part, within_lim,
+    axis_span, bbox_of, components, corner_touches, covered_runs, every_polygon, ext_pairs_lim, grown, narrow_lim, corner_widths, open_parts, open_runs, wide_part, within_lim,
     within_through, Marker, Merged,
 };
 
@@ -3206,10 +3206,9 @@ impl Ctx<'_> {
                 // more drops anyway (a corner point-touch is distance 0 too, under either reading of SINGULAR).
                 let range = head.contains(" > n < n") || head.contains(" >= n < n");
                 let (lo, lo_incl) = if range { (nums[0], head.contains(">= n")) } else { (0.0, true) };
-                // Shielding: this path skips a pair with a shape between them, which the reference measures
-                // through. Under `> 0` a shielded pair in range has a nearer pair in range too, flagged anyway, so
-                // zero/nonzero holds as for `< b`, unless the nearer pair touches (distance 0, dropped): that case
-                // is not run below. A lower bound over 0 is not run (the nearer pair may fall under it).
+                // Shielding: EXT measures through a shape between the two (as the reference is read), ENC and INT here do not.
+                // Under `> 0` a pair behind a shape has a nearer pair in range too, so zero/nonzero holds as for `< b`, unless
+                // the nearer one touches (distance 0, dropped): that case is not run below. A lower bound over 0 is not run.
                 if range && (lo_incl || lo != 0.0) {
                     return Err(format!("form not run: {head} with a lower bound over 0 (a pair the measurement shields may be in range)"));
                 }
@@ -3468,6 +3467,7 @@ impl Ctx<'_> {
                     };
                     narrow_lim(&o, d, incl)
                         .into_iter()
+                        .chain(if opposite { Vec::new() } else { corner_widths(&o, d, incl) })
                         .filter(|m| match m {
                             Marker::Edges { a: sa, b: sb, .. } => (on(*sa, &ea) && on(*sb, &eb)) || (on(*sa, &eb) && on(*sb, &ea)),
                             _ => false,
@@ -3475,6 +3475,10 @@ impl Ctx<'_> {
                         .collect()
                 } else if form.starts_with("INT") {
                     let mut r = narrow_lim(&a, d, incl);
+                    // Euclidean: the necks from corner to corner too
+                    if !opposite {
+                        r.extend(corner_widths(&a, d, incl));
+                    }
                     r.extend(touches(&a, &a));
                     r
                 } else if form.contains("ENC") {
@@ -3504,7 +3508,7 @@ impl Ctx<'_> {
                     r
                 } else if ops.len() == 2 {
                     let b = self.poly(ops[1])?;
-                    let mut r = ext_pairs_lim(&open_parts(&a, &b), &open_parts(&b, &a), d, incl, &a, &b, None);
+                    let mut r = ext_pairs_lim(&open_parts(&a, &b), &open_parts(&b, &a), d, incl, &a, &b, None, true);
                     r.extend(touches(&a, &b));
                     if abut {
                         r.extend(abutting(&a.edges(), &b.edges()));
@@ -3512,7 +3516,7 @@ impl Ctx<'_> {
                     r
                 } else {
                     let e = a.edges();
-                    let mut r = ext_pairs_lim(&e, &e, d, incl, &a, &a, None);
+                    let mut r = ext_pairs_lim(&e, &e, d, incl, &a, &a, None, true);
                     r.extend(touches(&a, &a));
                     r
                 };
@@ -11010,9 +11014,8 @@ mod tests {
         // ABUT < 80 on orthogonal shapes keeps what ABUT < 90 keeps: touching edges meet at 0 or 90 degrees
         assert_eq!((r[4].1.clone(), r[4].2), (None, 1), "as E");
         assert!(r[5].1.as_deref().is_some_and(|w| w.contains("DFM SPACE")), "{:?}", r[5].1);
-        // Shielding (decided 2026-12-06): the plain EXT path skips a pair with a shape between them, the
-        // reference measures through it. For `< d` the nearer pair is flagged anyway, so zero/nonzero holds; for a
-        // RANGE it does not. So a range runs only in the OPPOSITE form (which measures through), never here.
+        // Shielding (decided 2026-12-06): a pair with a shape between them is measured through it. A RANGE still runs only
+        // in the OPPOSITE form, never here.
         assert!(r[6].1.as_deref().is_some_and(|w| w.contains("form not run")), "{:?}", r[6]);
     }
 

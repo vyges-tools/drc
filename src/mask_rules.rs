@@ -1166,7 +1166,7 @@ fn within_reading(ma: &Merged, mb: &Merged, d: i64, incl: bool, through: bool) -
     let outside = Merged::from_tiles(&boolean::boolean(&[grown(&ext, r)], &mb.tiles, Op::Not));
     let none = Merged::from_tiles(&[]);
     let (sa, sb) = if through { (&none, &none) } else { (ma, &outside) };
-    let mut found = ext_pairs_lim(&ma.edges(), &outside.edges(), d, incl, sa, sb, None);
+    let mut found = ext_pairs_lim(&ma.edges(), &outside.edges(), d, incl, sa, sb, None, false);
     for m in stitches(ma, &outside, true) {
         if let Marker::Cycle { boxes } = m {
             let b = boxes[0];
@@ -1278,10 +1278,10 @@ pub(crate) fn corner_touches(a: &Merged, b: &Merged) -> Vec<Marker> {
 }
 
 /// External spacing between edges of `ea` (layer A) and `eb` (layer B): parallel, facing each
-/// other (outward normals toward each other), closer than `d`, across space in neither region.
+/// other (outward normals toward each other), closer than `d`, whatever lies between ([`ext_pairs_lim`], `through`).
 /// `run`: side to side only (projecting), with the shared run longer than this.
 pub(crate) fn ext_pairs(ea: &[Edge], eb: &[Edge], d: i64, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
-    ext_pairs_lim(ea, eb, d, false, ma, mb, run)
+    ext_pairs_lim(ea, eb, d, false, ma, mb, run, true)
 }
 
 /// The runs along edge `e` where `m` covers the row one database unit on its `side` (+1: the higher
@@ -1327,10 +1327,26 @@ pub(crate) fn open_parts(m: &Merged, other: &Merged) -> Vec<Edge> {
     m.edges().iter().flat_map(|e| open_runs(e, other).into_iter().map(|(lo, hi)| part_of_edge(e, lo, hi))).collect()
 }
 
+/// Whether `m` fills the unit square at `p` toward (`dx`, `dy`); straight up or across, those on both sides of the line.
+fn starts_solid(m: &Merged, p: (i32, i32), dx: i64, dy: i64) -> bool {
+    let sides = |d: i64| if d == 0 { vec![0, -1] } else { vec![if d > 0 { 0 } else { -1 }] };
+    sides(dx).iter().all(|&x| {
+        sides(dy).iter().all(|&y| {
+            let q = Rect { x0: p.0 + x, y0: p.1 + y, x1: p.0 + x + 1, y1: p.1 + y + 1 };
+            m.idx.overlaps(&q).into_iter().any(|j| {
+                let t = m.tiles[j as usize];
+                t.x0 <= q.x0 && t.x1 >= q.x1 && t.y0 <= q.y0 && t.y1 >= q.y1
+            })
+        })
+    })
+}
+
 /// [`ext_pairs`] with the limit's kind: `incl` true keeps pairs at most `d` apart (`<= d`), false closer than
-/// `d` (`< d`).
+/// `d` (`< d`). `through`: a shape between the two edges hides nothing (what a rule with a least run needs, as the nearer
+/// pair may be too short to count); only two corners joined through solid from the start, as the two bends of a jog are, are
+/// no spacing. Not `through`: a pair with the middle of its gap in a shape is left out.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &Merged, mb: &Merged, run: Option<i64>) -> Vec<Marker> {
+pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &Merged, mb: &Merged, run: Option<i64>, through: bool) -> Vec<Marker> {
     let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
     let d2 = d * d;
@@ -1370,6 +1386,10 @@ pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &M
             if oa.0 * dir.0 + oa.1 * dir.1 <= 0 || ob.0 * dir.0 + ob.1 * dir.1 >= 0 {
                 continue;
             }
+            // (each corner against its own layer: another layer's shape at it lies between, and hides nothing)
+            if through && !projecting_edges(a, b) && (starts_solid(ma, ca, dx, dy) || starts_solid(mb, cb, -dx, -dy)) {
+                continue;
+            }
             let mid = if projecting_edges(a, b) {
                 let (ra, rb) = (bbox_edge(a), bbox_edge(b));
                 if a.axis() == Axis::Horizontal {
@@ -1382,7 +1402,7 @@ pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &M
             } else {
                 (middle(ca.0, cb.0), middle(ca.1, cb.1))
             };
-            if point_in_region(mid, &ma.tiles, &ma.idx) || point_in_region(mid, &mb.tiles, &mb.idx) {
+            if !through && (point_in_region(mid, &ma.tiles, &ma.idx) || point_in_region(mid, &mb.tiles, &mb.idx)) {
                 continue;
             }
             // one result per approach: a side-to-side pair once whichever edge comes first, a
@@ -1912,6 +1932,79 @@ pub(crate) fn narrow_lim(m: &Merged, d: i64, incl: bool) -> Vec<Marker> {
             let key = if i < j as usize { (i, j as usize) } else { (j as usize, i) };
             if seen.insert(key) {
                 out.push(Marker::Edges { a: seg(a), b: seg(b), value: gap });
+            }
+        }
+    }
+    out
+}
+
+/// Is the straight line from `p` to `q` inside `m` all the way? Exact: each tile covers a part of it, in units of
+/// one over |dx| |dy| of its length (a direction it does not run in counts as 1).
+fn line_inside(m: &Merged, p: (i32, i32), q: (i32, i32)) -> bool {
+    let (dx, dy) = (i128::from(q.0) - i128::from(p.0), i128::from(q.1) - i128::from(p.1));
+    let (nx, ny) = (dx.abs().max(1), dy.abs().max(1));
+    let near = Rect { x0: p.0.min(q.0) - 1, y0: p.1.min(q.1) - 1, x1: p.0.max(q.0) + 1, y1: p.1.max(q.1) + 1 };
+    // the part of the line with lo <= p + t d <= hi, t scaled by `scale` = nx ny / |d|
+    let part = |p: i32, d: i128, lo: i32, hi: i32, scale: i128| -> (i128, i128) {
+        let (l, h) = (i128::from(lo) - i128::from(p), i128::from(hi) - i128::from(p));
+        match d.signum() {
+            0 if l <= 0 && h >= 0 => (0, nx * ny),
+            0 => (1, 0),
+            1 => (l * scale, h * scale),
+            _ => (-h * scale, -l * scale),
+        }
+    };
+    let mut parts: Vec<(i128, i128)> = m
+        .idx
+        .overlaps(&near)
+        .into_iter()
+        .filter_map(|i| {
+            let t = m.tiles[i as usize];
+            let (x, y) = (part(p.0, dx, t.x0, t.x1, ny), part(p.1, dy, t.y0, t.y1, nx));
+            let r = (x.0.max(y.0).max(0), x.1.min(y.1).min(nx * ny));
+            (r.0 <= r.1).then_some(r)
+        })
+        .collect();
+    parts.sort_unstable();
+    let mut at = 0;
+    for (lo, hi) in parts {
+        if lo > at {
+            return false;
+        }
+        at = at.max(hi);
+    }
+    at >= nx * ny
+}
+
+/// Interior width from corner to corner: two parallel edges of one region that share no run, each with the other on its
+/// inner side, their closest corners closer than `d` (`incl`: at most) with solid all the way between them. The neck where
+/// two blocks of one shape overlap by a corner; [`narrow_lim`] has the pairs that share a run.
+pub(crate) fn corner_widths(m: &Merged, d: i64, incl: bool) -> Vec<Marker> {
+    let edges = m.edges();
+    let boxes: Vec<Rect> = edges.iter().map(bbox_edge).collect();
+    let idx = RegionIndex::build(&boxes);
+    let reach = if incl { d + 1 } else { d } as i32;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (i, a) in edges.iter().enumerate() {
+        let oa = outward_edge(a);
+        for j in idx.within(&bbox_edge(a), reach, None) {
+            let b = &edges[j as usize];
+            if j as usize <= i || b.axis() != a.axis() || outward_edge(b) != (-oa.0, -oa.1) || projecting_edges(a, b) {
+                continue;
+            }
+            let (ca, cb) = closest_pts(a, b);
+            let (dx, dy) = (i64::from(cb.0) - i64::from(ca.0), i64::from(cb.1) - i64::from(ca.1));
+            let ds = dx * dx + dy * dy;
+            if ds == 0 || ds > d * d || (ds == d * d && !incl) || oa.0 * dx + oa.1 * dy >= 0 {
+                continue;
+            }
+            if !starts_solid(m, ca, dx, dy) || !starts_solid(m, cb, -dx, -dy) || !line_inside(m, ca, cb) {
+                continue;
+            }
+            // once, though both the horizontal and the vertical edges at the two corners see it
+            if seen.insert((ca.min(cb), ca.max(cb))) {
+                out.push(Marker::Edges { a: seg(a), b: seg(b), value: (ds as f64).sqrt().round() as i64 });
             }
         }
     }
@@ -2855,6 +2948,27 @@ mod tests {
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 100), bx(1, 1, 100, 40, 200, 60), bx(1, 1, 200, 0, 300, 100)]), 1);
     }
 
+    /// Rule (INT, Euclidean): the neck of two blocks overlapping by a corner is a width, side to side or not; the corners of
+    /// two legs across a notch are none, nor are those of a shape wide everywhere.
+    #[test]
+    fn a_neck_from_corner_to_corner_is_a_width() {
+        let m = |v: &[(i32, i32, i32, i32)]| Merged::from_tiles(&v.iter().map(|r| Rect { x0: r.0, y0: r.1, x1: r.2, y1: r.3 }).collect::<Vec<_>>());
+        // overlapping by 30 x 40: 50 across
+        let z = m(&[(0, 0, 100, 100), (70, 60, 170, 160)]);
+        assert!(narrow(&z, 60).is_empty());
+        assert_eq!(corner_widths(&z, 51, false).len(), 1);
+        assert_eq!((corner_widths(&z, 50, false).len(), corner_widths(&z, 50, true).len()), (0, 1), "at 50");
+        // side by side, sharing 20 of one side
+        let s = m(&[(0, 0, 100, 100), (100, 80, 200, 180)]);
+        assert_eq!((corner_widths(&s, 21, false).len(), corner_widths(&s, 20, false).len()), (1, 0));
+        // legs 100 wide with a notch 30 between them, and a plain square
+        let u = m(&[(0, 0, 100, 200), (130, 0, 230, 180), (0, 0, 230, 100)]);
+        assert!(corner_widths(&u, 90, false).is_empty(), "{:?}", corner_widths(&u, 90, false));
+        assert!(corner_widths(&m(&[(0, 0, 100, 100)]), 99, false).is_empty());
+        // two shapes that meet at a point only are no width
+        assert!(corner_widths(&m(&[(0, 0, 100, 100), (100, 100, 200, 200)]), 90, false).is_empty());
+    }
+
     /// Rule (area): polygon area below a, on the merged shapes; shape=rect / notrect keep only
     /// rectangles / only other polygons.
     #[test]
@@ -3014,10 +3128,31 @@ mod tests {
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 75, 100, 105)]), 0, "45 apart");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 80, 0, 200, 30)]), 0, "overlap: a stitch");
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 100, 30), bx(1, 1, 0, 74, 100, 104)]), 0, "same mask: not this rule");
-        // across metal: A faces the second B shape 31 away, but the first B shape lies between
-        // them, so only the 10 to the first is a result
+        // across metal: A is 10 from the first B shape and 31 from the second, behind it; what lies between hides nothing
         let between = vec![bx(1, 1, 0, 0, 100, 30), bx(1, 2, 0, 40, 100, 60), bx(1, 2, 0, 61, 100, 90)];
-        assert_eq!(count(r, between), 1);
+        assert_eq!(count(r, between), 2);
+    }
+
+    /// Rule (space, widespace with a run): a pair is measured whatever lies between, however many shapes that is. A shape between may
+    /// itself face the wide one for too short a run to count: the pair behind it is then the only result. The two bends of a
+    /// jog, joined through solid, are no spacing.
+    #[test]
+    fn a_shape_between_hides_no_pair() {
+        let bars = |n: i32| -> Vec<Element> { (0..n).map(|i| bx(1, 1, 50 * i, 0, 50 * i + 20, 400)).collect() };
+        assert_eq!(count("space S 1/1 200", bars(5)), 10, "gaps of 30, 80, 130 and 180");
+        assert_eq!(count("space S 1/1 100", bars(5)), 7, "gaps of 30 and 80");
+        // two wide shapes 40 apart over a run of 300, a small one in the middle of the gap
+        let wide = vec![bx(1, 1, 0, 0, 200, 300), bx(1, 1, 240, 0, 440, 300), bx(1, 1, 215, 140, 225, 160)];
+        assert_eq!(count("widespace W 1/1 100 50 run=100", wide.clone()), 1, "the small shape does not hide it");
+        assert_eq!(count("widespace W 1/1 100 50 run=300", wide), 0, "the run must be longer");
+        // another layer's shape at the corner of a pair lies between, and does not hide it (30 and 40 apart: 50)
+        let over = vec![bx(1, 1, 0, 0, 100, 100), bx(1, 2, 130, 140, 230, 240), bx(1, 1, 110, 135, 130, 160)];
+        assert_eq!(count("space2 S 1/1 1/2 51", over.clone()), count("space2 S 1/1 1/2 49", over) + 1);
+        // a jog 20 up through a stem 10 wide, or 2 wide
+        for stem in [10, 2] {
+            let z = vec![bx(1, 1, 0, -30, 100 + stem, 0), bx(1, 1, 100, -30, 100 + stem, 50), bx(1, 1, 100, 20, 200, 50)];
+            assert_eq!(count("space S 1/1 45", z), 0, "stem {stem}");
+        }
     }
 
     /// Rule (space2): a spacing between two layers is measured across space, so only from the parts of an
