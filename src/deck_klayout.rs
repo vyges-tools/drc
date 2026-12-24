@@ -258,6 +258,20 @@ impl Tr<'_> {
                 let a = region(self, 0)?;
                 Ok((format!("{a}.merged(True, 0).extents()"), Kind::Region))
             }
+            // a square of side n at the middle of each polygon's box
+            "EXTENTS L CENTERS n" => {
+                let (a, side) = (region(self, 0)?, self.units(nums[0]));
+                if side <= 0 {
+                    return Err(format!("not translated: {form} (no size)"));
+                }
+                Ok((format!("centres({a}, {side})"), Kind::Region))
+            }
+            // the polygons with a hole
+            "DONUT L" | "NOT DONUT L" => {
+                let a = region(self, 0)?;
+                let c = if form == "DONUT L" { ">" } else { "==" };
+                Ok((format!("db.Region([p for p in {a}.merged(True, 0).each() if p.holes() {c} 0])"), Kind::Region))
+            }
             // ANGLE > 0 < 90: the edges neither horizontal nor vertical
             "ANGLE L > n < n" if nums == [0.0, 90.0] => {
                 let a = region(self, 0)?;
@@ -296,6 +310,13 @@ impl Tr<'_> {
             "L WITH EDGE L" | "L NOT WITH EDGE L" => {
                 let (a, b) = (region(self, 0)?, edges(self, 1)?);
                 Ok((format!("with_edge({a}, {b}, {})", if form.starts_with("L NOT") { "False" } else { "True" }), Kind::Region))
+            }
+            // ... by the number of B's edges there
+            f if f.starts_with("L WITH EDGE L ") || f.starts_with("L NOT WITH EDGE L ") => {
+                let w: Vec<&str> = f.split(' ').filter(|x| !["L", "NOT", "WITH", "EDGE"].contains(x)).collect();
+                let [c @ ("<" | "<=" | ">" | ">=" | "==" | "!="), "n"] = w[..] else { return Err(format!("not translated: {form}")) };
+                let (a, b) = (region(self, 0)?, edges(self, 1)?);
+                Ok((format!("edge_count({a}, {b}, \"{c}\", {}, {})", nums[0].round() as i64, if f.starts_with("L NOT") { "False" } else { "True" }), Kind::Region))
             }
             "FLATTEN L" => self.operand(ops[0]),
             // partly inside: some area in common, not all
@@ -401,6 +422,17 @@ impl Tr<'_> {
                 let size = if nums.len() == 2 { format!("({}, {})", self.units(nums[0]), self.units(nums[1])) } else { "None".into() };
                 Ok((format!("rects({a}, {}, {}, {size})", py(!form.starts_with("NOT")), py(form.ends_with("ORTHOGONAL ONLY"))), Kind::Region))
             }
+            // with other comparisons: the first across x, the second along y (deck-check runs only layouts on which the other
+            // readings agree, and no angled shape)
+            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && f.contains(" BY ") && nums.len() == 2 => {
+                let w: Vec<&str> = f.split(' ').filter(|x| *x != "NOT").collect();
+                let ["RECTANGLE", "L", c1 @ ("<" | "<=" | ">" | ">=" | "=="), "n", "BY", c2 @ ("<" | "<=" | ">" | ">=" | "=="), "n"] = w[..] else {
+                    return Err(format!("not translated: {form}"));
+                };
+                let a = region(self, 0)?;
+                let want = if f.starts_with("NOT") { "False" } else { "True" };
+                Ok((format!("boxes_by({a}, {want}, \"{c1}\", {}, \"{c2}\", {})", self.units(nums[0]), self.units(nums[1])), Kind::Region))
+            }
             // the vertices off a grid of n deck steps
             "OFFGRID L n" => {
                 let a = region(self, 0)?;
@@ -417,10 +449,10 @@ impl Tr<'_> {
                 Ok((if form == "L NOT TOUCH L" { format!("({a}.merged(True, 0) - {on})") } else { on }, Kind::Region))
             }
             // the polygons of A by the number of polygons of B met, touched or held
-            f if ["L INTERACT L ", "L NOT INTERACT L ", "L TOUCH L ", "L ENCLOSE L "].iter().any(|h| f.starts_with(h)) => {
+            f if ["L INTERACT L ", "L NOT INTERACT L ", "L TOUCH L ", "L NOT TOUCH L ", "L ENCLOSE L ", "L NOT ENCLOSE L "].iter().any(|h| f.starts_with(h)) => {
                 let w: Vec<&str> = f.split(' ').filter(|x| !["L", "NOT"].contains(x)).collect();
                 let (how, c, points) = match w[..] {
-                    [how, c @ ("<" | "<=" | ">" | ">=" | "=="), "n"] => (how, c, false),
+                    [how, c @ ("<" | "<=" | ">" | ">=" | "==" | "!="), "n"] => (how, c, false),
                     ["INTERACT", c @ ("<" | "<=" | ">" | ">=" | "=="), "n", "SINGULAR", "ALSO"] => ("INTERACT", c, true),
                     _ => return Err(format!("not translated: {form}")),
                 };
@@ -434,8 +466,13 @@ impl Tr<'_> {
             "L NOT INSIDE L" => select(self, "not_inside"),
             "L OUTSIDE L" => select(self, "outside"),
             "L NOT OUTSIDE L" => select(self, "not_outside"),
-            "L ENCLOSE L" => select(self, "covering"),
-            "L NOT ENCLOSE L" => select(self, "not_covering"),
+            // (KLayout's `covering` misses a polygon that holds one of B while another of B crosses its edge: only those inside
+            // are given to it)
+            "L ENCLOSE L" | "L NOT ENCLOSE L" => {
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let held = self.fresh(format!("{b}.merged(True, 0).inside({a})"));
+                Ok((format!("{a}.merged(True, 0).{}({held})", if form == "L ENCLOSE L" { "covering" } else { "not_covering" }), Kind::Region))
+            }
             // TRUNCATE acts on acute corners only, and deck-check does not run it on angled shapes. UNDEROVER: in, then out
             f if f.starts_with("SIZE L BY ") || f.starts_with("L SIZE BY ") => {
                 let w: Vec<&str> = f.split(' ').skip(3).collect();
@@ -466,7 +503,8 @@ impl Tr<'_> {
     fn at_corners(&mut self, its: &[Item], form: &str) -> Result<(String, Kind), String> {
         let refuse = || Err(format!("not translated: {form}"));
         let has = |w: &str| form.split(' ').any(|x| x == w);
-        let t: Vec<&str> = form.split(' ').filter(|x| !["REGION", "EXTENTS"].contains(x)).collect();
+        let spelt = form.replace("INTERSECTING ONLY ABUT == n", "ABUT == n INTERSECTING ONLY");
+        let t: Vec<&str> = spelt.split(' ').filter(|x| !["REGION", "EXTENTS"].contains(x)).collect();
         let [kind @ ("EXT" | "INT"), of @ ("L" | "[..]"), "<" | "<=", "n", "ABUT", "==", "n", "INTERSECTING", "ONLY"] = t[..] else { return refuse() };
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
         let what = match (of == "[..]", has("REGION"), has("EXTENTS")) {
@@ -885,7 +923,7 @@ def facing(check, a, b, d, x, every):
     return getattr(longer(ea), check)(longer(eb), d, **more)
 
 
-HOLDS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "==": lambda a, b: a == b}
+HOLDS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
 
 
 def on_line(x):
@@ -954,6 +992,31 @@ def touching(a, b, want, ends):
 def with_edge(a, e, want):
     lines = Lines(e)
     return db.Region([p for p in a.merged(True, 0).each() if any(lines.shares(x) for x in p.each_edge()) == want])
+
+
+def edge_count(a, e, cmp, n, want):
+    """The polygons of a by how many edges of e share a run with their boundary."""
+    se, out = db.Shapes(), []
+    for x in e.each():
+        se.insert(x)
+    for p in a.merged(True, 0).each():
+        lines = Lines(db.Region(p).edges())
+        if HOLDS[cmp](sum(lines.shares(s.edge) for s in se.each_touching(p.bbox())), n) == want:
+            out.append(p)
+    return db.Region(out)
+
+
+def centres(a, side):
+    """A square at the middle of the box of each polygon of a. One that does not land on the grid is said on the log."""
+    out = db.Region()
+    for p in a.merged(True, 0).each():
+        b = p.bbox()
+        x, y = b.left + b.right - side, b.bottom + b.top - side
+        if x % 2 or y % 2:
+            print(f"EXTENTS ... CENTERS: the square in {b} is off the grid, left out")
+            continue
+        out.insert(db.Box(x // 2, y // 2, x // 2 + side, y // 2 + side))
+    return out.merged()
 
 
 def counted(a, b, how, cmp, n, want):
@@ -1192,6 +1255,15 @@ def rects(a, want, orthogonal, size):
             (yes if hit else rest).insert(p)
         no = rest
     return (yes if want else no).merged(True, 0)
+
+
+def boxes_by(a, want, c1, x, c2, y):
+    """The rectangles of a whose width (c1 x) and height (c2 y) meet the comparisons, or every other polygon."""
+    def hit(p):
+        b = p.bbox()
+        return p.is_box() and HOLDS[c1](b.width(), x) and HOLDS[c2](b.height(), y)
+
+    return db.Region([p for p in a.merged(True, 0).each() if hit(p) == want])
 
 
 def emit(rule, v):
@@ -1487,6 +1559,22 @@ mod tests {
         }
         for has in ["\"EXT\", 10, \"ends\")", "\"INT\", 10, \"squares\")", "\"INT\", 10, \"triangles\")", "\"EXT\", 10, \"corners\")"] {
             assert!(got.script.contains(has), "{has}\n{}", got.script);
+        }
+    }
+
+    /// The middle of each box, holes, sizes by comparison, counts of edges and counts other than n.
+    #[test]
+    fn centres_holes_sizes_and_edge_counts() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { EXTENTS A CENTERS 2*0.01 }\nR.02 { DONUT A }\nR.03 { RECTANGLE A <= 0.05 BY >= 0.03 }\n\
+                    R.04 { A NOT WITH EDGE B == 2 }\nR.05 { A ENCLOSE B != 1 }\nR.06 { INT A < 0.01 INTERSECTING ONLY ABUT == 90 REGION }\n\
+                    R.21 { RECTANGLE A ASPECT == 1 }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [", 20)", ".holes() > 0", "\"<=\", 50, \">=\", 30)", "\"==\", 2, False)", "\"ENCLOSE\", \"!=\", 1, True)", "\"INT\", 10, \"triangles\")"] {
+            assert!(got.script.contains(has), "{has}");
         }
     }
 }

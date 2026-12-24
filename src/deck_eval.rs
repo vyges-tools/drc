@@ -4555,6 +4555,7 @@ impl Ctx<'_> {
         // ABUT == 90 INTERSECTING ONLY: the corners themselves; for EXT those open to the outside (inner corners), for
         // INT the outer ones. In brackets, the two edge ends at each corner, as long as the limit; with REGION EXTENTS
         // the square between them. The limits used are a fraction of a grid step up to a few steps.
+        let form = form.replace("INTERSECTING ONLY ABUT == n", "ABUT == n INTERSECTING ONLY");
         if form.ends_with("INTERSECTING ONLY") || form.contains("INTERSECTING ONLY REGION") || form.contains("REGION INTERSECTING ONLY") {
             let t: Vec<&str> = form.split(' ').filter(|x| !["REGION", "EXTENTS"].contains(x)).collect();
             let (["EXT", o, "<" | "<=", "n", "ABUT", "==", "n", "INTERSECTING", "ONLY"] | ["INT", o, "<" | "<=", "n", "ABUT", "==", "n", "INTERSECTING", "ONLY"]) = &t[..] else {
@@ -8180,6 +8181,7 @@ mod tests {
         assert_eq!(one("(INT A <= 0.005 ABUT == 90 INTERSECTING ONLY REGION EXTENTS) NOT A", &l, &[]), Ok(0));
         // REGION alone (interpretation): what the two ends span, a triangle, half the square
         assert_eq!(one("AREA (EXT A <= 0.004 ABUT == 90 INTERSECTING ONLY REGION) == 0.000008", &l, &[]), Ok(1));
+        assert_eq!(one("AREA (EXT A <= 0.004 INTERSECTING ONLY ABUT == 90 REGION) == 0.000008", &l, &[]), Ok(1));
         assert_eq!(one("(EXT A <= 0.005 ABUT == 90 INTERSECTING ONLY REGION) AND A", &l, &[]), Ok(0));
     }
 
