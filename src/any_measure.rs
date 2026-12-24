@@ -31,6 +31,8 @@
 use crate::layout::boolean_any::Polygon;
 #[cfg(test)]
 use crate::layout::{boolean::Op, boolean_any as ba};
+use crate::layout::geom::Rect;
+use crate::layout::index::RegionIndex;
 use crate::layout::seg::{self, Crossing, Pt};
 
 /// Which measurement.
@@ -211,33 +213,32 @@ pub(crate) fn sided_edges(kind: Kind, a: Operand, b: Option<Operand>) -> Vec<Sid
     out
 }
 
-fn bbox(e: &Sided) -> (i64, i64, i64, i64) {
-    let (x0, x1) = (e.a.0.min(e.b.0), e.a.0.max(e.b.0));
-    let (y0, y1) = (e.a.1.min(e.b.1), e.a.1.max(e.b.1));
-    (i64::from(x0), i64::from(y0), i64::from(x1), i64::from(y1))
-}
-
-/// Stage 2: candidate pairs `(i, j)`, boxes within `d` (a sweep over x).
+/// Stage 2: candidate pairs `(i, j)`, boxes within `d` of each other along both axes, found by place (a sweep along
+/// one axis takes in most of a layout that is long along the other).
 pub(crate) fn candidates(spec: &Spec, edges: &[Sided], two: bool) -> Vec<(usize, usize)> {
-    let mut order: Vec<usize> = (0..edges.len()).collect();
-    order.sort_by_key(|&i| (bbox(&edges[i]).0, i));
     let d = spec.d.max(0) + i64::from(spec.incl);
+    let boxes: Vec<Rect> = edges
+        .iter()
+        .map(|e| Rect { x0: e.a.0.min(e.b.0), y0: e.a.1.min(e.b.1), x1: e.a.0.max(e.b.0), y1: e.a.1.max(e.b.1) })
+        .collect();
+    let index = RegionIndex::build(&boxes);
+    // one unit more than d: the index finds a positive overlap only
+    let g = i32::try_from(d + 1).unwrap_or(i32::MAX);
+    let apart = |a: (i32, i32), b: (i32, i32)| i64::from(b.0) > i64::from(a.1) + d || i64::from(a.0) > i64::from(b.1) + d;
     let mut out = Vec::new();
-    for (k, &i) in order.iter().enumerate() {
-        let bi = bbox(&edges[i]);
-        for &j in &order[k + 1..] {
-            let bj = bbox(&edges[j]);
-            if bj.0 > bi.2 + d {
-                break;
-            }
-            if bj.1 > bi.3 + d || bi.1 > bj.3 + d {
+    for (i, b) in boxes.iter().enumerate() {
+        let near = Rect { x0: b.x0.saturating_sub(g), y0: b.y0.saturating_sub(g), x1: b.x1.saturating_add(g), y1: b.y1.saturating_add(g) };
+        for j in index.overlaps(&near) {
+            let j = j as usize;
+            // each pair once, from its lower edge
+            if j <= i || apart((b.x0, b.x1), (boxes[j].x0, boxes[j].x1)) || apart((b.y0, b.y1), (boxes[j].y0, boxes[j].y1)) {
                 continue;
             }
             let (ei, ej) = (&edges[i], &edges[j]);
             let keep = if two { ei.layer != ej.layer } else { spec.kind != Kind::Int || ei.poly == ej.poly };
             if keep {
                 // a two-layer pair as (A edge, B edge); a one-layer pair in edge order
-                out.push(if two { if ei.layer == 0 { (i, j) } else { (j, i) } } else { (i.min(j), i.max(j)) });
+                out.push(if two && ei.layer != 0 { (j, i) } else { (i, j) });
             }
         }
     }
@@ -695,6 +696,53 @@ mod tests {
         let off = Found { e1: ((0, 0), (10, 10)), e2: ((21, 10), (11, 0)), s1: -1, s2: -1, value: 8, touch: false, parallel: true, p1: (0, 0), p2: (0, 1) };
         let r2 = region_quad(&off, true).unwrap_err();
         assert!(r2.contains("off the grid at (11/2, 11/2)"), "{r2}");
+    }
+
+    /// Rule: the candidates are exactly the pairs whose boxes lie within `d` along both axes (`<= d` with `incl` one
+    /// unit further), each once and in order: against every pair tried, on edges of all lengths, one and two layers.
+    #[test]
+    fn candidates_are_the_pairs_within_d_along_both_axes() {
+        let mut x: u64 = 0x2545f4914f6cdd1d;
+        let mut rnd = |n: i32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as i32
+        };
+        let ring = |p: &[Pt]| p.iter().chain(&p[..1]).copied().collect::<Vec<_>>();
+        let mut layer = |n: usize| -> Vec<Polygon> {
+            (0..n)
+                .map(|_| {
+                    let tall = if rnd(9) == 0 { 4000 } else { 60 };
+                    let (x, y, w, h) = (rnd(300), rnd(6000), 1 + rnd(90), 1 + rnd(tall));
+                    Polygon { hull: ring(&[(x, y), (x + w, y + rnd(5)), (x + w, y + h + 5), (x, y + h)]), holes: vec![] }
+                })
+                .collect()
+        };
+        let (a, b) = (layer(120), layer(120));
+        let mut total = 0;
+        for (kind, two) in [(Kind::Ext, false), (Kind::Int, false), (Kind::Ext, true), (Kind::Enc, true)] {
+            let edges = sided_edges(kind, Operand::Polys(&a), two.then_some(Operand::Polys(&b)));
+            for (d, incl) in [(0, false), (0, true), (13, false), (13, true), (70, false)] {
+                let spec = Spec { kind, d, abut: None, singular: false, opposite: false, incl, proj: 0 };
+                let lim = d + i64::from(incl);
+                let gap = |p: (i32, i32), q: (i32, i32)| i64::from((q.0.min(q.1) - p.0.max(p.1)).max(p.0.min(p.1) - q.0.max(q.1)));
+                let mut want = Vec::new();
+                for i in 0..edges.len() {
+                    for j in i + 1..edges.len() {
+                        let (p, q) = (&edges[i], &edges[j]);
+                        let near = gap((p.a.0, p.b.0), (q.a.0, q.b.0)) <= lim && gap((p.a.1, p.b.1), (q.a.1, q.b.1)) <= lim;
+                        if near && if two { p.layer != q.layer } else { kind != Kind::Int || p.poly == q.poly } {
+                            want.push(if two && p.layer != 0 { (j, i) } else { (i, j) });
+                        }
+                    }
+                }
+                want.sort_unstable();
+                assert_eq!(candidates(&spec, &edges, two), want, "{kind:?} two {two} d {d} incl {incl}");
+                total += want.len();
+            }
+        }
+        assert!(total > 10_000, "{total}");
     }
 }
 
