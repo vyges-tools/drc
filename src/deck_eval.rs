@@ -198,29 +198,66 @@ fn net_origin(its: &[Item]) -> Option<String> {
     }
 }
 
+/// The CONNECT statements of a deck, how many of them each definition sees, and how many each rule (in deck order). An empty
+/// entry is a DISCONNECT: the nets of what follows start after the last one seen.
+pub(crate) fn connectivity(stmts: &[Stmt]) -> (Vec<Vec<String>>, HashMap<String, usize>, Vec<usize>) {
+    // CONNECT statements in deck order; with incremental connect, each definition and rule sees those before it
+    let word = |t: &Tok| if let Tok::Word(w) = t { Some(w.to_ascii_uppercase()) } else { None };
+    let incremental = stmts.iter().any(|st| {
+        matches!(st, Stmt::Plain { toks, .. } if toks.iter().filter_map(word).collect::<Vec<_>>() == ["DRC", "INCREMENTAL", "CONNECT", "YES"])
+    });
+    let mut connects: Vec<Vec<String>> = Vec::new();
+    let mut def_conn = HashMap::new();
+    let mut at: Vec<usize> = Vec::new();
+    for st in stmts {
+        match st {
+            Stmt::Plain { toks, .. } if toks.first().and_then(word).as_deref() == Some("CONNECT") => {
+                connects.push(toks[1..].iter().filter_map(|t| if let Tok::Word(w) = t { Some(w.clone()) } else { None }).collect());
+            }
+            // all nets made so far are dropped, and the CONNECTs that follow start anew: an entry with no words
+            Stmt::Plain { toks, .. } if incremental && toks.len() == 1 && toks.first().and_then(word).as_deref() == Some("DISCONNECT") => {
+                connects.push(Vec::new());
+            }
+            Stmt::Plain { toks, .. } => {
+                if let Some((n, _)) = assignment(toks) {
+                    def_conn.insert(n.clone(), connects.len());
+                }
+            }
+            Stmt::Rule { .. } => at.push(connects.len()),
+            _ => {}
+        }
+    }
+    let total = connects.len();
+    if !incremental {
+        def_conn.values_mut().for_each(|v| *v = total);
+        at.iter_mut().for_each(|v| *v = total);
+    }
+    (connects, def_conn, at)
+}
+
 /// The connected layer whose net the pieces of a CONNECTED operand take: a layer in the connectivity itself; for
 /// `A AND B` (either spelling) the one of A and B that is (a piece lies inside it, so inside one of its polygons);
 /// for `A NOT B` A, as for what selects whole polygons of A. `None` where no single layer is settled: both operands of AND connected, neither, or another
 /// operation.
-fn net_source(it: &Item, nets: &Nets) -> Option<String> {
+pub(crate) fn net_source(it: &Item, connected: &dyn Fn(&str) -> bool) -> Option<String> {
     match it {
-        Item::Layer(n) => nets.layers.contains_key(n).then(|| n.clone()),
+        Item::Layer(n) => connected(n).then(|| n.clone()),
         Item::Group(g) => {
             let ops: Vec<&Item> = g.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
             match level_form(g).as_str() {
-                "L" => net_source(ops[0], nets),
+                "L" => net_source(ops[0], connected),
                 "L AND L" | "AND L L" => {
-                    let s: Vec<String> = ops.iter().filter_map(|o| net_source(o, nets)).collect();
+                    let s: Vec<String> = ops.iter().filter_map(|o| net_source(o, connected)).collect();
                     (s.len() == 1).then(|| s[0].clone())
                 }
-                "L NOT L" | "NOT L L" => net_source(ops[0], nets),
+                "L NOT L" | "NOT L L" => net_source(ops[0], connected),
                 // whole polygons of the first layer
-                f if f.starts_with("NET AREA RATIO L ") && !f.contains("ACCUMULATE") => net_source(ops[0], nets),
+                f if f.starts_with("NET AREA RATIO L ") && !f.contains("ACCUMULATE") => net_source(ops[0], connected),
                 f if ["INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT"].iter().any(|w| {
                     f.strip_prefix("L ").is_some_and(|r| r.strip_prefix("NOT ").unwrap_or(r).strip_prefix(w).is_some_and(|r| r.starts_with(" L")))
                 }) =>
                 {
-                    net_source(ops[0], nets)
+                    net_source(ops[0], connected)
                 }
                 _ => None,
             }
@@ -3560,7 +3597,7 @@ impl Ctx<'_> {
                         .iter()
                         .map(|o| match o {
                             Item::Layer(n) => Ok(n.clone()),
-                            _ => net_source(o, &nets).ok_or_else(|| format!("form not run: {form} CONNECTED on an expression, not a connected layer")),
+                            _ => net_source(o, &|n| nets.layers.contains_key(n)).ok_or_else(|| format!("form not run: {form} CONNECTED on an expression, not a connected layer")),
                         })
                         .collect::<Result<_, _>>()?;
                     let (na, nb) = (names[0].clone(), names.last().expect("one operand or two").clone());
@@ -4531,6 +4568,33 @@ impl Ctx<'_> {
         if strips_form(&form) {
             let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
             return self.centre_strips(its, &form, &ops, &nums).map(Some);
+        }
+        // EXT ... OPPOSITE MEASURE ALL with SINGULAR or ABUT > 0 < a: a corner point-touch is not opposite, and edges of
+        // orthogonal shapes that touch at an angle meet at 90 degrees, so neither adds a pair
+        if has("MEASURE") && has("ALL") && has("OPPOSITE") && !bracket && measurement(its).is_some_and(|m| m.0 == "EXT") {
+            let mut v = without(&["SINGULAR"]);
+            let over = v.windows(5).position(|w| {
+                matches!(w, [Item::Words(x), Item::Cmp(g), lo, Item::Cmp(l), hi] if x.last().is_some_and(|x| x == "ABUT") && g == ">" && l == "<"
+                    && self.num(lo) == Some(0.0) && self.num(hi).is_some_and(|h| h > 0.0 && h <= 90.0))
+            });
+            if let Some(k) = over {
+                v.drain(k + 1..k + 5);
+                if let Item::Words(x) = &mut v[k] {
+                    x.pop();
+                    if x.is_empty() {
+                        v.remove(k);
+                    }
+                }
+            }
+            if over.is_some() || has("SINGULAR") {
+                let mut orthogonal = true;
+                for o in &ops {
+                    orthogonal &= matches!(self.value(o)?, Value::Poly(_));
+                }
+                if orthogonal {
+                    return self.expr(&v).map(Some);
+                }
+            }
         }
         // EXT A B ... MEASURE ALL without OPPOSITE: shape by shape, so nothing between two shapes is in the way
         if has("MEASURE") && has("ALL") && !has("OPPOSITE") && !has("EXTENDED") && !bracket && ops.len() == 2
@@ -7195,32 +7259,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
             }
         }
     }
-    // CONNECT statements in deck order; with incremental connect, each definition and rule sees those before it
-    let word = |t: &Tok| if let Tok::Word(w) = t { Some(w.to_ascii_uppercase()) } else { None };
-    let incremental = stmts.iter().any(|st| {
-        matches!(st, Stmt::Plain { toks, .. } if toks.iter().filter_map(word).collect::<Vec<_>>() == ["DRC", "INCREMENTAL", "CONNECT", "YES"])
-    });
-    let mut connects: Vec<Vec<String>> = Vec::new();
-    let mut def_conn = HashMap::new();
-    let mut at: Vec<usize> = Vec::new();
-    for st in stmts {
-        match st {
-            Stmt::Plain { toks, .. } if toks.first().and_then(word).as_deref() == Some("CONNECT") => {
-                connects.push(toks[1..].iter().filter_map(|t| if let Tok::Word(w) = t { Some(w.clone()) } else { None }).collect());
-            }
-            // all nets made so far are dropped, and the CONNECTs that follow start anew: an entry with no words
-            Stmt::Plain { toks, .. } if incremental && toks.len() == 1 && toks.first().and_then(word).as_deref() == Some("DISCONNECT") => {
-                connects.push(Vec::new());
-            }
-            Stmt::Plain { toks, .. } => {
-                if let Some((n, _)) = assignment(toks) {
-                    def_conn.insert(n.clone(), connects.len());
-                }
-            }
-            Stmt::Rule { .. } => at.push(connects.len()),
-            _ => {}
-        }
-    }
+    let (connects, def_conn, at) = connectivity(stmts);
     // soft connections matter to devices only (the body of a transistor is a well, tied through them)
     let soft: Vec<(String, String, Option<String>)> = stmts
         .iter()
@@ -7238,10 +7277,6 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         })
         .collect();
     let total = connects.len();
-    if !incremental {
-        def_conn.values_mut().for_each(|v| *v = total);
-        at.iter_mut().for_each(|v| *v = total);
-    }
     let mut cx = Ctx {
         holes,
         holes_met: false,
@@ -11092,6 +11127,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Rule (interpretation): with OPPOSITE, SINGULAR and ABUT > 0 < 90 add no pair, with MEASURE ALL as without it: a corner
+    /// touch is not opposite. A and B 30 apart side by side; the other two meet at a corner only.
+    #[test]
+    fn opposite_measure_all_with_singular() {
+        let (a, b) = ([rect(0, 0, 100, 100), rect(500, 0, 600, 100)], [rect(130, 0, 230, 100), rect(600, 100, 700, 200)]);
+        for o in ["", "SINGULAR ", "ABUT > 0 < 90 ", "ABUT > 0 < 90 SINGULAR ", "ABUT < 90 SINGULAR "] {
+            assert_eq!(one(&format!("EXT A B < 0.05 {o}OPPOSITE MEASURE ALL"), &a, &b), Ok(1), "{o}");
+            assert_eq!(one(&format!("EXT A B < 0.03 {o}OPPOSITE MEASURE ALL"), &a, &b), Ok(0), "{o}");
         }
     }
 }

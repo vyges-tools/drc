@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::deck::{items, Item, Stmt, Symbols, Tok};
-use crate::deck_eval::{assignment, bare_group, check_head, constant, definitions, expand_deck_macros, layer_map, level_form, measurement, respelt, LayerSources};
+use crate::deck_eval::{assignment, bare_group, check_head, connectivity, constant, definitions, expand_deck_macros, layer_map, level_form, measurement, net_source, respelt, LayerSources};
 
 /// The script, and per selected rule `None` (translated) or the reason it is not.
 pub struct Emitted {
@@ -41,6 +41,12 @@ struct Tr<'a> {
     done: HashMap<String, Result<(String, Kind), String>>,
     locals: HashMap<String, Vec<Tok>>,
     local_done: HashMap<String, Result<(String, Kind), String>>,
+    /// The CONNECT statements, how many a definition sees, and how many what is being written sees.
+    connects: Vec<Vec<String>>,
+    def_conn: HashMap<String, usize>,
+    conn: usize,
+    /// The nets written for each number of statements seen: the variable and the layers in them.
+    nets: HashMap<usize, Result<(String, Vec<String>), String>>,
     n: usize,
 }
 
@@ -105,6 +111,10 @@ impl Tr<'_> {
         if let Some(v) = self.done.get(name) {
             return v.clone();
         }
+        // a deck-level layer sees no rule's local names, and the CONNECTs before its own place
+        self.done.insert(name.to_string(), Err(format!("layer {name} reads itself")));
+        let (locals, conn) = (std::mem::take(&mut self.locals), self.conn);
+        self.conn = self.def_conn.get(name).copied().unwrap_or(conn);
         let got = if let Some(srcs) = self.map.get(name) {
             let s: Vec<String> = srcs.iter().map(|(l, dt)| format!("({l}, {})", dt.map_or(-1, i32::from))).collect();
             Ok((self.fresh(format!("inp([{}])", s.join(", "))), Kind::Region))
@@ -114,6 +124,7 @@ impl Tr<'_> {
         } else {
             Err(format!("layer {name} not found"))
         };
+        (self.locals, self.conn) = (locals, conn);
         // each deck layer under its deck name, to look at one definition when the two tools differ
         if let Ok((v, _)) = &got {
             self.lines.push(format!("L[\"{}\"] = {v}", name.replace('\\', "\\\\").replace('"', "\\\"")));
@@ -130,6 +141,61 @@ impl Tr<'_> {
             Item::Group(g) => self.expr(g).map(|(c, k)| (self.fresh(c), k)),
             _ => Err("an operand that is not a layer or a group".into()),
         }
+    }
+
+    /// The nets of the CONNECT statements seen here (after the last DISCONNECT among them), written once.
+    fn nets_here(&mut self) -> Result<(String, Vec<String>), String> {
+        let k = self.conn;
+        if let Some(v) = self.nets.get(&k) {
+            return v.clone();
+        }
+        self.nets.insert(k, Err("not translated: nets that read themselves".into()));
+        let got = self.write_nets(k);
+        self.nets.insert(k, got.clone());
+        got
+    }
+
+    fn write_nets(&mut self, k: usize) -> Result<(String, Vec<String>), String> {
+        let from = self.connects[..k].iter().rposition(Vec::is_empty).map_or(0, |i| i + 1);
+        let (mut names, mut joins): (Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new());
+        for c in &self.connects[from..k] {
+            match c.iter().position(|w| w == "BY") {
+                Some(p) if p + 1 < c.len() => joins.extend(c[..p].iter().map(|a| (a.clone(), c[p + 1].clone()))),
+                _ => joins.extend(c.windows(2).map(|w| (w[0].clone(), w[1].clone()))),
+            }
+            for w in c.iter().filter(|w| *w != "BY") {
+                if !names.contains(w) {
+                    names.push(w.clone());
+                }
+            }
+        }
+        // the connected layers are the deck's, never a rule's local names
+        let locals = std::mem::take(&mut self.locals);
+        let vs: Vec<_> = names.iter().map(|n| (n, self.layer(n))).collect();
+        self.locals = locals;
+        let mut of = Vec::new();
+        for (n, v) in vs {
+            match v {
+                Ok((v, Kind::Region)) => of.push(format!("\"{n}\": {v}")),
+                Ok(_) => return Err(format!("not translated: CONNECT of {n}, not a polygon layer")),
+                Err(e) => return Err(format!("not translated: CONNECT of {n}: {e}")),
+            }
+        }
+        let js: Vec<String> = joins.iter().map(|(a, b)| format!("(\"{a}\", \"{b}\")")).collect();
+        Ok((self.fresh(format!("Nets({{{}}}, [{}])", of.join(", "), js.join(", "))), names))
+    }
+
+    /// The connected layer whose nets the shapes of an operand take, through the definitions that select or cut them.
+    fn net_layer(&self, it: &Item, names: &[String]) -> Option<String> {
+        let mut at = it.clone();
+        for _ in 0..12 {
+            if let Some(n) = net_source(&at, &|n| names.iter().any(|x| x == n)) {
+                return Some(n);
+            }
+            let Item::Layer(n) = &at else { return None };
+            at = Item::Group(items(self.locals.get(n).or_else(|| self.defs.get(n))?, self.sy));
+        }
+        None
     }
 
     fn is_layer(&self, n: &str) -> bool {
@@ -364,12 +430,24 @@ impl Tr<'_> {
             f if f.starts_with("WITH NEIGHBOR L ") => {
                 let t: Vec<&str> = f.split(' ').skip(3).collect();
                 let t = if t.first() == Some(&"L") { &t[1..] } else { &t[..] };
+                let (t, apart) = match t {
+                    [t @ .., "NOT", "CONNECTED"] => (t, true),
+                    t => (t, false),
+                };
                 let [c, "n", "SPACE", near @ ("<" | "<="), "n", "CENTERS"] = t else { return Err(format!("not translated: {form}")) };
                 let a = region(self, 0)?;
                 let b = if ops.len() > 1 { region(self, 1)? } else { "None".into() };
                 // twice the distance, to a thousandth of a unit, as deck-check takes it
                 let lim = (2.0 * nums[1] * self.per_um * 1000.0).round() / 1000.0;
-                Ok((format!("neighbours({a}, {b}, \"{c}\", {}, \"{near}\", {lim:?})", nums[0].round() as i64), Kind::Region))
+                // NOT CONNECTED: only those on another net
+                let nets = if apart {
+                    let (nets, names) = self.nets_here()?;
+                    let of = |o: &Item| self.net_layer(o, &names).ok_or_else(|| format!("not translated: {form} (shapes whose nets are not known)"));
+                    format!(", {nets}, \"{}\", \"{}\"", of(ops[0])?, of(ops[ops.len().min(2) - 1])?)
+                } else {
+                    String::new()
+                };
+                Ok((format!("neighbours({a}, {b}, \"{c}\", {}, \"{near}\", {lim:?}{nets})", nums[0].round() as i64), Kind::Region))
             }
             // the parts of A's edges on an edge of B; NOT: the rest
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
@@ -705,6 +783,28 @@ impl Tr<'_> {
     /// mode), and with SINGULAR the points where A meets the outside of B at a corner only. KLayout's touching mode
     /// would also take in two collinear edges meeting end to end (A beside B, its edge in line with B's).
     fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
+        // [NOT] CONNECTED: of the pairs of the check without it, those whose two shapes are on one net (NOT: on two)
+        if f.starts_with("EXT ") && f.contains(" CONNECTED") {
+            let not = f.contains(" NOT CONNECTED");
+            let plain = f.replacen(if not { " NOT CONNECTED" } else { " CONNECTED" }, "", 1);
+            if plain.contains("CONNECTED") || plain.contains("SPACE") || plain.contains("NOTCH") {
+                return Some(Err(format!("not translated: {f} (option CONNECTED)")));
+            }
+            let (pairs, kind) = match self.check(&plain, ops, nums)? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.replacen(&plain, f, 1))),
+            };
+            let (nets, names) = match self.nets_here() {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let (Some(a), Some(b)) = (self.net_layer(ops[0], &names), self.net_layer(ops[ops.len() - 1], &names)) else {
+                return Some(Err(format!("not translated: {f} (shapes whose nets are not known)")));
+            };
+            // the region of a pair is made of those kept
+            let (pairs, end) = pairs.strip_suffix(".polygons()").map_or((&pairs[..], ""), |p| (p, ".polygons()"));
+            return Some(Ok((format!("{nets}.pairs({pairs}, \"{a}\", \"{b}\", {}){end}", if not { "False" } else { "True" }), kind)));
+        }
         let (head, opts) = [" < n", " <= n", " == n"]
             .iter()
             .filter_map(|c| f.split_once(c).map(|(h, o)| (h.len(), format!("{h}{c}"), o.trim().to_string())))
@@ -790,6 +890,9 @@ impl Tr<'_> {
             (false, false) => "NeverIncludeZeroDistance",
             (true, false) => "IncludeZeroDistanceWhenOverlapping",
             (true, true) => "IncludeZeroDistanceWhenTouching",
+            // the corner point-touches alone: one layer has no abutting edges to tell apart; of two they are added below
+            (false, true) if ["space_check", "width_check"].contains(&call) => "IncludeZeroDistanceWhenTouching",
+            (false, true) if call == "separation_check" => "NeverIncludeZeroDistance",
             (false, true) => return refuse("SINGULAR without ABUT"),
         };
         if incl && !opposite {
@@ -826,7 +929,7 @@ impl Tr<'_> {
         }
         if of_edges && !opposite {
             let b = vs.get(1).map_or(String::new(), |b| format!("edges_of({b}), "));
-            return Some(Ok((format!("apart(edges_of({}).{call}({b}{d}, metrics={metric}, zero_distance_mode=db.Region.{zero}), {})", vs[0], vs.join(", ")), kind)));
+            return Some(Ok((format!("apart(edges_of({}).{call}({b}{d}, metrics={metric}, zero_distance_mode=db.Region.{zero}), {}, {})", vs[0], vs[0], vs[vs.len() - 1]), kind)));
         }
         if of_edges || widen.is_some() {
             let every = if all { "True" } else { "False" };
@@ -850,7 +953,9 @@ impl Tr<'_> {
             if singular && !opposite {
                 parts.push(format!("kisses({a}, {b})"));
             }
-            return Some(Ok((format!("({}){end}", parts.join(" + ")), kind)));
+            // to the nearest points: not two corners joined through the solid of the two layers
+            let pairs = parts.join(" + ");
+            return Some(Ok((if opposite { format!("({pairs}){end}") } else { format!("apart({pairs}, {a}, {b}){end}") }, kind)));
         }
         if call == "enclosed_check" && singular && !opposite {
             let (a, b) = (vs[0].clone(), vs[1].clone());
@@ -876,6 +981,13 @@ impl Tr<'_> {
                 format!(
                     "across({a}.merged(True, 0).overlap_check({other}{d}, metrics={metric}, shielded=False, zero_distance_mode=db.Region.{zero}), {a}, {b}){end}"
                 ),
+                kind,
+            )));
+        }
+        if call == "separation_check" && !opposite {
+            let (a, b) = (vs[0].clone(), vs[1].clone());
+            return Some(Ok((
+                format!("apart({a}.merged(True, 0).separation_check({other}{d}, metrics={metric}, shielded=False, zero_distance_mode=db.Region.{zero}){}, {a}, {b}, {d}){end}", if singular && !abut { format!(" + kisses({a}, {b})") } else { String::new() }),
                 kind,
             )));
         }
@@ -1007,26 +1119,48 @@ def facing(check, a, b, d, x, every):
     return getattr(longer(ea), check)(longer(eb), d, **more)
 
 
-def apart(pairs, *layers):
-    """The pairs of an EXT with some space between: not two corners joined through the solid of the polygon layers all the way."""
-    solid, out = db.Region(), db.EdgePairs()
-    for x in layers:
-        if isinstance(x, db.Region):
-            solid += x
-    s = db.Shapes()
-    s.insert(solid.merged(True, 0))
+def apart(pairs, a, b, alone=None):
+    """The pairs of an EXT of a and b with some space between: not two corners joined through solid all the way, by a line that
+    starts in the solid of its own layer (a jog). Edge layers have no solid. alone, the limit: each two shapes are measured
+    with nothing else there, and where they touch only from the parts of their edges the other leaves open."""
+    out, done, ids, solid = db.EdgePairs(), set(), None, []
+    for x in (a, b):
+        solid.append(db.Shapes())
+        if isinstance(x, db.Region) and alone is None:
+            solid[-1].insert(x.merged(True, 0))
+
+    def joined(q, near):
+        p, r = q.first.bbox(), q.second.bbox()
+        run = min(p.right, r.right) - max(p.left, r.left) if p.height() == 0 else min(p.top, r.top) - max(p.bottom, r.bottom)
+        m, n = min(((m, n) for m in (q.first.p1, q.first.p2) for n in (q.second.p1, q.second.p2)), key=lambda v: v[0].sq_distance(v[1]))
+        if run > 0 or m == n:
+            return False
+        ra, rb = near(db.Box(m, n))
+        line = db.Edges([db.Edge(m, n)])
+        # (a line along the boundary enters no solid)
+        starts = any(v in (i.p1, i.p2) for v, x in ((m, ra), (n, rb)) for i in line.inside_part(x).each())
+        return starts and (line - (ra + rb)).is_empty()
+
     for q in pairs.each():
-        a, b = q.first.bbox(), q.second.bbox()
-        run = min(a.right, b.right) - max(a.left, b.left) if a.height() == 0 else min(a.top, b.top) - max(a.bottom, b.bottom)
-        if run <= 0:
-            m, n = min(((m, n) for m in (q.first.p1, q.first.p2) for n in (q.second.p1, q.second.p2)), key=lambda v: v[0].sq_distance(v[1]))
-            near = db.Region([o.polygon for o in s.each_touching(db.Box(m, n))])
-            line = db.Edges([db.Edge(m, n)])
-            # (a line along the boundary enters no solid)
-            enters = any(v in (m, n) for i in line.inside_part(near).each() for v in (i.p1, i.p2))
-            if m != n and enters and (line - near).is_empty():
-                continue
-        out.insert(q)
+        if alone is None:
+            if not joined(q, lambda box: [db.Region([o.polygon for o in s.each_touching(box)]) for s in solid]):
+                out.insert(q)
+            continue
+        if q.first.bbox().touches(q.second.bbox()):
+            out.insert(q)
+            continue
+        ids = ids or Nets({"a": a, "b": b}, [])
+        k = ids.at("a", q.first), ids.at("b", q.second)
+        ra, rb = (db.Region(ids.polygons[i]) for i in k)
+        if ra.interacting(rb).is_empty():
+            if not joined(q, lambda box: (ra, rb)):
+                out.insert(q)
+        elif k not in done:
+            done.add(k)
+            more = {"metrics": db.Region.Euclidian, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
+            for x in open_edges(edges_of(ra), rb, False).separation_check(open_edges(edges_of(rb), ra, False), alone, **more).each():
+                if not joined(x, lambda box: (ra, rb)):
+                    out.insert(x)
     return out
 
 
@@ -1351,14 +1485,79 @@ def convex(a, angle1, angle2, len1, len2, own, count):
     return raw_edges(out)
 
 
-def neighbours(a, b, cmp, n, near, lim):
-    """The polygons of a with a number of others (of b, or of a) whose box's middle is within lim, all lengths doubled."""
+class Nets:
+    """The nets of the connected layers: two polygons sharing an area of two layers joined are on one net."""
+
+    def __init__(self, layers, joins):
+        self.up, self.tiles, self.polygons = [], {}, []
+        for name, r in layers.items():
+            s = self.tiles[name] = db.Shapes()
+            for p in r.merged(True, 0).each():
+                for t in p.decompose_trapezoids():
+                    s.insert(t.bbox() if t.is_box() else t, len(self.up) + 1)
+                self.up.append(len(self.up))
+                self.polygons.append(p)
+        for a, b in joins:
+            for t in self.tiles[a].each():
+                for i in self.met(b, t.polygon):
+                    self.up[self.net(t.prop_id - 1)] = self.net(i)
+
+    def net(self, i):
+        while self.up[i] != i:
+            self.up[i] = self.up[self.up[i]]
+            i = self.up[i]
+        return i
+
+    def met(self, name, p):
+        """The polygons of a layer sharing an area with p."""
+        for o in self.tiles[name].each_overlapping(p.bbox()):
+            if (o.is_box() and p.is_box()) or not (db.Region(o.polygon) & db.Region(p)).is_empty():
+                yield o.prop_id - 1
+
+    def one(self, name, p):
+        got = {self.net(i) for i in self.met(name, p)}
+        if len(got) != 1:
+            raise RuntimeError(f"a shape on {len(got)} nets of {name}")
+        return got.pop()
+
+    def around(self, name, p):
+        """The nets of the polygons with the point p in or on them."""
+        b = db.Polygon(db.Box(p.x - 1, p.y - 1, p.x + 1, p.y + 1))
+        return {self.net(i) for i in self.met(name, b)}
+
+    def at(self, name, e):
+        """The net of the polygon with the edge e: the one a unit inside the middle of it."""
+        d = e.d()
+        x, y = (e.p1.x + e.p2.x) // 2, (e.p1.y + e.p2.y) // 2
+        if d.x and d.y:
+            k = 3 / sqrt(d.x ** 2 + d.y ** 2)
+            x, y = round(x + d.y * k), round(y - d.x * k)
+            return self.one(name, db.Polygon(db.Box(x, y, x + 1, y + 1)))
+        x, y = x - (d.y < 0), y - (d.x > 0)
+        return self.one(name, db.Polygon(db.Box(x, y, x + 1, y + 1)))
+
+    def pairs(self, pairs, a, b, same):
+        """The pairs with an edge of a and one of b on one net (same), or on two."""
+        def nets(q):
+            if q.first.is_degenerate() or q.second.is_degenerate():   # a corner point-touch: the polygons there
+                return {n for name in (a, b) for n in self.around(name, q.first.p1)}
+            return {self.at(a, q.first), self.at(b, q.second)}
+        return db.EdgePairs([q for q in pairs.each() if (len(nets(q)) == 1) == same])
+
+
+def neighbours(a, b, cmp, n, near, lim, nets=None, of_a=None, of_b=None):
+    """The polygons of a with a number of others (of b, or of a) whose box's middle is within lim, all lengths doubled;
+    with nets, only of others on another net."""
     def middle(p):
         q = p.bbox()
         return q.left + q.right, q.bottom + q.top
 
     pa = list(a.merged(True, 0).each())
     pb = pa if b is None else list(b.merged(True, 0).each())
+    na = nb = None
+    if nets is not None:
+        na = [nets.one(of_a, p.decompose_trapezoids()[0]) for p in pa]
+        nb = na if b is None else [nets.one(of_b, p.decompose_trapezoids()[0]) for p in pb]
     s, at = max(1, ceil(lim)), {}
     for i, p in enumerate(pb):
         x, y = middle(p)
@@ -1370,7 +1569,7 @@ def neighbours(a, b, cmp, n, near, lim):
         for gx in range(x // s - 1, x // s + 2):
             for gy in range(y // s - 1, y // s + 2):
                 for u, v, i in at.get((gx, gy), ()):
-                    if not (b is None and i == k):
+                    if not (b is None and i == k) and (na is None or na[k] != nb[i]):
                         c += HOLDS[near](sqrt((u - x) ** 2 + (v - y) ** 2), lim)
         if HOLDS[cmp](c, n):
             out.append(p)
@@ -1478,7 +1677,12 @@ pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
             }
         }
     }
+    let (connects, def_conn, at) = connectivity(&stmts);
     let mut tr = Tr {
+        conn: connects.len(),
+        connects,
+        def_conn,
+        nets: HashMap::new(),
         sy: &sy,
         defs: &defs,
         map: &map,
@@ -1492,8 +1696,10 @@ pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
         n: 0,
     };
     let mut rules = Vec::new();
+    let mut seen = at.into_iter();
     for st in &stmts {
         let Stmt::Rule { name, body, .. } = st else { continue };
+        tr.conn = seen.next().expect("one number a rule");
         if !prefixes.is_empty() && !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
             continue;
         }
@@ -1597,7 +1803,7 @@ mod tests {
         assert!(s.contains(".edges() & ") && s.contains(".overlapping(") && s.contains(".not_interacting(v"), "{s}");
         assert!(s.contains(".extents()"), "{s}");
         assert!(why["X.15"].is_some(), "{why:?}");
-        assert!(why["X.9"].is_some_and(|w| w.contains("SINGULAR without ABUT")), "{why:?}");
+        assert!(why["X.9"].is_none() && s.contains(".width_check(30, metrics=db.Region.Euclidian, shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{why:?}");
         assert!(why["X.4"].is_some_and(|w| w.contains("Euclidean")), "{why:?}");
         assert!(why["X.5"].is_none() && s.contains(".notch_check(30, metrics=db.Region.Euclidian"), "{why:?}");
         for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16", "X.17"] {
@@ -1688,7 +1894,7 @@ mod tests {
                     R.07 { CONVEX EDGE A ANGLE1 < 180 LENGTH1 >= 0.02 ANGLE2 < 180 LENGTH2 >= 0.02 WITH LENGTH <= 0.05 }\nR.08 { CONVEX EDGE A == 2 WITH LENGTH <= 0.05 }\n\
                     R.09 { SIZE A BY ((0.05-0.01)/2) TRUNCATE ((0.05-0.01)/2) UNDEROVER }\nR.10 { A SIZE BY - 0.01 }\nR.11 { WITH NEIGHBOR A > 1 SPACE < 0.1 CENTERS }\n\
                     R.12 { EXT A < 0.02 NOTCH ABUT < 90 SINGULAR }\nR.13 { A LENGTH == 0.02 }\nR.14 { A CUT B }\nR.15 { A OR EDGE B }\n\
-                    R.21 { CONVEX EDGE A LENGTH1 < 0.02 }\nR.22 { SIZE A BY 0.01 INSIDE OF B }\nR.23 { WITH NEIGHBOR A > 1 SPACE < 0.1 CENTERS NOT CONNECTED }\n\
+                    R.21 { CONVEX EDGE A LENGTH1 < 0.02 }\nR.22 { SIZE A BY 0.01 INSIDE OF B }\nR.23 { WITH NEIGHBOR A > 1 SPACE == 0.1 CENTERS }\n\
                     R.24 { EXT [A] < 0.02 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.01 }\n";
         let got = emit_deck(deck, &["R."]);
         let s = &got.script;
@@ -1805,5 +2011,42 @@ mod tests {
         for has in ["0, False, 30, 20, False, False)", "0, False, 31, 21, False, True)", ", 4, None, 50)", ".with_distance(20, 31, False), 10)", ".not_interacting("] {
             assert!(got.script.contains(has), "{has}\n{}", got.script);
         }
+    }
+
+    /// [NOT] CONNECTED: the nets of the CONNECTs before the rule (after the last DISCONNECT), written once; a cut or a
+    /// selection of a connected layer has its nets; a layer in no CONNECT leaves the rule out.
+    #[test]
+    fn checks_between_nets() {
+        let deck = "PRECISION 1000\nDRC INCREMENTAL CONNECT YES\nLAYER A 1\nLAYER B 2\nLAYER C 3\nCONNECT A B\n\
+                    R.01 { EXT A < 0.02 ABUT < 90 NOT CONNECTED }\nR.02 { EXT A B < 0.02 OPPOSITE REGION CONNECTED }\nR.03 { EXT (A NOT C) < 0.02 NOT CONNECTED }\n\
+                    CONNECT A B BY C\nD = A AND C\nR.04 { WITH NEIGHBOR A >= 1 SPACE < 0.1 CENTERS NOT CONNECTED }\nDISCONNECT\nCONNECT B C\nR.05 { EXT B < 0.02 NOT CONNECTED }\n\
+                    R.21 { EXT A < 0.02 NOT CONNECTED }\nR.22 { EXT (B OR C) < 0.02 NOT CONNECTED }\nR.23 { EXT B < 0.02 NOTCH NOT CONNECTED }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        assert_eq!(got.script.matches("= Nets({").count(), 3, "{}", got.script);
+        for has in ["[(\"A\", \"B\")])", "[(\"A\", \"B\"), (\"A\", \"C\"), (\"B\", \"C\")])", "[(\"B\", \"C\")])", "\"A\", \"A\", False)", "\"A\", \"B\", True).polygons()"] {
+            assert!(got.script.contains(has), "{has}\n{}", got.script);
+        }
+    }
+
+    /// SINGULAR on its own (no ABUT, or one leaving abutting edges out) adds the corner point-touches and nothing abutting;
+    /// with OPPOSITE it adds nothing; ENC and INT of two layers stay left out.
+    #[test]
+    fn corner_touches_without_abut() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { EXT A B < 0.02 ABUT > 0 < 90 SINGULAR }\nR.02 { EXT A B < 0.02 SINGULAR MEASURE ALL }\nR.03 { EXT A < 0.02 SINGULAR }\n\
+                    R.04 { EXT A B < 0.02 ABUT > 0 < 90 SINGULAR OPPOSITE MEASURE ALL }\nR.21 { ENC A B < 0.02 SINGULAR }\nR.22 { INT A B < 0.02 SINGULAR }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        let line = |r: &str| got.script.lines().find(|l| l.starts_with(&format!("emit(\"{r}"))).unwrap().to_string();
+        for (r, kiss) in [("R.01", true), ("R.02", true), ("R.04", false)] {
+            assert_eq!(line(r).contains(" + kisses("), kiss, "{}", line(r));
+            assert!(line(r).contains("NeverIncludeZeroDistance") && !line(r).contains("WhenOverlapping"), "{}", line(r));
+        }
+        assert!(line("R.03").contains("IncludeZeroDistanceWhenTouching"), "{}", line("R.03"));
     }
 }
