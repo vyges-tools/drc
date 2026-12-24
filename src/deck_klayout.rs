@@ -191,8 +191,22 @@ impl Tr<'_> {
         if let [Item::Words(w), Item::Layer(_) | Item::Group(_), Item::Layer(_) | Item::Group(_), ..] = &quoted[..] {
             let k = w.join(" ");
             let k = k.strip_prefix("NOT ").unwrap_or(&k);
-            if ["COIN OUTSIDE EDGE", "COIN INSIDE EDGE", "ENCLOSE", "CUT", "WITH EDGE", "INSIDE", "OUTSIDE", "TOUCH", "OR EDGE"].contains(&k) {
+            if ["COIN OUTSIDE EDGE", "COIN INSIDE EDGE", "ENCLOSE", "CUT", "WITH EDGE", "INSIDE", "OUTSIDE", "TOUCH", "OR EDGE", "COIN EDGE", "INTERACT"].contains(&k) {
                 quoted.swap(0, 1);
+            }
+        }
+        // EXPAND EDGE A IN BY n, OUT BY n: INSIDE, OUTSIDE
+        if matches!(quoted.first(), Some(Item::Words(w)) if w.join(" ") == "EXPAND EDGE") {
+            for i in &mut quoted {
+                if let Item::Words(w) = i {
+                    for x in w.iter_mut() {
+                        match x.as_str() {
+                            "IN" => *x = "INSIDE".into(),
+                            "OUT" => *x = "OUTSIDE".into(),
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         let its = &quoted[..];
@@ -412,6 +426,11 @@ impl Tr<'_> {
                 let a = region(self, 0)?;
                 Ok((format!("wide({a}, {lo}, {hi})"), Kind::Region))
             }
+            f if f.starts_with("L NOT WITH WIDTH ") && nums.len() == 1 && !f.contains("==") => {
+                let (lo, hi) = self.limits(f, &nums, self.per_um)?;
+                let a = region(self, 0)?;
+                Ok((format!("({a}.merged(True, 0) - wide({a}, {lo}, {hi}))"), Kind::Region))
+            }
             // INSIDE CELL "p" WITH LAYER W, W a drawn layer: as deck-check reads it, only where W is absent from the
             // layout, so that no cell qualifies: INSIDE CELL is empty, NOT INSIDE CELL all of A. With W present
             // deck-check does not run the rule and the script says so on its log (compare with `ran` given).
@@ -508,12 +527,23 @@ impl Tr<'_> {
                 let a = region(self, 0)?;
                 Ok((format!("{a}.merged(True, 0).with_area({lo}, {hi}, {})", if f.starts_with("NOT") { "True" } else { "False" }), Kind::Region))
             }
-            // a strip w wide in the middle between the two edges of each pair
-            f if f.starts_with("INT L ") && f.contains(" n OPPOSITE REGION CENTERLINE n") && nums.len() == 2 => {
+            // a strip w wide in the middle between the two edges of each pair, whose shared run may have limits
+            f if f.starts_with("INT L ") && f.contains(" n OPPOSITE REGION CENTERLINE n") && nums.len() >= 2 => {
                 let plain = f.replacen(" REGION CENTERLINE n", "", 1);
-                let plain = plain.strip_suffix(" PARA ONLY").unwrap_or(&plain);
+                let (plain, run) = plain.split_once(" PROJ ").map_or((plain.as_str(), None), |(p, r)| (p, Some(r)));
+                let plain = plain.strip_suffix(" PARA ONLY").unwrap_or(plain);
+                let (lo, hi) = match run {
+                    Some(r) => self.limits(r, &nums[2..], self.per_um)?,
+                    None if nums.len() == 2 => ("None".into(), "None".into()),
+                    None => return Err(format!("not translated: {form}")),
+                };
                 let (pairs, _) = self.check(plain, &ops, &nums[..1]).unwrap_or_else(|| Err(format!("not translated: {form}")))?;
-                Ok((format!("strips({pairs}, {})", self.units(nums[1])), Kind::Region))
+                Ok((format!("strips({pairs}, {}, {lo}, {hi})", self.units(nums[1])), Kind::Region))
+            }
+            // the pairs between two distances, square across, that share a run at least so long
+            "EXT L L >= n <= n OPPOSITE PROJ >= n" => {
+                let (pairs, kind) = self.check("EXT L L <= n OPPOSITE", &ops, &nums[1..2]).unwrap_or_else(|| Err(format!("not translated: {form}")))?;
+                Ok((format!("longer_run({pairs}.with_distance({}, {}, False), {})", self.units(nums[0]).max(1), self.units(nums[1]) + 1, self.units(nums[2])), kind))
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
@@ -558,7 +588,7 @@ impl Tr<'_> {
     fn marked(&mut self, its: &[Item], form: &str) -> Result<(String, Kind), String> {
         let refuse = |why: &str| Err(format!("not translated: {form} ({why})"));
         let (kind, ops) = measurement(its).expect("the caller checked");
-        let (head, opts) = check_head(its).expect("a measurement has a comparison");
+        let (_, opts) = check_head(its).expect("a measurement has a comparison");
         let on: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
         let [target] = on[..] else { return refuse("both operands marked") };
         if !opts.iter().any(|o| o == "OPPOSITE") {
@@ -567,18 +597,26 @@ impl Tr<'_> {
         if let Some(o) = opts.iter().find(|o| !["OPPOSITE", "SYMMETRIC", "MEASURE", "ALL", "ABUT > 0 < 90", "ABUT < 90", "ABUT == 0"].contains(&o.as_str())) {
             return refuse(&format!("marked, option {o}"));
         }
-        let at = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found one");
-        let (Some(Item::Cmp(c)), Some(n)) = (its.get(at), its.get(at + 1).and_then(|i| self.num(i))) else { return refuse("the limit") };
-        let d = match c.as_str() {
-            _ if head.matches(" n").count() != 1 => return refuse("a range"),
-            "<" => self.units(n),
-            "<=" | "==" => self.units(n) + 1,
-            _ => return refuse("the comparison"),
-        };
+        // the distances: under d, and at least `lo`
+        let (mut lo, mut d) = (0, None);
+        let mut at = its.iter().position(|i| matches!(i, Item::Cmp(_))).expect("check_head found one");
+        while let Some(Item::Cmp(c)) = its.get(at) {
+            let Some(n) = its.get(at + 1).and_then(|i| self.num(i)).map(|n| self.units(n)) else { return refuse("the limit") };
+            match c.as_str() {
+                "<" => d = Some(n),
+                "<=" => d = Some(n + 1),
+                ">" => lo = n + 1,
+                ">=" => lo = n,
+                "==" => (lo, d) = (n, Some(n + 1)),
+                _ => return refuse("the comparison"),
+            }
+            at += 2;
+        }
+        let Some(d) = d else { return refuse("no upper limit") };
         // a bracket first in EXT or INT is measured by the path of the pairs themselves, which takes no edges at distance 0
         let pairs_path = kind != "ENC" && matches!(ops[0], Item::Bracket(_)) && !opts.iter().any(|o| o == "ABUT == 0" || o == "ABUT > 0 < 90");
         let every = pairs_path && opts.iter().any(|o| o == "MEASURE");
-        let abut = !pairs_path && c != "==" && opts.iter().any(|o| o == "ABUT < 90" || o == "ABUT == 0");
+        let abut = !pairs_path && lo <= 0 && opts.iter().any(|o| o == "ABUT < 90" || o == "ABUT == 0");
         let mut vs = Vec::new();
         for o in &ops {
             let (v, k) = match o {
@@ -597,7 +635,7 @@ impl Tr<'_> {
                 vs[0],
                 vs.get(1).map_or("None", |v| v),
                 py(bare_group(ops[target])),
-                py(c == "=="),
+                if lo > 0 { lo.to_string() } else { "None".into() },
                 py(abut),
                 py(every)
             ),
@@ -1132,15 +1170,26 @@ def coin_side(a, b, same, want):
     return out
 
 
-def strips(pairs, w):
-    """A strip w wide halfway between the edges of each pair, over the run they share. One off the grid is said on the log."""
+def longer_run(pairs, n):
+    """The pairs of edges square across from each other that share a run of n or more."""
+    out = db.EdgePairs()
+    for q in pairs.each():
+        a, b = q.first.bbox(), q.second.bbox()
+        if (min(a.right, b.right) - max(a.left, b.left) if a.height() == 0 else min(a.top, b.top) - max(a.bottom, b.bottom)) >= n:
+            out.insert(q)
+    return out
+
+
+def strips(pairs, w, least=None, under=None):
+    """A strip w wide halfway between the edges of each pair, over the run they share, where that is at least and under so long.
+    One off the grid is said on the log."""
     out = db.Region()
     for q in pairs.each():
         a, b = q.first.bbox(), q.second.bbox()
         flat = a.height() == 0
         lo, hi = (max(a.left, b.left), min(a.right, b.right)) if flat else (max(a.bottom, b.bottom), min(a.top, b.top))
         m = a.bottom + b.bottom if flat else a.left + b.left
-        if hi <= lo:
+        if hi <= lo or (least is not None and hi - lo < least) or (under is not None and hi - lo >= under):
             continue
         if (m - w) % 2:
             print(f"CENTERLINE: the strip between {q} is off the grid, left out")
@@ -1240,8 +1289,8 @@ def everything():
     return db.Region(b.transformed(T)) if not b.empty() else db.Region()
 
 
-def measured(kind, a, b, target, rest, d, exact, abut, every):
-    """The parts of the edges of the target operand in a pair under d apart, square across (at d - 1, exact); rest: the others."""
+def measured(kind, a, b, target, rest, d, least, abut, every):
+    """The parts of the edges of the target operand in a pair under d apart (and at least so far), square across; rest: the others."""
     ea, eb = edges_of(a), None if b is None else edges_of(b)
     whole = eb if target else ea
     more = {"metrics": db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
@@ -1259,8 +1308,8 @@ def measured(kind, a, b, target, rest, d, exact, abut, every):
         p = a.merged(True, 0).width_check(d, shielded=False, **more)
     else:
         p = fa.width_check(d, **more) if kind == "INT" else fa.space_check(d, **more)
-    if exact:
-        p = p.with_distance(d - 1, False)
+    if least is not None:
+        p = p.with_distance(least, d, False)
     parts = p.edges() if b is None else p.second_edges() if target else p.first_edges()
     if abut and b is not None and kind != "INT":
         s, on = (1 if kind == "ENC" else -1), by_way(eb)
@@ -1647,8 +1696,8 @@ mod tests {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
         for has in [
-            ", True, \"only\")", ", False, None)", "measured(\"INT\", ", ", None, 0, True, 21, True, False, False)", "0, False, 20, False, True, False)",
-            "0, False, 20, False, False, True)", "convex(v1, [(\"<\", 180.0)], [(\"<\", 180.0)], [(\">=\", 20)], [(\">=\", 20)], [(\"<=\", 50)], [])",
+            ", True, \"only\")", ", False, None)", "measured(\"INT\", ", ", None, 0, True, 21, 20, False, False)", "0, False, 20, None, True, False)",
+            "0, False, 20, None, False, True)", "convex(v1, [(\"<\", 180.0)], [(\"<\", 180.0)], [(\">=\", 20)], [(\">=\", 20)], [(\"<=\", 50)], [])",
             "convex(v1, [], [], [], [], [(\"<=\", 50)], [(\"==\", 2.0)])", "v1.sized(-20).sized(20)", "v1.sized(-10)", "neighbours(v1, None, \">\", 1, \"<\", 200.0)",
             ".notch_check(20, ", ".with_length(20, 21, False)",
         ] {
@@ -1720,7 +1769,7 @@ mod tests {
         for (r, why) in &got.rules {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
-        for has in ["False, True)", "True, False)", "with_area(None, 10001, True)", "strips(", ", 4)", ".with_distance(20, False).polygons()", ").polygons()"] {
+        for has in ["False, True)", "True, False)", "with_area(None, 10001, True)", "strips(", ", 4, None, None)", ".with_distance(20, False).polygons()", ").polygons()"] {
             assert!(got.script.contains(has), "{has}");
         }
     }
@@ -1737,6 +1786,24 @@ mod tests {
         }
         for has in [", 20, True)", ", 20, False)", ".space_check(20, metrics=db.Region.Euclidian", ".separation_check(edges_of("] {
             assert!(got.script.contains(has), "{has}");
+        }
+    }
+
+    /// Ranges of a marked operand, a strip with a limit on its run, the rest of a width, a range with a least run, and
+    /// spellings: the operation first, IN and OUT.
+    #[test]
+    fn ranges_runs_and_spellings() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { INT [A] >= 0.02 < 0.03 OPPOSITE }\nR.02 { EXT [A] B > 0.02 <= 0.03 ABUT < 90 OPPOSITE MEASURE ALL }\n\
+                    R.03 { INT A == 0.02 OPPOSITE REGION CENTERLINE 0.004 PARA ONLY PROJ < 0.05 }\nR.04 { A NOT WITH WIDTH >= 0.03 }\n\
+                    R.05 { EXT A B >= 0.02 <= 0.03 OPPOSITE PROJ >= 0.01 }\nR.06 { NOT COIN EDGE A B }\nR.07 { NOT INTERACT A B }\nR.08 { EXPAND EDGE A IN BY 0.01 }\n\
+                    R.21 { INT [A] >= 0.02 OPPOSITE }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in ["0, False, 30, 20, False, False)", "0, False, 31, 21, False, True)", ", 4, None, 50)", ".with_distance(20, 31, False), 10)", ".not_interacting("] {
+            assert!(got.script.contains(has), "{has}\n{}", got.script);
         }
     }
 }
