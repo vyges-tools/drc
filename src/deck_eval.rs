@@ -4773,8 +4773,8 @@ impl Ctx<'_> {
                 let mb = if ops.len() > 1 { mids(&*self.poly(ops[1])?) } else { ma.clone() };
                 // NOT CONNECTED: only neighbours on another net
                 let (na, nb) = if apart {
-                    let na = self.nets_by_shape(ops[0], &form)?;
-                    let nb = if ops.len() > 1 { self.nets_by_shape(ops[1], &form)? } else { na.clone() };
+                    let na = self.nets_by_shape(ops[0], form)?;
+                    let nb = if ops.len() > 1 { self.nets_by_shape(ops[1], form)? } else { na.clone() };
                     (na, nb)
                 } else {
                     (Vec::new(), Vec::new())
