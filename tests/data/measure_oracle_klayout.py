@@ -7,8 +7,8 @@
 #                        off (transparent)
 #   space_proj / width_proj   Projection metric (ours: OPPOSITE, square across)
 #   enc                  I.enclosed_check(B, d): the inner layer (A AND B) within B
-# Ours leaves out a pair whose midpoint lies in material (EXT: in a shape; INT: in a gap), which is close
-# to KLayout's shielding but not the same rule; both columns are counted.
+# Ours measures EXT through what lies between and leaves out an INT pair whose midpoint lies in a gap, which is
+# close to KLayout's shielding but not the same rule; both columns are counted.
 import pya
 
 path = input  # noqa: F821  (set by -rd input=...)

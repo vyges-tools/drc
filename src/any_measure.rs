@@ -384,19 +384,28 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
     }
 }
 
-/// A pair is measured across its measured side: the midpoint of its closest approach lies outside every
-/// shape for EXT, inside the shape for INT, inside the outer layer and outside the inner one for ENC (as the
-/// orthogonal measurement reads the space between a pair). Decided in floating point on the midpoint (a
+/// A pair is measured across its measured side: the midpoint of its closest approach lies inside the shape for INT,
+/// inside the outer layer and outside the inner one for ENC (as the orthogonal measurement reads the space between a pair).
+/// EXT is measured whatever lies between; only a line from an end of an edge into its own layer's solid is no spacing (two
+/// bends of one shape). Decided in floating point on the midpoint (a
 /// filter on which pairs are pairs, not a distance): a point within 1e-6 units of an edge is on it. On a
 /// boundary is not across a shape (EXT, the inner layer of ENC) and is inside the shape (INT, the outer layer).
 fn across_the_measured_side(kind: Kind, f: &Found, a: Option<&[Polygon]>, b: Option<&[Polygon]>) -> bool {
     let m = if f.parallel { run_midpoint(f.e1, f.e2) } else { closest_midpoint(f.e1, f.e2) };
     let strictly = |ps: &[Polygon]| covers(ps, m) && !on_boundary(ps, m);
     match kind {
-        // a midpoint on an edge between the two (the closest approach runs along a boundary) is not across
-        // a shape
-        Kind::Ext => !a.is_some_and(strictly) && !b.is_some_and(strictly),
-        Kind::Int => a.is_none_or(|a| covers(a, m)),
+        Kind::Ext => {
+            // a point a thousandth of a unit from `p` toward `q`, inside the layer of `p` and not on its boundary
+            let into = |layer: u8, p: (f64, f64), q: (f64, f64)| {
+                let l = ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt();
+                let m = (p.0 + (q.0 - p.0) * 1e-3 / l, p.1 + (q.1 - p.1) * 1e-3 / l);
+                (if layer == 0 { a } else { b }).is_some_and(|ps| covers(ps, m) && !on_boundary(ps, m))
+            };
+            let (p, q) = closest_points(f.e1, f.e2);
+            f.touch || f.parallel || !(into(f.p1.0, p, q) || into(f.p2.0, q, p))
+        }
+        // (two layers: the caller asks for an overlap of them between the edges)
+        Kind::Int => b.is_some() || a.is_none_or(|a| covers(a, m)),
         Kind::Enc => b.is_none_or(|b| covers(b, m)) && !a.is_some_and(strictly),
     }
 }
@@ -420,6 +429,12 @@ fn run_midpoint(e1: (Pt, Pt), e2: (Pt, Pt)) -> (f64, f64) {
 }
 
 fn closest_midpoint(e1: (Pt, Pt), e2: (Pt, Pt)) -> (f64, f64) {
+    let (p, q) = closest_points(e1, e2);
+    ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0)
+}
+
+/// The nearest points of two segments that do not cross, on `e1` and on `e2`.
+fn closest_points(e1: (Pt, Pt), e2: (Pt, Pt)) -> ((f64, f64), (f64, f64)) {
     let f = |p: Pt| (f64::from(p.0), f64::from(p.1));
     let foot = |p: (f64, f64), s: (Pt, Pt)| {
         let (a, b) = (f(s.0), f(s.1));
@@ -427,15 +442,15 @@ fn closest_midpoint(e1: (Pt, Pt), e2: (Pt, Pt)) -> (f64, f64) {
         let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
         (a.0 + t * dx, a.1 + t * dy)
     };
-    let mut best = (f64::INFINITY, (0.0, 0.0));
-    for (p, s) in [(e1.0, e2), (e1.1, e2), (e2.0, e1), (e2.1, e1)] {
+    let mut best = (f64::INFINITY, (0.0, 0.0), (0.0, 0.0));
+    for (first, p, s) in [(true, e1.0, e2), (true, e1.1, e2), (false, e2.0, e1), (false, e2.1, e1)] {
         let (p, q) = (f(p), foot(f(p), s));
         let d = (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2);
         if d < best.0 {
-            best = (d, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0));
+            best = if first { (d, p, q) } else { (d, q, p) };
         }
     }
-    best.1
+    (best.1, best.2)
 }
 
 fn rings(ps: &[Polygon]) -> impl Iterator<Item = &Vec<Pt>> {
@@ -769,21 +784,32 @@ mod oracle {
             .collect()
     }
 
-    /// Rule (oracle): INT A B on orthogonal shapes, as the deck evaluator runs it at any angle (the overlap
-    /// measured as one layer, square across here, pairs with one edge on A's boundary and one on B's), fires
-    /// exactly where the orthogonal INT A B does (the overlap's narrow pairs filtered the same way), on layouts
-    /// where A and B do not touch without overlapping.
+    /// Rule: EXT at an angle measures through what lies between, as on orthogonal shapes: five bars along (4, 3), each 20 wide
+    /// and 30 from the next, have ten pairs under 200 and seven under 100. The two bends of a slanted jog are no spacing.
+    #[test]
+    fn ext_at_an_angle_measures_through() {
+        // (u, v) of the bars' own axes; u along (4, 3) / 5, v along (-3, 4) / 5
+        let at = |u: i32, v: i32| ((4 * u - 3 * v) / 5, (3 * u + 4 * v) / 5);
+        let rect = |u0: i32, v0: i32, u1: i32, v1: i32| vec![at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+        let n = |shapes: &[Vec<Pt>], d: i64| {
+            let ps = ba::boolean_any(shapes, &[], Op::Or).unwrap();
+            measure(&Spec { kind: Kind::Ext, d, abut: Some(90.0), singular: false, opposite: false, incl: false, proj: 0 }, &ps, None).unwrap().len()
+        };
+        let bars: Vec<_> = (0..5).map(|i| rect(0, 50 * i, 400, 50 * i + 20)).collect();
+        assert_eq!((n(&bars, 200), n(&bars, 100)), (10, 7));
+        let jog = vec![vec![at(0, -50), at(150, -50), at(150, 25), at(250, 25), at(250, 75), at(100, 75), at(100, 0), at(0, 0)]];
+        assert_eq!(n(&jog, 60), 0);
+    }
+
+    /// Rule (oracle): INT A B on orthogonal shapes, as the deck evaluator runs it at any angle (an edge of A and one of B,
+    /// some of their overlap between them), fires exactly where the orthogonal INT A B does, on layouts where A and B do not
+    /// touch without overlapping.
     #[test]
     fn int_two_layers_agrees_with_the_rectilinear_measurement() {
         use crate::deck_eval::abutting;
-        use crate::mask_rules::corner_touches;
-        let on = |m: (i64, i64), ps: &[Polygon]| {
-            rings(ps).flat_map(|r| r.windows(2)).any(|w| {
-                let (a, b) = ((2 * i64::from(w[0].0), 2 * i64::from(w[0].1)), (2 * i64::from(w[1].0), 2 * i64::from(w[1].1)));
-                (b.0 - a.0) * (m.1 - a.1) - (b.1 - a.1) * (m.0 - a.0) == 0 && a.0.min(b.0) <= m.0 && m.0 <= a.0.max(b.0) && a.1.min(b.1) <= m.1 && m.1 <= a.1.max(b.1)
-            })
-        };
-        let mid = |e: (Pt, Pt)| (i64::from(e.0 .0) + i64::from(e.1 .0), i64::from(e.0 .1) + i64::from(e.1 .1));
+        use crate::mask_rules::{between_edges, internal_pairs};
+        use crate::layout::geom::Rect;
+        let bb = |e: (Pt, Pt)| Rect { x0: e.0 .0.min(e.1 .0), y0: e.0 .1.min(e.1 .1), x1: e.0 .0.max(e.1 .0), y1: e.0 .1.max(e.1 .1) };
         let mut x: u64 = 0x9e3779b97f4a7c15;
         let (mut runs, mut fired) = (0, 0);
         for _ in 0..3000 {
@@ -795,28 +821,19 @@ mod oracle {
             if !corner_touches(&ma, &mb).is_empty() || !abutting(&ma.edges(), &mb.edges()).is_empty() {
                 continue;
             }
-            let po = ba::boolean_polygons(&pa, &pb, Op::And).unwrap();
-            let mo = Merged::from_tiles(&ba::tiles_of(&po).unwrap_or_default());
-            let rect: Vec<_> = narrow(&mo, d)
-                .into_iter()
-                .filter(|m| match m {
-                    crate::mask_rules::Marker::Edges { a: s, b: t, .. } => {
-                        let (ms, mt) = ((i64::from(s[0] + s[2]), i64::from(s[1] + s[3])), (i64::from(t[0] + t[2]), i64::from(t[1] + t[3])));
-                        (on(ms, &pa) && on(mt, &pb)) || (on(ms, &pb) && on(mt, &pa))
-                    }
-                    _ => false,
-                })
-                .collect();
-            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: true, incl: false, proj: 0 }, &po, None)
+            let both = ba::tiles_of(&ba::boolean_polygons(&pa, &pb, Op::And).unwrap()).unwrap_or_default();
+            let over = |r: Rect| both.iter().any(|t| t.x0.max(r.x0) < t.x1.min(r.x1) && t.y0.max(r.y0) < t.y1.min(r.y1));
+            let rect = internal_pairs(&ma, &mb, d, false);
+            let any: Vec<_> = measure(&Spec { kind: Kind::Int, d, abut: None, singular: false, opposite: false, incl: false, proj: 0 }, &pa, Some(&pb))
                 .unwrap()
                 .into_iter()
-                .filter(|f| (on(mid(f.e1), &pa) && on(mid(f.e2), &pb)) || (on(mid(f.e1), &pb) && on(mid(f.e2), &pa)))
+                .filter(|f| over(between_edges(&bb(f.e1), &bb(f.e2))))
                 .collect();
             assert_eq!(rect.is_empty(), any.is_empty(), "INT A B d {d} {a:?} {b:?}\nrect {rect:?}\nany {any:?}");
             runs += 1;
             fired += usize::from(!any.is_empty());
         }
-        assert!(runs > 1000 && fired > 100, "{runs} {fired}");
+        assert!(runs > 1000 && fired > 100 && fired < runs, "{runs} {fired}");
         eprintln!("INT A B oracle: {runs} layouts, {fired} firing");
     }
 

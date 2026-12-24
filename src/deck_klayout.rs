@@ -812,13 +812,23 @@ impl Tr<'_> {
                 Kind::Pairs,
             )));
         }
-        let through = all || equal || area || (call == "overlap_check" && opposite);
+        let through = all || equal || area || call == "overlap_check";
         let other = match vs.get(1) {
             Some(b) if through => format!("{b}.merged(True, 0), "),
             Some(b) => format!("{b}, "),
             None => String::new(),
         };
         let shielded = if through { "False" } else { "True" };
+        // INT of two layers: only across an overlap of the two (with OPPOSITE deck-check keeps every pair)
+        if call == "overlap_check" && !opposite {
+            let (a, b) = (vs[0].clone(), vs[1].clone());
+            return Some(Ok((
+                format!(
+                    "across({a}.merged(True, 0).overlap_check({other}{d}, metrics={metric}, shielded=False, zero_distance_mode=db.Region.{zero}), {a}, {b}){end}"
+                ),
+                kind,
+            )));
+        }
         Some(Ok((
             format!(
                 "{}.{call}({other}{d}, metrics={metric}, shielded={shielded}, zero_distance_mode=db.Region.{zero}){end}",
@@ -1041,6 +1051,21 @@ def centres(a, side):
             continue
         out.insert(db.Box(x // 2, y // 2, x // 2 + side, y // 2 + side))
     return out.merged()
+
+
+def across(pairs, a, b):
+    """The pairs with some of the overlap of a and b between their edges: over the run they share, else between their nearest ends."""
+    s, out = db.Shapes(), db.EdgePairs()
+    s.insert((a & b).merged())
+    for q in pairs.each():
+        p, r = q.first.bbox(), q.second.bbox()
+        x, y = sorted((max(p.left, r.left), min(p.right, r.right))), sorted((max(p.bottom, r.bottom), min(p.top, r.top)))
+        x, y = [(v[0] - 1, v[1] + 1) if v[0] == v[1] else v for v in (x, y)]
+        box = db.Box(x[0], y[0], x[1], y[1])
+        near = db.Region([o.polygon for o in s.each_overlapping(box)])
+        if not (near & db.Region(box)).is_empty():
+            out.insert(q)
+    return out
 
 
 def coin_side(a, b, same, want):

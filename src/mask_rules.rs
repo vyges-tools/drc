@@ -1976,6 +1976,54 @@ fn line_inside(m: &Merged, p: (i32, i32), q: (i32, i32)) -> bool {
     at >= nx * ny
 }
 
+/// What lies between two edges: over the run they share, else between their nearest ends; no side of it empty.
+pub(crate) fn between_edges(a: &Rect, b: &Rect) -> Rect {
+    let axis = |a0: i32, a1: i32, b0: i32, b1: i32| {
+        let (p, q) = (a0.max(b0), a1.min(b1));
+        if p == q { (p - 1, q + 1) } else { (p.min(q), p.max(q)) }
+    };
+    let (x, y) = (axis(a.x0, a.x1, b.x0, b.x1), axis(a.y0, a.y1, b.y0, b.y1));
+    Rect { x0: x.0, y0: y.0, x1: x.1, y1: y.1 }
+}
+
+/// Internal distance of two layers: an edge of A and an edge of B, parallel, each on the other's inner side, closer than `d`
+/// (`incl`: at most) at their nearest points, where A and B overlap between them. Where A lies inside B that is from an edge
+/// of A across A to the far edge of B, as the OPPOSITE form measures it. Two shapes apart have no overlap to measure, however
+/// near their corners.
+pub(crate) fn internal_pairs(ma: &Merged, mb: &Merged, d: i64, incl: bool) -> Vec<Marker> {
+    let both = Merged::from_tiles(&boolean::boolean(&ma.tiles, &mb.tiles, Op::And));
+    let (ea, eb) = (ma.edges(), mb.edges());
+    let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
+    let idx = RegionIndex::build(&boxes);
+    let reach = if incl { d + 1 } else { d } as i32;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for a in &ea {
+        let oa = outward_edge(a);
+        for j in idx.within(&bbox_edge(a), reach, None) {
+            let b = &eb[j as usize];
+            if b.axis() != a.axis() || outward_edge(b) != (-oa.0, -oa.1) {
+                continue;
+            }
+            let (ca, cb) = closest_pts(a, b);
+            let (dx, dy) = (i64::from(cb.0) - i64::from(ca.0), i64::from(cb.1) - i64::from(ca.1));
+            let ds = dx * dx + dy * dy;
+            if ds == 0 || ds > d * d || (ds == d * d && !incl) || oa.0 * dx + oa.1 * dy >= 0 {
+                continue;
+            }
+            if both.overlaps_open(&between_edges(&bbox_edge(a), &bbox_edge(b))).is_none() {
+                continue;
+            }
+            // a corner pair once, though both the horizontal and the vertical edges at the two corners see it
+            let k = if projecting_edges(a, b) { (seg(a), seg(b)) } else { ([ca.0, ca.1, ca.0, ca.1], [cb.0, cb.1, cb.0, cb.1]) };
+            if seen.insert(k) {
+                out.push(Marker::Edges { a: seg(a), b: seg(b), value: (ds as f64).sqrt().round() as i64 });
+            }
+        }
+    }
+    out
+}
+
 /// Interior width from corner to corner: two parallel edges of one region that share no run, each with the other on its
 /// inner side, their closest corners closer than `d` (`incl`: at most) with solid all the way between them. The neck where
 /// two blocks of one shape overlap by a corner; [`narrow_lim`] has the pairs that share a run.
