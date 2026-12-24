@@ -758,31 +758,31 @@ pub enum Bridge {
 pub(crate) struct Merged {
     pub(crate) tiles: Vec<Rect>,
     pub(crate) idx: RegionIndex,
-    rings: Vec<Vec<Edge>>,
+    /// Traced from the tiles when first asked for: most layers a deck derives on the way to a result (a boolean, a
+    /// selection) are only ever read as tiles, and tracing them all was over half the time of a via enclosure rule.
+    rings: std::sync::OnceLock<Vec<Vec<Edge>>>,
 }
 
 impl Merged {
     pub(crate) fn from_tiles(tiles: &[Rect]) -> Merged {
         let tiles = boolean::boolean(tiles, &[], Op::Or);
         let idx = RegionIndex::build(&tiles);
-        let rings = trace_contours(&tiles).iter().map(|r| ring_edges(r)).collect();
-        Merged { tiles, idx, rings }
+        Merged { tiles, idx, rings: std::sync::OnceLock::new() }
     }
 
     pub(crate) fn new(polys: &[Vec<(i32, i32)>]) -> Merged {
         let tiles = boolean::boolean_poly(polys, &[], Op::Or);
         let idx = RegionIndex::build(&tiles);
-        let rings = trace_contours(&tiles).iter().map(|r| ring_edges(r)).collect();
-        Merged { tiles, idx, rings }
+        Merged { tiles, idx, rings: std::sync::OnceLock::new() }
     }
 
     pub(crate) fn edges(&self) -> Vec<Edge> {
-        self.rings.iter().flatten().copied().collect()
+        self.rings().iter().flatten().copied().collect()
     }
 
     /// The boundary rings: maximal edges in order, the solid on the left of each.
     pub(crate) fn rings(&self) -> &[Vec<Edge>] {
-        &self.rings
+        self.rings.get_or_init(|| trace_contours(&self.tiles).iter().map(|r| ring_edges(r)).collect())
     }
 
     /// Does the open rectangle `q` overlap the region with positive area?
@@ -1017,7 +1017,7 @@ fn clusters(pieces: Vec<Piece>, m: &Merged, jog: i64, run: i64) -> Vec<Marker> {
         let (vx, vy) = (i64::from(f.b.0 - f.a.0), i64::from(f.b.1 - f.a.1));
         ux * vy - uy * vx
     };
-    for ring in &m.rings {
+    for ring in m.rings() {
         let n = ring.len();
         for i in 0..n {
             let e = &ring[i];
@@ -1073,7 +1073,7 @@ fn seg_box(s: &[i32; 4]) -> Rect {
 /// solid on the left of travel, so a left turn), both neighbours at least `adj_min` long.
 fn line_ends(m: &Merged, eol_max: i64, adj_min: i64) -> Vec<Edge> {
     let mut out = Vec::new();
-    for ring in &m.rings {
+    for ring in m.rings() {
         let n = ring.len();
         if n < 4 {
             continue;
@@ -1186,7 +1186,7 @@ fn turn(e: &Edge, f: &Edge) -> i64 {
 /// The outer corners of `m`, sorted.
 fn outer_corners(m: &Merged) -> Vec<(i32, i32)> {
     let next = |r: &[Edge], i: usize| r[(i + 1) % r.len()];
-    let mut out: Vec<(i32, i32)> = m.rings.iter().flat_map(|r| (0..r.len()).filter(|&i| turn(&r[i], &next(r, i)) > 0).map(|i| r[i].b)).collect();
+    let mut out: Vec<(i32, i32)> = m.rings().iter().flat_map(|r| (0..r.len()).filter(|&i| turn(&r[i], &next(r, i)) > 0).map(|i| r[i].b)).collect();
     out.sort_unstable();
     out
 }
@@ -1236,7 +1236,7 @@ fn stitch_steps(ma: &Merged, mb: &Merged, d: i64) -> Vec<Marker> {
         })
     };
     let mut out = Vec::new();
-    for ring in &ma.rings {
+    for ring in ma.rings() {
         let n = ring.len();
         for i in 0..n {
             let e = &ring[i];
@@ -2149,7 +2149,7 @@ fn thin_notches(m: &Merged, len: i64, side: i64, w: i64) -> Vec<Marker> {
     let boxes: Vec<Rect> = all.iter().map(bbox_edge).collect();
     let idx = RegionIndex::build(&boxes);
     let mut out = Vec::new();
-    for ring in &m.rings {
+    for ring in m.rings() {
         let n = ring.len();
         for i in 0..n {
             let (p, e, q) = (&ring[(i + n - 1) % n], &ring[i], &ring[(i + 1) % n]);
@@ -2236,7 +2236,7 @@ fn joint_space(m: &Merged, w: i64, len: i64, eol: i64, adj: i64, d: i64) -> Vec<
     let mut joints: Vec<((i32, i32), (usize, usize))> = Vec::new();
     // shapes touching at a point are separate rings (the tracer's minimum coherence); a ring
     // that meets itself at a point keeps each corner's own turn there
-    for (r, ring) in m.rings.iter().enumerate() {
+    for (r, ring) in m.rings().iter().enumerate() {
         let n = ring.len();
         if n < 4 {
             continue;
@@ -2540,7 +2540,7 @@ fn flank_places(e: &Edge, all: &[Edge], idx: &RegionIndex, p: &EndSideParams) ->
 
 fn small_holes(m: &Merged, a: i64) -> Vec<Marker> {
     let mut out = Vec::new();
-    for r in &m.rings {
+    for r in m.rings() {
         let a2 = ring_area2(r);
         if a2 < 0 && -a2 < 2 * a {
             let xs = r.iter().map(|e| e.a.0);
@@ -2555,7 +2555,7 @@ fn small_holes(m: &Merged, a: i64) -> Vec<Marker> {
 /// Vertices whose two edges are both shorter than `d`.
 fn short_vertices(m: &Merged, d: i64) -> Vec<Marker> {
     let mut out = Vec::new();
-    for r in &m.rings {
+    for r in m.rings() {
         let n = r.len();
         for i in 0..n {
             let (p, q) = (&r[i], &r[(i + 1) % n]);
@@ -2819,6 +2819,21 @@ mod tests {
         // the union of two layers, and two separate wide polygons are two results
         assert_eq!(count("maxwidth W 1/1 1/2 410", vec![bx(1, 1, 0, 0, 3000, 230), bx(1, 2, 0, 230, 3000, 460)]), 1);
         assert_eq!(count(r, vec![bx(1, 1, 0, 0, 900, 900), bx(1, 1, 5000, 0, 5900, 900)]), 2);
+    }
+
+    /// The outline is traced on first use only, and is then what tracing the merged tiles gives: outer edges and the
+    /// edges of a hole, the same on every call. A layer that is only read as tiles never traces.
+    #[test]
+    fn rings_are_traced_when_first_asked_for() {
+        let r = |x0, y0, x1, y1| Rect { x0, y0, x1, y1 };
+        let ring = [r(0, 0, 30, 10), r(0, 20, 30, 30), r(0, 10, 10, 20), r(20, 10, 30, 20)];
+        let m = Merged::from_tiles(&ring);
+        assert!(m.touches(&r(5, 5, 6, 6)) && m.rings.get().is_none(), "reading tiles must not trace");
+        let want: Vec<Vec<Edge>> = trace_contours(&m.tiles).iter().map(|c| ring_edges(c)).collect();
+        assert_eq!(want.len(), 2, "an outline and a hole");
+        assert_eq!(m.rings(), &want[..]);
+        assert_eq!(m.edges(), want.concat());
+        assert_eq!(m.rings(), &want[..]);
     }
 
     /// Rule (width): interior width below d, side to side, over the merged shapes: two shapes
