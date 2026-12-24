@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::deck::{items, Item, Stmt, Symbols, Tok};
-use crate::deck_eval::{assignment, definitions, expand_deck_macros, layer_map, level_form, LayerSources};
+use crate::deck_eval::{assignment, definitions, expand_deck_macros, layer_map, level_form, respelt, LayerSources};
 
 /// The script, and per selected rule `None` (translated) or the reason it is not.
 pub struct Emitted {
@@ -56,6 +56,31 @@ impl Tr<'_> {
     /// checker read a limit between grid steps).
     fn units(&self, um: f64) -> i64 {
         (um * self.per_um + 0.5).floor() as i64
+    }
+
+    /// One comparison or a range at the end of a form, as KLayout takes one: from `lo` up to but not at `hi`, in whole
+    /// steps of a deck unit (`scale` of them to a micron, or to a square micron for an area).
+    fn limits(&self, form: &str, nums: &[f64], scale: f64) -> Result<(String, String), String> {
+        let w: Vec<&str> = form.split(' ').collect();
+        let tail = w.len().saturating_sub(2 * nums.len());
+        let (mut lo, mut hi): (Option<i64>, Option<i64>) = (None, None);
+        for (k, v) in nums.iter().enumerate() {
+            let (c, n) = (w.get(tail + 2 * k), w.get(tail + 2 * k + 1));
+            let l = (v * scale + 0.5).floor() as i64;
+            match (c.copied(), n.copied()) {
+                (Some("<"), Some("n")) => hi = Some(l),
+                (Some("<="), Some("n")) => hi = Some(l + 1),
+                (Some(">"), Some("n")) => lo = Some(l + 1),
+                (Some(">="), Some("n")) => lo = Some(l),
+                (Some("=="), Some("n")) if nums.len() == 1 => (lo, hi) = (Some(l), Some(l + 1)),
+                _ => return Err(format!("not translated: {form}")),
+            }
+        }
+        if nums.is_empty() || nums.len() > 2 || (nums.len() == 2 && (lo.is_none() || hi.is_none())) || w[..tail].iter().any(|x| ["<", "<=", ">", ">=", "==", "n"].contains(x)) {
+            return Err(format!("not translated: {form}"));
+        }
+        let p = |x: Option<i64>| x.map_or("None".to_string(), |v| v.to_string());
+        Ok((p(lo), p(hi)))
     }
 
     fn num(&self, it: &Item) -> Option<f64> {
@@ -111,6 +136,18 @@ impl Tr<'_> {
         self.locals.contains_key(n) || self.map.contains_key(n) || self.defs.contains_key(n)
     }
 
+    /// One expression level; a form not written as it stands is tried again with each word that is a layer's name in
+    /// other capitals read as that layer, as deck-check does ([`respelt`]).
+    fn expr(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
+        let first = self.expr_as_spelt(its);
+        if first.is_err() {
+            if let Some(again) = respelt(its, &self.sy.layers) {
+                return self.expr_as_spelt(&again).or(first);
+            }
+        }
+        first
+    }
+
     /// One expression level. The forms written, each with the KLayout operation it is:
     /// - `A AND B`, `A OR B`, `A NOT B`, `A XOR B`: the merged booleans `&`, `|`, `-`, `^`.
     /// - `A [NOT] INTERACT B`, `A [NOT] INSIDE B`, `A [NOT] OUTSIDE B`, `A [NOT] ENCLOSE B`: `interacting`,
@@ -123,7 +160,10 @@ impl Tr<'_> {
     /// - `AREA A cmp n [cmp n]`: `with_area`, in square deck units.
     /// - `[NOT] RECTANGLE A [== a BY == b] [ORTHOGONAL ONLY]`: `rects`; `[NOT] INSIDE CELL "p" WITH LAYER W`: `absent`;
     ///   `ANGLE A > a < b`: `with_angle`. Each at its arm.
-    fn expr(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
+    /// - edges (a polygon layer read as its boundary): `ANGLE A == n`, `LENGTH A cmp n [cmp n]`, `A COIN EDGE B`,
+    ///   `A INSIDE EDGE B`, `A OUTSIDE EDGE B` and what `NOT` leaves of A; `EXPAND EDGE`: `extended`.
+    /// - `HOLES A [cmp n]`: `holes`; `A WITH WIDTH cmp n [cmp n]`: `wide`, an opening by a square.
+    fn expr_as_spelt(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
         let quoted: Vec<Item> = its.iter().map(|i| match i {
             Item::Str(n) if self.is_layer(n) => Item::Layer(n.clone()),
             other => other.clone(),
@@ -142,6 +182,14 @@ impl Tr<'_> {
             }
             Ok(c)
         };
+        // an edge layer, or the boundary of a polygon layer, edge by edge as it stands
+        let edges = |tr: &mut Self, i: usize| -> Result<String, String> {
+            let (c, k) = tr.operand(ops[i])?;
+            if k == Kind::Pairs {
+                return Err(format!("not translated: {form} on a check's output"));
+            }
+            Ok(tr.fresh(format!("edges_of({c})")))
+        };
         let binary = |tr: &mut Self, op: &str| -> Result<(String, Kind), String> {
             let (a, b) = (region(tr, 0)?, region(tr, 1)?);
             Ok((format!("({a} {op} {b})"), Kind::Region))
@@ -157,7 +205,7 @@ impl Tr<'_> {
             "L AND L" => binary(self, "&"),
             "L OR L" => binary(self, "|"),
             "L NOT L" => binary(self, "-"),
-            "L XOR L" => binary(self, "^"),
+            "L XOR L" | "XOR L L" => binary(self, "^"),
             // INTERACT: overlapping, or sharing a length of edge; a point-touch only with SINGULAR ALSO (KLayout's
             // `interacting` takes point-touches in; the AND of two edge sets holds no part where they meet at a point)
             "L INTERACT L SINGULAR ALSO" => select(self, "interacting"),
@@ -196,6 +244,56 @@ impl Tr<'_> {
                 let e = self.fresh(format!("{a}.edges()"));
                 let (lo, hi) = (nums[0] as i64, nums[1] as i64);
                 Ok((format!("({e}.with_angle({lo}, {hi}, False, False, False) + {e}.with_angle(-{hi}, -{lo}, False, False, False))"), Kind::Edges))
+            }
+            "ANGLE L == n" if [0.0, 45.0, 90.0].contains(&nums[0]) => {
+                let e = edges(self, 0)?;
+                Ok((if nums[0] == 45.0 { format!("{e}.with_angle(db.Edges.DiagonalEdges, False)") } else { format!("{e}.with_angle({}, False)", nums[0] as i64) }, Kind::Edges))
+            }
+            f if f.starts_with("LENGTH L ") || f.starts_with("NOT LENGTH L ") => {
+                let (lo, hi) = self.limits(f, &nums, self.per_um)?;
+                let e = edges(self, 0)?;
+                Ok((format!("{e}.with_length({lo}, {hi}, {})", if f.starts_with("NOT") { "True" } else { "False" }), Kind::Edges))
+            }
+            // the parts of A's edges on an edge of B; NOT: the rest
+            "L COIN EDGE L" | "L NOT COIN EDGE L" => {
+                let (a, b) = (edges(self, 0)?, edges(self, 1)?);
+                Ok((format!("({a} {} {b})", if form.starts_with("L NOT") { "-" } else { "&" }), Kind::Edges))
+            }
+            // the parts of A's edges with B on both sides, or on neither (one on B's boundary is neither; KLayout's
+            // outside_part takes some of those in, so they are taken off by name). B merged: a seam between shapes as drawn is no
+            // boundary. NOT: the rest
+            "L INSIDE EDGE L" | "L NOT INSIDE EDGE L" | "L OUTSIDE EDGE L" | "L NOT OUTSIDE EDGE L" => {
+                let (a, b) = (edges(self, 0)?, region(self, 1)?);
+                let part = self.fresh(format!("{a}.inside_part({b}.merged())"));
+                let part = if form.contains("INSIDE") { part } else { self.fresh(format!("(({a} - {part}) - edges_of({b}))")) };
+                Ok((if form.starts_with("L NOT") { format!("({a} - {part})") } else { part }, Kind::Edges))
+            }
+            "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
+            | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
+            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" => {
+                let e = edges(self, 0)?;
+                let mut by = nums.iter().map(|&n| self.units(n));
+                let mut of = |w: &str| if form.contains(w) { by.next().unwrap_or(0) } else { 0 };
+                let (i, o, x) = (of(" INSIDE "), of(" OUTSIDE "), of(" EXTEND "));
+                Ok((format!("{e}.extended({x}, {x}, {o}, {i}, False)"), Kind::Region))
+            }
+            // each hole filled; deck-check does not run a layer whose hole holds an island of it
+            f if f == "HOLES L" || (f.starts_with("HOLES L ") && !nums.is_empty()) => {
+                let (lo, hi) = if nums.is_empty() { ("None".into(), "None".into()) } else { self.limits(f, &nums, self.per_um * self.per_um)? };
+                let a = region(self, 0)?;
+                let h = self.fresh(format!("{a}.merged(True, 0).holes()"));
+                Ok((if nums.is_empty() { h } else { format!("{h}.merged(True, 0).with_area({lo}, {hi}, False)") }, Kind::Region))
+            }
+            // the part at least (or under) so wide; `==`: the rectangles whose short side is n (deck-check runs no other
+            // polygon holding a part that wide)
+            "L WITH WIDTH == n" | "WITH WIDTH L == n" => {
+                let a = region(self, 0)?;
+                Ok((format!("short_side({a}, {})", self.units(nums[0])), Kind::Region))
+            }
+            f if (f.starts_with("L WITH WIDTH ") || f.starts_with("WITH WIDTH L ")) && !nums.is_empty() => {
+                let (lo, hi) = self.limits(f, &nums, self.per_um)?;
+                let a = region(self, 0)?;
+                Ok((format!("wide({a}, {lo}, {hi})"), Kind::Region))
             }
             // INSIDE CELL "p" WITH LAYER W, W a drawn layer: as deck-check reads it, only where W is absent from the
             // layout, so that no cell qualifies: INSIDE CELL is empty, NOT INSIDE CELL all of A. With W present
@@ -241,24 +339,9 @@ impl Tr<'_> {
                 Ok((format!("{a}.sized({})", self.units(nums[0])), Kind::Region))
             }
             f if f.starts_with("AREA L ") => {
+                let (lo, hi) = self.limits(f, &nums, self.per_um * self.per_um)?;
                 let a = region(self, 0)?;
-                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
-                if cmps.len() != nums.len() || f.split(' ').count() != 2 + 2 * cmps.len() {
-                    return Err(format!("not translated: {form}"));
-                }
-                let (mut lo, mut hi): (Option<i64>, Option<i64>) = (None, None);
-                for (c, v) in cmps.iter().zip(&nums) {
-                    let l = (v * self.per_um * self.per_um).round() as i64;
-                    match *c {
-                        "<" => hi = Some(l),
-                        "<=" => hi = Some(l + 1),
-                        ">" => lo = Some(l + 1),
-                        ">=" => lo = Some(l),
-                        _ => (lo, hi) = (Some(l), Some(l + 1)),
-                    }
-                }
-                let p = |x: Option<i64>| x.map_or("None".to_string(), |v| v.to_string());
-                Ok((format!("{a}.merged(True, 0).with_area({}, {}, False)", p(lo), p(hi)), Kind::Region))
+                Ok((format!("{a}.merged(True, 0).with_area({lo}, {hi}, False)"), Kind::Region))
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
@@ -275,7 +358,11 @@ impl Tr<'_> {
     ///   shapes, which does not face).
     /// - `SYMMETRIC` without `EXTENDED`: how an extension is shared, so with none it changes nothing.
     /// - `INSIDE ALSO` (ENC): the pairs found without it.
-    /// - `MEASURE ALL` (EXT of two layers): shape by shape, nothing between in the way: shielding off.
+    /// - `MEASURE ALL` (EXT or INT of two layers): shape by shape, nothing between in the way: shielding off.
+    /// - `== d`, with OPPOSITE: the pairs under `d + 1` less those not `d` apart, measured through anything (a nearer
+    ///   edge does not hide a pair at exactly d).
+    /// - `REGION`, with OPPOSITE: the area between each pair over the run they share, measured through anything too. `SPACE` (EXT of one layer): only
+    ///   pairs between two polygons.
     ///
     /// EXT of two layers without MEASURE ALL is three parts, as deck-check reads it: the pairs between the edge parts
     /// of each layer that the other leaves open on their outer side (an edge buried in the other layer, as at a
@@ -287,13 +374,19 @@ impl Tr<'_> {
     /// mode), and with SINGULAR the points where A meets the outside of B at a corner only. KLayout's touching mode
     /// would also take in two collinear edges meeting end to end (A beside B, its edge in line with B's).
     fn check(&mut self, f: &str, ops: &[&Item], nums: &[f64]) -> Option<Result<(String, Kind), String>> {
-        let (head, opts) = [" < n", " <= n"].iter().find_map(|c| f.split_once(c).map(|(h, o)| (format!("{h}{c}"), o.trim().to_string())))?;
-        let base = head.trim_end_matches(" <= n").trim_end_matches(" < n");
+        let (head, opts) = [" < n", " <= n", " == n"]
+            .iter()
+            .filter_map(|c| f.split_once(c).map(|(h, o)| (h.len(), format!("{h}{c}"), o.trim().to_string())))
+            .min()
+            .map(|(_, h, o)| (h, o))?;
+        let equal = head.ends_with(" == n");
+        let base = head.trim_end_matches(" <= n").trim_end_matches(" < n").trim_end_matches(" == n");
         let call = match base {
+            "EXT L" if opts.split(' ').any(|o| o == "SPACE") => "isolated_check",
             "EXT L" => "space_check",
             "INT L" => "width_check",
             "EXT L L" => "separation_check",
-            "INT L L" => "overlap_check",
+            "INT L L" | "L INT L" => "overlap_check",
             "ENC L L" | "L ENC L" => "enclosed_check",
             _ => return None,
         };
@@ -301,13 +394,15 @@ impl Tr<'_> {
         let incl = head.ends_with("<= n");
         let w: Vec<&str> = opts.split(' ').filter(|x| !x.is_empty()).collect();
         let n_at = |k: usize| nums.get(k).copied();
-        let (mut opposite, mut abut, mut singular, mut extended, mut all) = (false, false, false, false, false);
+        let (mut opposite, mut abut, mut singular, mut extended, mut all, mut area) = (false, false, false, false, false, false);
         let (mut i, mut k) = (0, 1);
         while i < w.len() {
             match &w[i..] {
                 ["OPPOSITE", ..] => opposite = true,
                 ["SINGULAR", ..] => singular = true,
                 ["SYMMETRIC", ..] => {}
+                ["SPACE", ..] if call == "isolated_check" => {}
+                ["REGION", ..] => area = true,
                 // ENC: what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule
                 // that has none and a shape partly outside
                 ["INSIDE", "ALSO", ..] if call == "enclosed_check" => i += 1,
@@ -338,10 +433,18 @@ impl Tr<'_> {
         if extended {
             return refuse("EXTENDED");
         }
-        if all && call != "separation_check" {
+        if all && call != "separation_check" && !(call == "overlap_check" && opposite) {
             return refuse("MEASURE ALL");
         }
+        if area && !opposite {
+            return refuse("REGION without OPPOSITE");
+        }
+        if equal && (!opposite || self.units(nums[0]) <= 0) {
+            return refuse("== without OPPOSITE");
+        }
         let zero = match (abut, singular) {
+            // INT of two layers with OPPOSITE: deck-check measures no pair at distance 0 (shapes that only abut)
+            _ if call == "overlap_check" && opposite => "NeverIncludeZeroDistance",
             (false, false) => "NeverIncludeZeroDistance",
             (true, false) => "IncludeZeroDistanceWhenOverlapping",
             (true, true) => "IncludeZeroDistanceWhenTouching",
@@ -353,7 +456,10 @@ impl Tr<'_> {
         if k != nums.len() {
             return refuse("numbers");
         }
-        let d = self.units(nums[0]) + i64::from(incl);
+        let d = self.units(nums[0]) + i64::from(incl || equal);
+        // what is kept of the pairs, and what is given of them
+        let end = format!("{}{}", if equal { format!(".with_distance({}, False)", d - 1) } else { String::new() }, if area { ".polygons()" } else { "" });
+        let kind = if area { Kind::Region } else { Kind::Pairs };
         let metric = if opposite { "db.Region.Projection" } else { "db.Region.Euclidian" };
         let mut vs = Vec::new();
         for o in ops {
@@ -368,6 +474,7 @@ impl Tr<'_> {
             let u = self.fresh(format!("({a} | {b})"));
             let ea = self.fresh(format!("({a}.edges() & {u}.edges())"));
             let eb = self.fresh(format!("({b}.edges() & {u}.edges())"));
+            // (a check between edge layers shields nothing)
             let mut parts = vec![format!("{ea}.separation_check({eb}, {d}, metrics={metric}, zero_distance_mode=db.Region.NeverIncludeZeroDistance)")];
             if abut {
                 parts.push(format!(
@@ -377,7 +484,7 @@ impl Tr<'_> {
             if singular && !opposite {
                 parts.push(format!("kisses({a}, {b})"));
             }
-            return Some(Ok((format!("({})", parts.join(" + ")), Kind::Pairs)));
+            return Some(Ok((format!("({}){end}", parts.join(" + ")), kind)));
         }
         if call == "enclosed_check" && singular && !opposite {
             let (a, b) = (vs[0].clone(), vs[1].clone());
@@ -389,14 +496,20 @@ impl Tr<'_> {
                 Kind::Pairs,
             )));
         }
-        let other = if vs.len() > 1 { format!("{}, ", vs[1]) } else { String::new() };
-        let shielded = if all { "False" } else { "True" };
+        let through = all || equal || area || (call == "overlap_check" && opposite);
+        let other = match vs.get(1) {
+            Some(b) if through => format!("{b}.merged(True, 0), "),
+            Some(b) => format!("{b}, "),
+            None => String::new(),
+        };
+        let shielded = if through { "False" } else { "True" };
         Some(Ok((
             format!(
-                "{}.{call}({other}{d}, metrics={metric}, shielded={shielded}, zero_distance_mode=db.Region.{zero})",
-                vs[0]
+                "{}.{call}({other}{d}, metrics={metric}, shielded={shielded}, zero_distance_mode=db.Region.{zero}){end}",
+                // with shielding off, or between polygons only, KLayout takes the shapes as drawn: merged first
+                if call == "isolated_check" || through { format!("{}.merged(True, 0)", vs[0]) } else { vs[0].clone() }
             ),
-            Kind::Pairs,
+            kind,
         )))
     }
 }
@@ -457,6 +570,33 @@ def kisses(a, b):
                     out.insert(db.EdgePair(db.Edge(p, p), db.Edge(p, p)))
                     break
     return out
+
+
+def edges_of(x):
+    """The edges of a layer: the boundary of a polygon layer, or an edge layer, each edge as it stands."""
+    e = x.merged(True, 0).edges() if isinstance(x, db.Region) else x.dup()
+    e.merged_semantics = False
+    return e
+
+
+def opened(a, w):
+    """The parts of a over w wide: opened by a square, on a grid of half units so that any w has a half."""
+    if w <= 0:
+        return a.merged()
+    return a.merged(True, 0).transformed(db.ICplxTrans(2)).sized(-w).sized(w).merged().transformed(db.ICplxTrans(0.5))
+
+
+def wide(a, lo, hi):
+    """The parts of a at least lo and under hi wide (either may be None)."""
+    r = a.merged() if lo is None else opened(a, lo - 1)
+    return r if hi is None else r - opened(a, hi - 1)
+
+
+def short_side(a, w):
+    """The rectangles whose short side is w."""
+    r = a.merged(True, 0).rectangles()
+    r.merged_semantics = False
+    return db.Region([p for p in r.each() if min(p.bbox().width(), p.bbox().height()) == w])
 
 
 def absent(w, name):
@@ -685,5 +825,29 @@ mod tests {
         // INSIDE ALSO writes the check without it
         let calls = |r: &str| s.lines().find(|l| l.starts_with(&format!("emit(\"{r}\""))).unwrap().split_once(", ").unwrap().1.split("kisses").next().unwrap().to_string();
         assert_eq!(calls("R.6"), calls("R.10"), "{s}");
+    }
+
+    /// Edge forms, holes, widths and the options of a check with OPPOSITE; a name spelt in other capitals is that layer.
+    #[test]
+    fn edge_width_and_region_forms() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\npc_x = A AND B\n\
+                    R.01 { ANGLE A == 90 }\nR.02 { NOT LENGTH A == 0.02 }\nR.03 { LENGTH A >= 0.02 < 0.03 }\nR.04 { A NOT COIN EDGE B }\n\
+                    R.05 { A NOT INSIDE EDGE B }\nR.06 { HOLES A <= 0.1 }\nR.07 { A WITH WIDTH >= 0.02 < 0.03 }\nR.08 { EXPAND EDGE A INSIDE BY 0.01 OUTSIDE BY 0.02 }\n\
+                    R.09 { INT A == 0.02 ABUT < 90 OPPOSITE }\nR.10 { INT A < 0.02 ABUT < 90 OPPOSITE REGION }\nR.11 { EXT A < 0.02 SPACE ABUT < 90 SINGULAR }\n\
+                    R.12 { A INT B < 0.02 ABUT < 90 OPPOSITE MEASURE ALL }\nR.13 { A OR PC_X }\n\
+                    R.21 { ANGLE A == 30 }\nR.22 { INT A == 0.02 ABUT < 90 SINGULAR }\nR.23 { INT A < 0.02 ABUT < 90 SINGULAR REGION }\nR.24 { HOLES A INNER }\n";
+        let got = emit_deck(deck, &["R."]);
+        let s = &got.script;
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [
+            ".with_angle(90, False)", ".with_length(20, 21, True)", ".with_length(20, 30, False)", ".inside_part(", ".with_area(None, 100001, False)",
+            "wide(v1, 20, 30)", ".extended(0, 0, 20, 10, False)", "shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping).with_distance(20, False)",
+            ".width_check(20, metrics=db.Region.Projection, shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping).polygons()",
+            "v1.merged(True, 0).isolated_check(20, ", ".overlap_check(v6.merged(True, 0), 20, metrics=db.Region.Projection, shielded=False, zero_distance_mode=db.Region.NeverIncludeZeroDistance)",
+        ] {
+            assert!(s.contains(has), "{has}\n{s}");
+        }
     }
 }
