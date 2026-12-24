@@ -916,7 +916,7 @@ fn deck_check(args: &[String]) {
 
 /// `deck-to-klayout TOP -o SCRIPT.py [--list RULES.tsv] [--only PREFIX,...] [--env-file FILE] [--set NAME=VALUE]...`:
 /// the rules of a deck (those whose names start with one of the prefixes) as a KLayout Python script; per rule
-/// whether it was written or why not, on standard output or in `--list`. Run the script with
+/// whether it was written or why not, on standard output or in `--list`; exit 1 when none was. Run the script with
 /// `klayout -b -r SCRIPT.py -rd gds=LAYOUT -rd out=RESULTS [-rd top=CELL]`.
 fn deck_to_klayout(args: &[String]) {
     let Some(top) = args.get(1).filter(|a| !a.starts_with('-')) else {
@@ -975,6 +975,11 @@ fn deck_to_klayout(args: &[String]) {
     }
     let n = got.rules.iter().filter(|r| r.1.is_none()).count();
     diag!("deck-to-klayout: {n} of {} rules written to {out}", got.rules.len());
+    // a script with no rule in it finds nothing on any layout: not a success
+    if n == 0 {
+        diag!("error: `deck-to-klayout`: no rule was translated (a switch the deck needs unset, or --only naming none?)");
+        exit(1);
+    }
 }
 
 /// `deck-scan TOP [--set NAME=VALUE]... [--env-file FILE] [--rules-out FILE]`: read a rule deck (stages 1-2
