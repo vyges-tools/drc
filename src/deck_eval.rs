@@ -683,7 +683,7 @@ pub fn definitions(stmts: &[Stmt]) -> HashMap<String, Vec<Tok>> {
 /// The items of a form that does not run, each word that is a layer's name in other capitals (`Rx` for `RX`) read
 /// as that layer: names do not differ by case alone. Only a form refused as written is read so, so a keyword that
 /// is also some layer's name in other capitals stays the keyword. `None`: no such word, or one that fits two names.
-fn respelt(its: &[Item], layers: &std::collections::HashSet<String>) -> Option<Vec<Item>> {
+pub(crate) fn respelt(its: &[Item], layers: &std::collections::HashSet<String>) -> Option<Vec<Item>> {
     let mut out: Vec<Item> = Vec::new();
     let mut any = false;
     for it in its {
@@ -2034,7 +2034,10 @@ impl Ctx<'_> {
                 *b = Rc::new(uncovered(b, m, ext > 0));
             }
         }
-        let pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
+        let mut pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
+        if let (true, None, Some(m)) = (internal, &eb, self.cover(first)?) {
+            within_one_polygon(&mut pairs, &ea, &m);
+        }
         if bracketed && region {
             return Err(format!("form not run: {head} REGION with an operand in brackets"));
         }
@@ -4444,6 +4447,9 @@ impl Ctx<'_> {
             _ => {}
         }
         let mut pairs = opposite_pairs(&a, b.as_deref(), kind == "INT", &range);
+        if let ("INT", None, Some(m)) = (kind, &b, &covers[0]) {
+            within_one_polygon(&mut pairs, &a, m);
+        }
         let mut parts = match &b {
             Some(b) if target == 1 => {
                 for p in &mut pairs {
@@ -5231,6 +5237,27 @@ fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -
         }
     }
     out
+}
+
+/// INT of one polygon layer measures a width: of the pairs over its edges `e`, those whose two edges bound one polygon.
+/// The far sides of two polygons face each other from inside too, across both shapes and the space between.
+fn within_one_polygon(pairs: &mut Vec<Pair>, e: &[Edge], m: &Merged) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut of_tile = vec![0usize; m.tiles.len()];
+    for (k, c) in components(m).iter().enumerate() {
+        for &t in c {
+            of_tile[t] = k;
+        }
+    }
+    // the unit square inside the edge at its lower end
+    let polygon = |e: &Edge| {
+        let (ox, oy) = crate::drc::outward_edge(e);
+        let (x, y) = (e.a.0.min(e.b.0) - i32::from(ox > 0), e.a.1.min(e.b.1) - i32::from(oy > 0));
+        m.idx.overlaps(&Rect { x0: x, y0: y, x1: x + 1, y1: y + 1 }).first().map(|&t| of_tile[t as usize])
+    };
+    pairs.retain(|p| polygon(&e[p.a]) == polygon(&e[p.b]));
 }
 
 /// The part `lo..hi` (along its axis) of edge `e`, as `(x1, y1, x2, y2)` in the edge's direction.
@@ -9745,6 +9772,25 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         // R4: the two 0.02 windows (meeting at a point); R5: none
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(2), Some(0)], "{r:?}");
+    }
+
+    /// Rule: INT of one layer is a width, so its two edges bound one polygon, with OPPOSITE as without. Two bars 10 high
+    /// and 10 apart are 30 from the bottom of one to the top of the other: no width of 30, nor an area of one. The U
+    /// (arms 10, gap 10) is one polygon 30 across, measured through its gap, and the box is 30 wide.
+    #[test]
+    fn int_opposite_measures_one_polygon() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { INT A == 0.03 OPPOSITE }\nR2 { INT A == 0.03 OPPOSITE REGION }\nR3 { INT A < 0.031 OPPOSITE }\n\
+                    R4 { INT [A] == 0.03 OPPOSITE }\nR5 { INT A == 0.01 OPPOSITE }\nR6 { INT B == 0.03 OPPOSITE }\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 100, 10)),
+            ((1, 0), rect(0, 20, 100, 30)),
+            ((2, 0), rect(0, 0, 10, 100)),
+            ((2, 0), rect(20, 0, 30, 100)),
+            ((2, 0), rect(0, 100, 30, 200)),
+        ];
+        let c: Vec<(Option<String>, usize)> = go(deck, &shapes).into_iter().map(|x| (x.1, x.2)).collect();
+        assert_eq!(c[..5], [(None, 0), (None, 0), (None, 2), (None, 0), (None, 2)], "{c:?}");
+        assert!(c[5].0.is_none() && c[5].1 > 0, "{c:?}");
     }
 
     /// Rule (as on orthogonal shapes): HOLES on angled polygons gives each hole filled, kept by its exact area. A
