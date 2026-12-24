@@ -4413,7 +4413,10 @@ impl Ctx<'_> {
                 _ => return refuse(&format!("with {o}")),
             }
         }
-        if !opts.iter().any(|o| o == "OPPOSITE") {
+        // ENC under a limit, without OPPOSITE: each part of an edge by its distance to the nearest point of the other edge
+        let under = its.iter().all(|i| !matches!(i, Item::Cmp(c) if c != "<" && c != "<="));
+        let near = kind == "ENC" && under && opts.iter().all(|o| o == "ABUT < 90") && !opts.iter().any(|o| o == "OPPOSITE");
+        if !near && !opts.iter().any(|o| o == "OPPOSITE") {
             // `== d` alone: at exactly d the Euclidean pairs are the OPPOSITE ones where no pair off a run is near d
             let exact = check_head(its).is_some_and(|(h, o)| h.ends_with("== n") && o.is_empty());
             if !exact {
@@ -4473,7 +4476,11 @@ impl Ctx<'_> {
             ("ENC", None) => return refuse("with one layer"),
             _ => {}
         }
-        let mut pairs = opposite_pairs(&a, b.as_deref(), kind == "INT", &range);
+        let mut pairs = match b.as_deref() {
+            Some(b) if near && target == 0 => near_parts(&a, b, &range),
+            Some(b) if near => near_parts(b, &a, &range).into_iter().map(|p| Pair { a: p.b, b: p.a, ..p }).collect(),
+            b => opposite_pairs(&a, b, kind == "INT", &range),
+        };
         if let ("INT", None, Some(m)) = (kind, &b, &covers[0]) {
             within_one_polygon(&mut pairs, &a, m);
         }
@@ -5355,6 +5362,45 @@ fn part(e: &Edge, lo: i32, hi: i32) -> Edge {
 
 /// The measured parts of the edges of `ea`: per edge, the union of its measured runs (each pair's `a` side,
 /// and its `b` side too when both come from `ea`).
+/// The parts of the edges of `ea` nearer to a facing edge of `eb` than the upper limit, by the nearest point of that edge:
+/// the run the two share and, past the other's end, as far as the corner there is in range. A pair with no shared run counts too.
+/// Nothing between shields. `lo..hi` are on the edge of `ea`.
+fn near_parts(ea: &[Edge], eb: &[Edge], r: &Range) -> Vec<Pair> {
+    let Some((lim, _)) = r.hi else { return Vec::new() };
+    let boxes: Vec<Rect> = eb.iter().map(bbox_edge).collect();
+    let idx = RegionIndex::build(&boxes);
+    let reach = i32::try_from(lim + 1).unwrap_or(i32::MAX / 4);
+    let mut out = Vec::new();
+    for (i, a) in ea.iter().enumerate() {
+        let mut near: Vec<usize> = idx.overlaps(&grown(&bbox_edge(a), reach)).into_iter().map(|j| j as usize).collect();
+        near.sort_unstable();
+        for j in near {
+            let b = &eb[j];
+            if a.axis() != b.axis() || a.dir() == b.dir() {
+                continue;
+            }
+            let h = a.axis() == Axis::Horizontal;
+            let span = |e: &Edge| if h { (e.a.0.min(e.b.0), e.a.0.max(e.b.0)) } else { (e.a.1.min(e.b.1), e.a.1.max(e.b.1)) };
+            let ((a0, a1), (b0, b1)) = (span(a), span(b));
+            let off = if h { i64::from(b.a.1) - i64::from(a.a.1) } else { i64::from(b.a.0) - i64::from(a.a.0) };
+            let o = crate::drc::outward_edge(a);
+            let d = off.abs();
+            if (if h { o.1 } else { o.0 }) * off <= 0 || !r.holds(d) {
+                continue;
+            }
+            // how far past an end of b that end stays in range: where the distance is the limit, at the nearest grid point
+            let room = (lim * lim - d * d).max(0);
+            let root = room.isqrt();
+            let past = i32::try_from(root + i64::from(room - root * root > root)).unwrap_or(i32::MAX / 4);
+            let (lo, hi) = (a0.max(b0.saturating_sub(past)), a1.min(b1.saturating_add(past)));
+            if lo < hi {
+                out.push(Pair { a: i, b: j, lo, hi, dist: d });
+            }
+        }
+    }
+    out
+}
+
 fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
     let mut runs: BTreeMap<usize, Vec<(i32, i32)>> = BTreeMap::new();
     for p in pairs {
@@ -8266,6 +8312,31 @@ mod tests {
         for (d, want) in [(0.02, 0), (0.021, 1)] {
             assert_eq!(one(&format!("E = ANGLE B == 0\nA ENC E < {d} ABUT < 90 OPPOSITE SYMMETRIC"), &[rect(10, 20, 110, 119)], &b), Ok(want));
         }
+    }
+
+    /// Rule: ENC without OPPOSITE measures to the nearest point, so past the end of the outer edge a part of the inner one is
+    /// in range as far as the corner is: 20 below it, up to 25, that is 15 more; between grid points, the nearest one.
+    #[test]
+    fn marked_enclosure_to_the_nearest_point() {
+        // an L: its inner corner at (100, 100); A 20 inside its lower arm all round
+        let b = [rect(0, 0, 200, 100), rect(0, 100, 100, 200)];
+        let a = [rect(20, 20, 180, 80)];
+        let len = |rule: &str, l: &str| one(&format!("E = {rule}\nLENGTH E == {l}"), &a, &b);
+        assert_eq!(len("ENC [A] B < 0.025", "0.095"), Ok(1), "x 85 to 180 of the upper side");
+        assert_eq!(len("ENC [A] B < 0.025 OPPOSITE", "0.08"), Ok(1), "x 100 to 180");
+        assert_eq!(len("ENC [A] B <= 0.025", "0.095"), Ok(1), "the same part");
+        assert_eq!(len("ENC [A] B < 0.024", "0.093"), Ok(1), "13.27 more: 13");
+        assert_eq!(len("ENC [A] B < 0.027", "0.098"), Ok(1), "18.14 more: 18");
+        assert_eq!(len("ENC [A] B < 0.021", "0.086"), Ok(1), "6.4 more: 6");
+        assert_eq!(len("ENC [A] B < 0.026", "0.097"), Ok(1), "16.61 more: 17");
+        assert_eq!(len("ENC (A) B < 0.025", "0.065"), Ok(1), "the rest of it");
+        assert_eq!(one("ENC (A) B < 0.025", &a, &b), Ok(1));
+        assert_eq!(one("S = LENGTH A == 0.16\nENC (S) B < 0.025 ABUT < 90", &a, &b), Ok(1), "of an edge layer");
+        // no shared run: the upper side ends 10 short of the corner, and 20 below it
+        assert_eq!(one("E = ENC [A] B < 0.025\nLENGTH E == 0.005", &[rect(40, 40, 90, 80)], &b), Ok(1));
+        assert_eq!(one("E = ENC [A] B < 0.025\nLENGTH E == 0.003", &[rect(40, 40, 90, 80)], &b), Ok(1), "its right side, 10 beside: 22.9, 20 below the corner");
+        assert_eq!(one("ENC [A] B < 0.025 OPPOSITE", &[rect(40, 40, 90, 80)], &b), Ok(0));
+        assert!(one("ENC [A] B < 0.025 SINGULAR", &a, &b).is_err());
     }
 
     /// Rule: a shape crossing the outer layer's edge is measured where it lies inside; the crossing is no pair. A deck's

@@ -684,7 +684,9 @@ impl Tr<'_> {
         let (_, opts) = check_head(its).expect("a measurement has a comparison");
         let on: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
         let [target] = on[..] else { return refuse("both operands marked") };
-        if !opts.iter().any(|o| o == "OPPOSITE") {
+        // ENC under a limit without OPPOSITE: to the nearest point (`<=` has no counterpart: the distance is no whole number)
+        let near = kind == "ENC" && !opts.iter().any(|o| o == "OPPOSITE");
+        if near && (its.iter().any(|i| matches!(i, Item::Cmp(c) if c != "<")) || opts.iter().any(|o| o != "ABUT < 90")) || !near && !opts.iter().any(|o| o == "OPPOSITE") {
             return refuse("marked, without OPPOSITE");
         }
         // a least shared run
@@ -733,14 +735,15 @@ impl Tr<'_> {
         let py = |b: bool| if b { "True" } else { "False" };
         Ok((
             format!(
-                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {}{})",
+                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {}{}{})",
                 vs[0],
                 vs.get(1).map_or("None", |v| v),
                 py(bare_group(ops[target])),
                 if lo > 0 { lo.to_string() } else { "None".into() },
                 py(abut),
                 py(every),
-                run.map_or(String::new(), |r| format!(", {r}"))
+                run.map_or(String::new(), |r| format!(", {r}")),
+                if near { ", near=True" } else { "" }
             ),
             Kind::Edges,
         ))
@@ -1449,11 +1452,12 @@ def everything():
     return db.Region(b.transformed(T)) if not b.empty() else db.Region()
 
 
-def measured(kind, a, b, target, rest, d, least, abut, every, run=None):
-    """The parts of the edges of the target operand in a pair under d apart (and at least so far), square across; rest: the others."""
+def measured(kind, a, b, target, rest, d, least, abut, every, run=None, near=False):
+    """The parts of the edges of the target operand in a pair under d apart (and at least so far), square across (near: to the
+    nearest point); rest: the others."""
     ea, eb = edges_of(a), None if b is None else edges_of(b)
     whole = eb if target else ea
-    more = {"metrics": db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
+    more = {"metrics": db.Region.Euclidian if near else db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
     fa, fb = ea, eb
     if kind == "EXT" and b is not None and not every:
         fa = open_edges(ea, b, False) if isinstance(b, db.Region) else ea
@@ -1923,7 +1927,8 @@ mod tests {
                     R.09 { SIZE A BY ((0.05-0.01)/2) TRUNCATE ((0.05-0.01)/2) UNDEROVER }\nR.10 { A SIZE BY - 0.01 }\nR.11 { WITH NEIGHBOR A > 1 SPACE < 0.1 CENTERS }\n\
                     R.12 { EXT A < 0.02 NOTCH ABUT < 90 SINGULAR }\nR.13 { A LENGTH == 0.02 }\nR.14 { A CUT B }\nR.15 { A OR EDGE B }\n\
                     R.21 { CONVEX EDGE A LENGTH1 < 0.02 }\nR.22 { SIZE A BY 0.01 INSIDE OF B }\nR.23 { WITH NEIGHBOR A > 1 SPACE == 0.1 CENTERS }\n\
-                    R.24 { EXT [A] < 0.02 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.01 }\n";
+                    R.24 { EXT [A] < 0.02 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.01 }\n\
+                    R.16 { ENC (A) B < 0.02 }\nR.25 { ENC (A) B <= 0.02 }\n";
         let got = emit_deck(deck, &["R."]);
         let s = &got.script;
         for (r, why) in &got.rules {
@@ -1933,7 +1938,7 @@ mod tests {
             ", True, \"only\")", ", False, None)", "measured(\"INT\", ", ", None, 0, True, 21, 20, False, False)", "0, False, 20, None, True, False)",
             "0, False, 20, None, False, True)", "convex(v1, [(\"<\", 180.0)], [(\"<\", 180.0)], [(\">=\", 20)], [(\">=\", 20)], [(\"<=\", 50)], [])",
             "convex(v1, [], [], [], [], [(\"<=\", 50)], [(\"==\", 2.0)])", "v1.sized(-20).sized(20)", "v1.sized(-10)", "neighbours(v1, None, \">\", 1, \"<\", 200.0)",
-            ".notch_check(20, ", ".with_length(20, 21, False)",
+            "0, True, 20, None, False, False, near=True)", ".notch_check(20, ", ".with_length(20, 21, False)",
         ] {
             assert!(s.contains(has), "{has}\n{s}");
         }
