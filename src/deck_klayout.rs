@@ -175,6 +175,11 @@ impl Tr<'_> {
             .into_iter()
             .map(|i| if let Item::Group(g) = &i { constant(g, &|x| self.num(x)).map_or(i, Item::Num) } else { i })
             .collect();
+        while let Some(k) = quoted.windows(3).position(|w| matches!(w, [Item::Num(_), Item::Sym(o), Item::Num(_)] if ["+", "-", "*", "/"].contains(&o.as_str()))) {
+            let end = (k + 1..quoted.len()).step_by(2).take_while(|&j| matches!(quoted[j..], [Item::Sym(_), Item::Num(_), ..])).last().map_or(k, |j| j + 1);
+            let Some(v) = constant(&quoted[k..=end], &|x| self.num(x)) else { break };
+            quoted.splice(k..=end, [Item::Num(v)]);
+        }
         // `A LENGTH == n` is `LENGTH A == n`
         if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), Item::Cmp(_), ..] = &quoted[..] {
             if matches!(w.iter().map(String::as_str).collect::<Vec<_>>()[..], ["ANGLE" | "LENGTH" | "AREA"] | ["NOT", "LENGTH"]) {
@@ -339,11 +344,15 @@ impl Tr<'_> {
             }
             "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
             | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
-            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" => {
+            | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L OUTSIDE BY n CORNER FILL"
+            | "EXPAND EDGE L INSIDE BY n CORNER FILL" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n CORNER FILL" => {
                 let e = edges(self, 0)?;
                 let mut by = nums.iter().map(|&n| self.units(n));
                 let mut of = |w: &str| if form.contains(w) { by.next().unwrap_or(0) } else { 0 };
                 let (i, o, x) = (of(" INSIDE "), of(" OUTSIDE "), of(" EXTEND "));
+                if form.ends_with("FILL") {
+                    return Ok((format!("filled({e}, {o}, {i})"), Kind::Region));
+                }
                 Ok((format!("{e}.extended({x}, {x}, {o}, {i}, False)"), Kind::Region))
             }
             // each hole filled; deck-check does not run a layer whose hole holds an island of it
@@ -949,6 +958,25 @@ def turning(e):
     return raw_edges(x for x in e.each() if any(len(at[p.x, p.y]) > 1 for p in (x.p1, x.p2)))
 
 
+def filled(e, o, i):
+    """Each edge as a strip, o out of the shape it bounds and i into it, and where two meet at a right angle the square facing
+    neither. (KLayout's own joined strips lie on the wrong side of the edges around a hole.)"""
+    out, at = e.extended(0, 0, o, i, False), {}
+    for x in e.each():
+        at.setdefault((x.p1.x, x.p1.y), []).append((x.p2 - x.p1, x))
+        at.setdefault((x.p2.x, x.p2.y), []).append((x.p1 - x.p2, x))
+    for (px, py), v in at.items():
+        if len(v) != 2 or v[0][0].x * v[1][0].x + v[0][0].y * v[1][0].y != 0:
+            continue
+        away = v[0][0] + v[1][0]
+        qx, qy = -1 if away.x > 0 else 1, -1 if away.y > 0 else 1
+        # the shape lies on the right of each edge: is the square outside it?
+        s = o if v[0][1].side_of(db.Point(px + qx, py + qy)) > 0 else i
+        if s > 0:
+            out.insert(db.Box(px, py, px + qx * s, py + qy * s))
+    return out.merged()
+
+
 def everything():
     """The box around every shape drawn, on a layer of the deck or not."""
     b = db.Box()
@@ -1370,7 +1398,8 @@ mod tests {
         let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
                     R.01 { A TOUCH B }\nR.02 { A NOT TOUCH B }\nR.03 { A INTERACT B == 2 }\nR.04 { A NOT INTERACT B > 1 }\nR.05 { A TOUCH B >= 1 }\n\
                     R.06 { A ENCLOSE B < 3 }\nR.07 { A INTERACT B == 1 SINGULAR ALSO }\nR.08 { EXTENT }\n\
-                    R.09 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 >= 0 ANGLE2 > 0 }\nR.21 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 > 90 ANGLE2 > 0 }\n";
+                    R.09 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 >= 0 ANGLE2 > 0 }\nR.10 { EXPAND EDGE A INSIDE BY 0.01 CORNER FILL }\n\
+                    R.11 { SIZE A BY 0.06 / 2 - 0.01 OVERUNDER }\nR.21 { CONVEX EDGE (A LENGTH < 0.05) ANGLE1 > 90 ANGLE2 > 0 }\n";
         let got = emit_deck(deck, &["R."]);
         for (r, why) in &got.rules {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
@@ -1378,6 +1407,7 @@ mod tests {
         for has in [
             "with_edge(v1, edges_of(v2), True).not_overlapping(v2)", "counted(v1, v2, \"INTERACT\", \"==\", 2, True)", "\"INTERACT\", \">\", 1, False)",
             "\"TOUCH\", \">=\", 1, True)", "\"ENCLOSE\", \"<\", 3, True)", "\"POINTS\", \"==\", 1, True)", "emit(\"R.08\", everything())", "turning(",
+            "filled(", ", 0, 10)", "v1.sized(20).sized(-20)",
         ] {
             assert!(got.script.contains(has), "{has}\n{}", got.script);
         }
