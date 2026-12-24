@@ -142,7 +142,9 @@ impl Tr<'_> {
         let first = self.expr_as_spelt(its);
         if first.is_err() {
             if let Some(again) = respelt(its, &self.sy.layers) {
-                return self.expr_as_spelt(&again).or(first);
+                // refused again below this level: that is the reason to report
+                let at_this_level = format!("not translated: {}", level_form(&again));
+                return self.expr_as_spelt(&again).or_else(|e| if e.starts_with(&at_this_level) { first } else { Err(e) });
             }
         }
         first
