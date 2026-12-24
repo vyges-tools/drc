@@ -121,6 +121,8 @@ impl Tr<'_> {
     ///   only). `<= d` only with OPPOSITE, as `< d + 1` (a projected distance is a whole number of units; a
     ///   Euclidean one need not be).
     /// - `AREA A cmp n [cmp n]`: `with_area`, in square deck units.
+    /// - `[NOT] RECTANGLE A [== a BY == b] [ORTHOGONAL ONLY]`: `rects`; `[NOT] INSIDE CELL "p" WITH LAYER W`: `absent`;
+    ///   `ANGLE A > a < b`: `with_angle`. Each at its arm.
     fn expr(&mut self, its: &[Item]) -> Result<(String, Kind), String> {
         let quoted: Vec<Item> = its.iter().map(|i| match i {
             Item::Str(n) if self.is_layer(n) => Item::Layer(n.clone()),
@@ -187,6 +189,39 @@ impl Tr<'_> {
                 let a = region(self, 0)?;
                 Ok((format!("{a}.edges().with_angle(db.Edges.OrthoEdges, True)"), Kind::Edges))
             }
+            // ANGLE > a < b with a, b of 0, 45, 90: the angle of an edge to the x axis, without its sign, where
+            // KLayout's runs from -90 to 90; both ends left out
+            "ANGLE L > n < n" if nums == [0.0, 45.0] || nums == [45.0, 90.0] => {
+                let a = region(self, 0)?;
+                let e = self.fresh(format!("{a}.edges()"));
+                let (lo, hi) = (nums[0] as i64, nums[1] as i64);
+                Ok((format!("({e}.with_angle({lo}, {hi}, False, False, False) + {e}.with_angle(-{hi}, -{lo}, False, False, False))"), Kind::Edges))
+            }
+            // INSIDE CELL "p" WITH LAYER W, W a drawn layer: as deck-check reads it, only where W is absent from the
+            // layout, so that no cell qualifies: INSIDE CELL is empty, NOT INSIDE CELL all of A. With W present
+            // deck-check does not run the rule and the script says so on its log (compare with `ran` given).
+            "L INSIDE CELL s WITH LAYER L" | "L NOT INSIDE CELL s WITH LAYER L" => {
+                let Item::Layer(w) = ops[1] else {
+                    return Err(format!("not translated: {form} (a WITH LAYER expression)"));
+                };
+                if self.locals.contains_key(w) || !self.map.contains_key(w) {
+                    return Err(format!("not translated: {form} ({w} is not a drawn layer)"));
+                }
+                let name = w.replace('\\', "\\\\").replace('"', "\\\"");
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let absent = self.fresh(format!("absent({b}, \"{name}\")"));
+                Ok((if form.starts_with("L NOT") { format!("({a} if {absent} else db.Region())") } else { "db.Region()".into() }, Kind::Region))
+            }
+            // RECTANGLE: the polygons that are rectangles, at any angle unless ORTHOGONAL ONLY; with `== a BY == b`, a
+            // across x and b along y (deck-check does not run a layout holding one the other way round)
+            "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY"
+            | "RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n" | "RECTANGLE L == n BY == n ORTHOGONAL ONLY"
+            | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
+                let a = region(self, 0)?;
+                let py = |b: bool| if b { "True" } else { "False" };
+                let size = if nums.len() == 2 { format!("({}, {})", self.units(nums[0]), self.units(nums[1])) } else { "None".into() };
+                Ok((format!("rects({a}, {}, {}, {size})", py(!form.starts_with("NOT")), py(form.ends_with("ORTHOGONAL ONLY"))), Kind::Region))
+            }
             // the vertices off a grid of n deck steps
             "OFFGRID L n" => {
                 let a = region(self, 0)?;
@@ -239,6 +274,7 @@ impl Tr<'_> {
     ///   point (`Touching`; its other case, an end on the other edge's line, is a perpendicular pair on orthogonal
     ///   shapes, which does not face).
     /// - `SYMMETRIC` without `EXTENDED`: how an extension is shared, so with none it changes nothing.
+    /// - `INSIDE ALSO` (ENC): the pairs found without it.
     /// - `MEASURE ALL` (EXT of two layers): shape by shape, nothing between in the way: shielding off.
     ///
     /// EXT of two layers without MEASURE ALL is three parts, as deck-check reads it: the pairs between the edge parts
@@ -272,6 +308,9 @@ impl Tr<'_> {
                 ["OPPOSITE", ..] => opposite = true,
                 ["SINGULAR", ..] => singular = true,
                 ["SYMMETRIC", ..] => {}
+                // ENC: what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule
+                // that has none and a shape partly outside
+                ["INSIDE", "ALSO", ..] if call == "enclosed_check" => i += 1,
                 ["EXTENDED", ..] => extended = true,
                 ["MEASURE", "ALL", ..] => {
                     all = true;
@@ -420,6 +459,46 @@ def kisses(a, b):
     return out
 
 
+def absent(w, name):
+    """Whether nothing is drawn on w. If something is, the rules reading it are not settled: said on the log."""
+    if w.is_empty():
+        return True
+    print(f"layer {name} is in the layout: rules reading INSIDE CELL ... WITH LAYER {name} are not settled here")
+    return False
+
+
+def tilted_sides(p):
+    """The squared sides of a rectangle that is not along the axes, or None."""
+    if p.holes() or p.num_points_hull() != 4:
+        return None
+    q = list(p.each_point_hull())
+    v = [q[(i + 1) % 4] - q[i] for i in range(4)]
+    if any(v[i].x * v[(i + 1) % 4].x + v[i].y * v[(i + 1) % 4].y for i in range(4)):
+        return None
+    return v[0].x ** 2 + v[0].y ** 2, v[1].x ** 2 + v[1].y ** 2
+
+
+def rects(a, want, orthogonal, size):
+    """The polygons of a that are rectangles (of that size, when given), or the others."""
+    a = a.merged(True, 0)
+    yes, no = a.rectangles(), a.non_rectangles()
+    for r in (yes, no):
+        r.merged_semantics = False
+    if size:
+        w = yes.with_bbox_width(size[0], False)
+        w.merged_semantics = False
+        no += yes.with_bbox_width(size[0], True) + w.with_bbox_height(size[1], True)
+        yes = w.with_bbox_height(size[1], False)
+    if not orthogonal:
+        rest = db.Region()
+        for p in no.each():
+            s = None if p.is_box() else tilted_sides(p)
+            hit = s is not None and (not size or sorted(s) == sorted(x * x for x in size))
+            (yes if hit else rest).insert(p)
+        no = rest
+    return (yes if want else no).merged(True, 0)
+
+
 def emit(rule, v):
     if isinstance(v, db.Region):
         for p in v.merged(True, 0).each():
@@ -543,7 +622,7 @@ mod tests {
                     X.4 { EXT A B <= 0.03 }\nX.5 { EXT A < 0.03 NOTCH }\nX.6 { AREA (C NOT INTERACT B) < 0.01 }\nX.7 { EXT A < 0.03 ABUT < 89 }\n\
                     X.8 { EXT A B < 0.03 ABUT < 90 SINGULAR MEASURE ALL }\nX.9 { INT A < 0.03 SINGULAR }\nY.1 { A }\n\
                     LAYER 3Q 3\nX.10 { OFFGRID \"3Q\" 5 }\nX.11 { ANGLE (OR A B 3Q) > 0 < 90 }\nX.12 { A INTERACT B }\n\
-                    X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 45 }\n\
+                    X.13 { A NOT INTERACT B SINGULAR ALSO }\nX.14 { EXTENTS A }\nX.15 { ANGLE A > 0 < 30 }\n\
                     X.16 { EXT A B < 0.03 ABUT < 90 SINGULAR }\nX.17 { ENC A B < 0.02 ABUT < 90 SINGULAR }\n";
         let got = emit_deck(deck, &["X."]);
         let s = &got.script;
@@ -577,5 +656,34 @@ mod tests {
         for r in ["X.1", "X.2", "X.3", "X.6", "X.7", "X.8", "X.10", "X.11", "X.12", "X.13", "X.14", "X.16", "X.17"] {
             assert_eq!(why[r], None, "{r}: {why:?}");
         }
+    }
+
+    /// The forms that read a cell's layers, a rectangle and an angle range, each as deck-check reads it; the same words
+    /// where deck-check has another reading or none (a WITH LAYER that is derived, INSIDE ALSO on EXT, an angle
+    /// range not of 0, 45 and 90) leave the rule out.
+    #[test]
+    fn cell_rectangle_and_angle_forms() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\nLAYER W 3\nWD = W AND B\n\
+                    R.1 { A NOT INSIDE CELL \"*\" WITH LAYER W }\nR.2 { A INSIDE CELL \"*\" WITH LAYER W }\n\
+                    R.3 { A NOT INSIDE CELL \"*\" WITH LAYER WD }\nR.4 { NOT RECTANGLE A ORTHOGONAL ONLY }\n\
+                    R.5 { RECTANGLE A == 0.02 BY == 0.03 }\nR.6 { ENC A B < 0.02 ABUT < 90 SINGULAR INSIDE ALSO }\n\
+                    R.7 { EXT A B < 0.02 ABUT < 90 SINGULAR INSIDE ALSO }\nR.8 { ANGLE A > 0 < 45 }\nR.9 { ANGLE A > 10 < 45 }\n\
+                    R.10 { ENC A B < 0.02 ABUT < 90 SINGULAR }\n";
+        let got = emit_deck(deck, &["R."]);
+        let s = &got.script;
+        let why: HashMap<&str, Option<&str>> = got.rules.iter().map(|(r, w)| (r.as_str(), w.as_deref())).collect();
+        for r in ["R.1", "R.2", "R.4", "R.5", "R.6", "R.8", "R.10"] {
+            assert_eq!(why[r], None, "{r}: {why:?}");
+        }
+        assert!(why["R.3"].is_some_and(|w| w.contains("WD is not a drawn layer")), "{why:?}");
+        assert!(why["R.7"].is_some_and(|w| w.contains("option INSIDE")), "{why:?}");
+        assert!(why["R.9"].is_some_and(|w| w.contains("ANGLE")), "{why:?}");
+        assert!(s.contains("= absent(v2, \"W\")") && s.contains("emit(\"R.1\", (v1 if v3 else db.Region()))"), "{s}");
+        assert!(s.contains("emit(\"R.2\", db.Region())"), "{s}");
+        assert!(s.contains("rects(v1, False, True, None)") && s.contains("rects(v1, True, False, (20, 30))"), "{s}");
+        assert!(s.contains(".with_angle(0, 45, False, False, False) + ") && s.contains(".with_angle(-45, -0, False, False, False)"), "{s}");
+        // INSIDE ALSO writes the check without it
+        let calls = |r: &str| s.lines().find(|l| l.starts_with(&format!("emit(\"{r}\""))).unwrap().split_once(", ").unwrap().1.split("kisses").next().unwrap().to_string();
+        assert_eq!(calls("R.6"), calls("R.10"), "{s}");
     }
 }
