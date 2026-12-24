@@ -1343,7 +1343,7 @@ fn starts_solid(m: &Merged, p: (i32, i32), dx: i64, dy: i64) -> bool {
 
 /// [`ext_pairs`] with the limit's kind: `incl` true keeps pairs at most `d` apart (`<= d`), false closer than
 /// `d` (`< d`). `through`: a shape between the two edges hides nothing (what a rule with a least run needs, as the nearer
-/// pair may be too short to count); only two corners joined through solid from the start, as the two bends of a jog are, are
+/// pair may be too short to count); only two corners joined through solid all the way, as the two bends of a jog are, are
 /// no spacing. Not `through`: a pair with the middle of its gap in a shape is left out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &Merged, mb: &Merged, run: Option<i64>, through: bool) -> Vec<Marker> {
@@ -1386,8 +1386,8 @@ pub(crate) fn ext_pairs_lim(ea: &[Edge], eb: &[Edge], d: i64, incl: bool, ma: &M
             if oa.0 * dir.0 + oa.1 * dir.1 <= 0 || ob.0 * dir.0 + ob.1 * dir.1 >= 0 {
                 continue;
             }
-            // (each corner against its own layer: another layer's shape at it lies between, and hides nothing)
-            if through && !projecting_edges(a, b) && (starts_solid(ma, ca, dx, dy) || starts_solid(mb, cb, -dx, -dy)) {
+            // (a line that leaves the solid crosses a gap: that is measured)
+            if through && !projecting_edges(a, b) && (starts_solid(ma, ca, dx, dy) || starts_solid(mb, cb, -dx, -dy)) && line_inside(&[ma, mb], ca, cb) {
                 continue;
             }
             let mid = if projecting_edges(a, b) {
@@ -1938,9 +1938,9 @@ pub(crate) fn narrow_lim(m: &Merged, d: i64, incl: bool) -> Vec<Marker> {
     out
 }
 
-/// Is the straight line from `p` to `q` inside `m` all the way? Exact: each tile covers a part of it, in units of
+/// Is the straight line from `p` to `q` inside the layers `ms` together all the way? Exact: each tile covers a part of it, in units of
 /// one over |dx| |dy| of its length (a direction it does not run in counts as 1).
-fn line_inside(m: &Merged, p: (i32, i32), q: (i32, i32)) -> bool {
+fn line_inside(ms: &[&Merged], p: (i32, i32), q: (i32, i32)) -> bool {
     let (dx, dy) = (i128::from(q.0) - i128::from(p.0), i128::from(q.1) - i128::from(p.1));
     let (nx, ny) = (dx.abs().max(1), dy.abs().max(1));
     let near = Rect { x0: p.0.min(q.0) - 1, y0: p.1.min(q.1) - 1, x1: p.0.max(q.0) + 1, y1: p.1.max(q.1) + 1 };
@@ -1954,12 +1954,10 @@ fn line_inside(m: &Merged, p: (i32, i32), q: (i32, i32)) -> bool {
             _ => (-h * scale, -l * scale),
         }
     };
-    let mut parts: Vec<(i128, i128)> = m
-        .idx
-        .overlaps(&near)
-        .into_iter()
-        .filter_map(|i| {
-            let t = m.tiles[i as usize];
+    let mut parts: Vec<(i128, i128)> = ms
+        .iter()
+        .flat_map(|m| m.idx.overlaps(&near).into_iter().map(|i| m.tiles[i as usize]))
+        .filter_map(|t| {
             let (x, y) = (part(p.0, dx, t.x0, t.x1, ny), part(p.1, dy, t.y0, t.y1, nx));
             let r = (x.0.max(y.0).max(0), x.1.min(y.1).min(nx * ny));
             (r.0 <= r.1).then_some(r)
@@ -2047,7 +2045,7 @@ pub(crate) fn corner_widths(m: &Merged, d: i64, incl: bool) -> Vec<Marker> {
             if ds == 0 || ds > d * d || (ds == d * d && !incl) || oa.0 * dx + oa.1 * dy >= 0 {
                 continue;
             }
-            if !starts_solid(m, ca, dx, dy) || !starts_solid(m, cb, -dx, -dy) || !line_inside(m, ca, cb) {
+            if !starts_solid(m, ca, dx, dy) || !starts_solid(m, cb, -dx, -dy) || !line_inside(&[m], ca, cb) {
                 continue;
             }
             // once, though both the horizontal and the vertical edges at the two corners see it
@@ -3196,6 +3194,9 @@ mod tests {
         // another layer's shape at the corner of a pair lies between, and does not hide it (30 and 40 apart: 50)
         let over = vec![bx(1, 1, 0, 0, 100, 100), bx(1, 2, 130, 140, 230, 240), bx(1, 1, 110, 135, 130, 160)];
         assert_eq!(count("space2 S 1/1 1/2 51", over.clone()), count("space2 S 1/1 1/2 49", over) + 1);
+        // from a corner through its own shape, out of it and over a gap: measured (20 and 40 apart, and not 44)
+        let out = vec![bx(1, 1, 0, 0, 100, 100), bx(1, 1, 100, 60, 105, 100), bx(1, 2, 120, 100, 220, 200)];
+        assert!(count("space2 S 1/1 1/2 45", out) > 0);
         // a jog 20 up through a stem 10 wide, or 2 wide
         for stem in [10, 2] {
             let z = vec![bx(1, 1, 0, -30, 100 + stem, 0), bx(1, 1, 100, -30, 100 + stem, 50), bx(1, 1, 100, 20, 200, 50)];

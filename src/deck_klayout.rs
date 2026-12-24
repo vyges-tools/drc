@@ -773,10 +773,22 @@ impl Tr<'_> {
                     of_edges = true;
                     vs.push(c);
                 }
+                // ENC square across, and EXT to the nearest points: on the edges as they stand
+                Ok((c, Kind::Edges)) if !area && !singular && !equal && !extended && ((call == "enclosed_check" && opposite) || (["space_check", "separation_check"].contains(&call) && !opposite)) => {
+                    of_edges = true;
+                    vs.push(c);
+                }
                 Ok((_, Kind::Edges)) => return refuse("on an edge layer"),
                 Ok(_) => return refuse("on a check's output"),
                 Err(e) => return Some(Err(e)),
             }
+        }
+        if of_edges && call == "enclosed_check" {
+            return Some(Ok((format!("inside_edges({}, {}, {d}, {})", vs[0], vs[1], if abut { "True" } else { "False" }), kind)));
+        }
+        if of_edges && !opposite {
+            let b = vs.get(1).map_or(String::new(), |b| format!("edges_of({b}), "));
+            return Some(Ok((format!("apart(edges_of({}).{call}({b}{d}, metrics={metric}, zero_distance_mode=db.Region.{zero}), {})", vs[0], vs.join(", ")), kind)));
         }
         if of_edges || widen.is_some() {
             let every = if all { "True" } else { "False" };
@@ -955,6 +967,44 @@ def facing(check, a, b, d, x, every):
     if b is None:
         return getattr(longer(ea), check)(d, **more)
     return getattr(longer(ea), check)(longer(eb), d, **more)
+
+
+def apart(pairs, *layers):
+    """The pairs of an EXT with some space between: not two corners joined through the solid of the polygon layers all the way."""
+    solid, out = db.Region(), db.EdgePairs()
+    for x in layers:
+        if isinstance(x, db.Region):
+            solid += x
+    s = db.Shapes()
+    s.insert(solid.merged(True, 0))
+    for q in pairs.each():
+        a, b = q.first.bbox(), q.second.bbox()
+        run = min(a.right, b.right) - max(a.left, b.left) if a.height() == 0 else min(a.top, b.top) - max(a.bottom, b.bottom)
+        if run <= 0:
+            m, n = min(((m, n) for m in (q.first.p1, q.first.p2) for n in (q.second.p1, q.second.p2)), key=lambda v: v[0].sq_distance(v[1]))
+            near = db.Region([o.polygon for o in s.each_touching(db.Box(m, n))])
+            line = db.Edges([db.Edge(m, n)])
+            # (a line along the boundary enters no solid)
+            enters = any(v in (m, n) for i in line.inside_part(near).each() for v in (i.p1, i.p2))
+            if m != n and enters and (line - near).is_empty():
+                continue
+        out.insert(q)
+    return out
+
+
+def inside_edges(a, b, d, abut):
+    """ENC square across on edges: a's edges (where they lie in b, if b is a polygon layer) under d inside an edge of b, over the run
+    they share; abut: also the stretches where they lie on one another, both shapes on one side."""
+    ea, eb = edges_of(a), edges_of(b)
+    inner = ea - open_edges(ea, b, False) if isinstance(b, db.Region) else ea
+    inner.merged_semantics = False
+    out = inner.enclosed_check(eb, d, metrics=db.Region.Projection, zero_distance_mode=db.Region.NeverIncludeZeroDistance)
+    if abut:
+        turned = by_way(eb)
+        for k, x in by_way(ea).items():
+            for e in (x & turned[k]).each() if k in turned else ():
+                out.insert(db.EdgePair(e, e))
+    return out
 
 
 HOLDS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
@@ -1481,7 +1531,7 @@ mod tests {
         assert!(s.contains(".width_check(40, metrics=db.Region.Projection, shielded=True,"), "{s}");
         assert!(s.contains(".enclosed_check(v2, 21, metrics=db.Region.Projection"), "{s}");
         // with no ABUT, no pair at distance 0 (KLayout's own default takes kissing corners in)
-        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 5, "{s}");
+        assert_eq!(s.matches("zero_distance_mode=db.Region.NeverIncludeZeroDistance)").count(), 6, "{s}");
         // ABUT < 90 alone: abutting edges; with SINGULAR, corner point-touches too; MEASURE ALL: shielding off
         assert!(s.contains("shielded=True, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping)"), "{s}");
         assert!(s.contains("shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenTouching)"), "{s}");
@@ -1671,6 +1721,21 @@ mod tests {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
         for has in ["False, True)", "True, False)", "with_area(None, 10001, True)", "strips(", ", 4)", ".with_distance(20, False).polygons()", ").polygons()"] {
+            assert!(got.script.contains(has), "{has}");
+        }
+    }
+
+    /// Checks with an edge layer as an operand: ENC square across, EXT to the nearest points; other options stay left out.
+    #[test]
+    fn checks_on_edge_layers() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\nE = LENGTH A < 0.05\n\
+                    R.01 { ENC E B < 0.02 ABUT < 90 OPPOSITE SYMMETRIC }\nR.02 { A ENC E < 0.02 OPPOSITE }\nR.03 { EXT E < 0.02 ABUT < 90 }\nR.04 { EXT E B < 0.02 ABUT < 90 }\n\
+                    R.21 { ENC E B < 0.02 ABUT < 90 OPPOSITE REGION }\nR.22 { ENC E B < 0.02 ABUT < 90 }\nR.23 { INT E < 0.02 ABUT < 90 }\nR.24 { EXT E B < 0.02 REGION }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [", 20, True)", ", 20, False)", ".space_check(20, metrics=db.Region.Euclidian", ".separation_check(edges_of("] {
             assert!(got.script.contains(has), "{has}");
         }
     }

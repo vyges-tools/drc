@@ -386,8 +386,8 @@ pub(crate) fn pair(spec: &Spec, e1: &Sided, e2: &Sided) -> Result<Option<Found>,
 
 /// A pair is measured across its measured side: the midpoint of its closest approach lies inside the shape for INT,
 /// inside the outer layer and outside the inner one for ENC (as the orthogonal measurement reads the space between a pair).
-/// EXT is measured whatever lies between; only a line from an end of an edge into its own layer's solid is no spacing (two
-/// bends of one shape). Decided in floating point on the midpoint (a
+/// EXT is measured whatever lies between; only a line from end to end through solid is no spacing (two bends of one
+/// shape). Decided in floating point on the midpoint (a
 /// filter on which pairs are pairs, not a distance): a point within 1e-6 units of an edge is on it. On a
 /// boundary is not across a shape (EXT, the inner layer of ENC) and is inside the shape (INT, the outer layer).
 fn across_the_measured_side(kind: Kind, f: &Found, a: Option<&[Polygon]>, b: Option<&[Polygon]>) -> bool {
@@ -402,7 +402,29 @@ fn across_the_measured_side(kind: Kind, f: &Found, a: Option<&[Polygon]>, b: Opt
                 (if layer == 0 { a } else { b }).is_some_and(|ps| covers(ps, m) && !on_boundary(ps, m))
             };
             let (p, q) = closest_points(f.e1, f.e2);
-            f.touch || f.parallel || !(into(f.p1.0, p, q) || into(f.p2.0, q, p))
+            // ... and in a shape at every stretch between the edges it crosses
+            let joined = || {
+                let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                let mut ts = vec![0.0, 1.0];
+                for w in [a, b].into_iter().flatten().flat_map(rings).flat_map(|r| r.windows(2)) {
+                    let (c, e) = ((f64::from(w[0].0), f64::from(w[0].1)), (f64::from(w[1].0), f64::from(w[1].1)));
+                    let (ex, ey) = (e.0 - c.0, e.1 - c.1);
+                    let den = dx * ey - dy * ex;
+                    if den != 0.0 {
+                        let t = ((c.0 - p.0) * ey - (c.1 - p.1) * ex) / den;
+                        if t > 0.0 && t < 1.0 {
+                            ts.push(t);
+                        }
+                    }
+                }
+                ts.sort_by(f64::total_cmp);
+                ts.windows(2).filter(|w| w[1] - w[0] > 1e-6).all(|w| {
+                    let t = (w[0] + w[1]) / 2.0;
+                    let m = (p.0 + t * dx, p.1 + t * dy);
+                    [a, b].into_iter().flatten().any(|ps| covers(ps, m))
+                })
+            };
+            f.touch || f.parallel || !((into(f.p1.0, p, q) || into(f.p2.0, q, p)) && joined())
         }
         // (two layers: the caller asks for an overlap of them between the edges)
         Kind::Int => b.is_some() || a.is_none_or(|a| covers(a, m)),
