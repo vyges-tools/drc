@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::deck::{items, Item, Stmt, Symbols, Tok};
-use crate::deck_eval::{assignment, definitions, expand_deck_macros, layer_map, level_form, respelt, LayerSources};
+use crate::deck_eval::{assignment, bare_group, definitions, expand_deck_macros, layer_map, level_form, measurement, respelt, LayerSources};
 
 /// The script, and per selected rule `None` (translated) or the reason it is not.
 pub struct Emitted {
@@ -170,6 +170,10 @@ impl Tr<'_> {
         }).collect();
         let its = &quoted[..];
         let form = level_form(its);
+        // a measured layer's bare name in parentheses asks for its edges that are NOT measured
+        if measurement(its).is_some() && its.iter().any(bare_group) {
+            return Err(format!("not translated: {form} (a bare name in parentheses)"));
+        }
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
         if its.iter().any(|i| matches!(i, Item::Var(_))) && nums.len() != its.iter().filter(|i| matches!(i, Item::Num(_) | Item::Var(_))).count() {
@@ -268,6 +272,10 @@ impl Tr<'_> {
                 let part = if form.contains("INSIDE") { part } else { self.fresh(format!("(({a} - {part}) - edges_of({b}))")) };
                 Ok((if form.starts_with("L NOT") { format!("({a} - {part})") } else { part }, Kind::Edges))
             }
+            "EXPAND EDGE L BY n" => {
+                let (e, d) = (edges(self, 0)?, self.units(nums[0]));
+                Ok((format!("{e}.extended(0, 0, {d}, {d}, False)"), Kind::Region))
+            }
             "EXPAND EDGE L OUTSIDE BY n" | "EXPAND EDGE L INSIDE BY n" | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n"
             | "EXPAND EDGE L OUTSIDE BY n EXTEND BY n" | "EXPAND EDGE L INSIDE BY n EXTEND BY n"
             | "EXPAND EDGE L INSIDE BY n OUTSIDE BY n EXTEND BY n" => {
@@ -361,6 +369,8 @@ impl Tr<'_> {
     /// - `MEASURE ALL` (EXT or INT of two layers): shape by shape, nothing between in the way: shielding off.
     /// - `== d`, with OPPOSITE: the pairs under `d + 1` less those not `d` apart, measured through anything (a nearer
     ///   edge does not hide a pair at exactly d).
+    /// - `EXTENDED SYMMETRIC v`, with OPPOSITE: both edges longer by v / 2 at each end before they are paired; and an edge
+    ///   layer as an operand, with OPPOSITE: `facing`, on the edges themselves, measured through anything.
     /// - `REGION`, with OPPOSITE: the area between each pair over the run they share, measured through anything too. `SPACE` (EXT of one layer): only
     ///   pairs between two polygons.
     ///
@@ -395,12 +405,19 @@ impl Tr<'_> {
         let w: Vec<&str> = opts.split(' ').filter(|x| !x.is_empty()).collect();
         let n_at = |k: usize| nums.get(k).copied();
         let (mut opposite, mut abut, mut singular, mut extended, mut all, mut area) = (false, false, false, false, false, false);
+        let (mut widen, mut symmetric) = (None, false);
         let (mut i, mut k) = (0, 1);
         while i < w.len() {
             match &w[i..] {
                 ["OPPOSITE", ..] => opposite = true,
                 ["SINGULAR", ..] => singular = true,
-                ["SYMMETRIC", ..] => {}
+                ["SYMMETRIC", "n", ..] | ["EXTENDED", "SYMMETRIC", "n", ..] if extended || w[i] == "EXTENDED" => {
+                    let Some(v) = n_at(k) else { return refuse("EXTENDED") };
+                    widen = Some(self.units(v) / 2);
+                    (extended, symmetric) = (true, true);
+                    (i, k) = (i + usize::from(w[i] == "EXTENDED") + 1, k + 1);
+                }
+                ["SYMMETRIC", ..] => symmetric = true,
                 ["SPACE", ..] if call == "isolated_check" => {}
                 ["REGION", ..] => area = true,
                 // ENC: what it adds is not public, so deck-check gives the pairs found without it, and does not run a rule
@@ -430,7 +447,7 @@ impl Tr<'_> {
             }
             i += 1;
         }
-        if extended {
+        if extended && (!symmetric || widen.is_none() || !opposite || area || !["space_check", "separation_check"].contains(&call)) {
             return refuse("EXTENDED");
         }
         if all && call != "separation_check" && !(call == "overlap_check" && opposite) {
@@ -461,13 +478,25 @@ impl Tr<'_> {
         let end = format!("{}{}", if equal { format!(".with_distance({}, False)", d - 1) } else { String::new() }, if area { ".polygons()" } else { "" });
         let kind = if area { Kind::Region } else { Kind::Pairs };
         let metric = if opposite { "db.Region.Projection" } else { "db.Region.Euclidian" };
-        let mut vs = Vec::new();
+        let (mut vs, mut of_edges) = (Vec::new(), false);
         for o in ops {
             match self.operand(o) {
                 Ok((c, Kind::Region)) => vs.push(c),
+                Ok((c, Kind::Edges)) if opposite && ["space_check", "width_check", "separation_check", "overlap_check"].contains(&call) => {
+                    of_edges = true;
+                    vs.push(c);
+                }
+                Ok((_, Kind::Edges)) => return refuse("on an edge layer"),
                 Ok(_) => return refuse("on a check's output"),
                 Err(e) => return Some(Err(e)),
             }
+        }
+        if of_edges || widen.is_some() {
+            let every = if all { "True" } else { "False" };
+            return Some(Ok((
+                format!("facing(\"{call}\", {}, {}, {d}, {}, {every}){end}", vs[0], vs.get(1).map_or("None", |v| v), widen.unwrap_or(0)),
+                kind,
+            )));
         }
         if call == "separation_check" && !all {
             let (a, b) = (vs[0].clone(), vs[1].clone());
@@ -577,6 +606,65 @@ def edges_of(x):
     e = x.merged(True, 0).edges() if isinstance(x, db.Region) else x.dup()
     e.merged_semantics = False
     return e
+
+
+def by_way(e):
+    """The edges of e by the direction they run in."""
+    out = {}
+    for x in e.each():
+        d = x.d()
+        k = ((d.x > 0) - (d.x < 0), (d.y > 0) - (d.y < 0))
+        if k not in out:
+            out[k] = db.Edges()
+            out[k].merged_semantics = False
+        out[k].insert(x)
+    return out
+
+
+def open_edges(e, m, whole):
+    """The parts of e with no m on their outer side; whole: each edge open anywhere, as it stands."""
+    turned = by_way(edges_of(m))
+    covered = e.inside_part(m.merged())
+    for k, x in by_way(e).items():
+        if (-k[0], -k[1]) in turned:
+            covered += x & turned[(-k[0], -k[1])]
+    part = e - covered
+    if not whole:
+        part.merged_semantics = False
+        return part
+    lines = {}
+    for x in part.each():
+        v = x.p1.x == x.p2.x
+        lo, hi = sorted((x.p1.y, x.p2.y) if v else (x.p1.x, x.p2.x))
+        lines.setdefault((v, x.p1.x if v else x.p1.y), []).append((lo, hi))
+    out = db.Edges()
+    out.merged_semantics = False
+    for x in e.each():
+        v = x.p1.x == x.p2.x
+        lo, hi = sorted((x.p1.y, x.p2.y) if v else (x.p1.x, x.p2.x))
+        if any(a < hi and lo < b for a, b in lines.get((v, x.p1.x if v else x.p1.y), ())):
+            out.insert(x)
+    return out
+
+
+def facing(check, a, b, d, x, every):
+    """The pairs of edges under d apart, square across, that face each other over a run; each edge longer by x at each end
+    first. EXT of two layers: only edges the other layer leaves open on their outer side, unless every one is asked for."""
+    ea, eb = edges_of(a), None if b is None else edges_of(b)
+    if check == "separation_check" and not every:
+        oa = open_edges(ea, b, x > 0) if isinstance(b, db.Region) else ea
+        eb = open_edges(eb, a, x > 0) if isinstance(a, db.Region) else eb
+        ea = oa
+
+    def longer(e):
+        r = db.Edges([y.extended(x) for y in e.each()]) if x else e
+        r.merged_semantics = False
+        return r
+
+    more = {"metrics": db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
+    if b is None:
+        return getattr(longer(ea), check)(d, **more)
+    return getattr(longer(ea), check)(longer(eb), d, **more)
 
 
 def opened(a, w):
@@ -846,6 +934,27 @@ mod tests {
             "wide(v1, 20, 30)", ".extended(0, 0, 20, 10, False)", "shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping).with_distance(20, False)",
             ".width_check(20, metrics=db.Region.Projection, shielded=False, zero_distance_mode=db.Region.IncludeZeroDistanceWhenOverlapping).polygons()",
             "v1.merged(True, 0).isolated_check(20, ", ".overlap_check(v6.merged(True, 0), 20, metrics=db.Region.Projection, shielded=False, zero_distance_mode=db.Region.NeverIncludeZeroDistance)",
+        ] {
+            assert!(s.contains(has), "{has}\n{s}");
+        }
+    }
+
+    /// EXTENDED SYMMETRIC and edge-layer operands, with OPPOSITE; a bare name in parentheses is another question.
+    #[test]
+    fn widened_and_edge_layer_checks() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\nE = LENGTH A < 0.05\n\
+                    R.01 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\nR.02 { EXT A B < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 }\n\
+                    R.03 { INT E == 0.02 ABUT < 90 OPPOSITE }\nR.04 { EXT E B < 0.02 ABUT < 90 OPPOSITE MEASURE ALL }\nR.05 { EXPAND EDGE E BY 0.01 }\n\
+                    R.21 { EXT A < 0.04 OPPOSITE EXTENDED 0.016 }\nR.22 { EXT A < 0.04 ABUT < 90 OPPOSITE EXTENDED SYMMETRIC 0.016 REGION }\n\
+                    R.23 { INT (A) == 0.02 ABUT < 90 OPPOSITE }\nR.24 { EXT E < 0.02 ABUT < 90 SINGULAR }\nR.25 { EXT (A) B < 0.02 ABUT < 90 OPPOSITE }\n";
+        let got = emit_deck(deck, &["R."]);
+        let s = &got.script;
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [
+            "facing(\"space_check\", v1, None, 40, 8, False)", "facing(\"separation_check\", v1, v2, 40, 8, False)", ", None, 21, 0, False).with_distance(20, False)",
+            ", v2, 20, 0, True)", ".extended(0, 0, 10, 10, False)",
         ] {
             assert!(s.contains(has), "{has}\n{s}");
         }

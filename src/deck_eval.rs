@@ -4915,7 +4915,7 @@ fn convex_readings(m: &Merged, spec: &ConvexSpec) -> Option<Vec<Edge>> {
 
 /// An operand written as a layer's bare name in parentheses (a name in another letter case than its definition is
 /// still one word here, see [`respelt`]).
-fn bare_group(it: &Item) -> bool {
+pub(crate) fn bare_group(it: &Item) -> bool {
     matches!(it, Item::Group(g) if match &g[..] {
         [Item::Layer(_)] => true,
         [Item::Words(w)] => w.len() == 1,
@@ -4924,7 +4924,7 @@ fn bare_group(it: &Item) -> bool {
 }
 
 /// `EXT|INT|ENC A [B] cmp ...` or `A EXT|INT|ENC B cmp ...`: the kind and the operands.
-fn measurement(its: &[Item]) -> Option<(&'static str, Vec<&Item>)> {
+pub(crate) fn measurement(its: &[Item]) -> Option<(&'static str, Vec<&Item>)> {
     let op = |i: &Item| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_));
     let kind = |w: &[String]| match w {
         [k] => ["EXT", "INT", "ENC"].into_iter().find(|x| x == k),
