@@ -226,7 +226,7 @@ impl Tr<'_> {
     ///   only). `<= d` only with OPPOSITE, as `< d + 1` (a projected distance is a whole number of units; a
     ///   Euclidean one need not be).
     /// - `AREA A cmp n [cmp n]`: `with_area`, in square deck units.
-    /// - `[NOT] RECTANGLE A [== a BY == b] [ORTHOGONAL ONLY]`: `rects`; `[NOT] INSIDE CELL "p" WITH LAYER W`: `absent`;
+    /// - `[NOT] RECTANGLE A [ORTHOGONAL ONLY]`: `rects`, with sides (`cmp a [BY cmp b]`) `sided`; `[NOT] INSIDE CELL "p" WITH LAYER W`: `absent`;
     ///   `ANGLE A > a < b`: `with_angle`. Each at its arm.
     /// - edges (a polygon layer read as its boundary): `ANGLE A == n`, `LENGTH A cmp n [cmp n]`, `A COIN EDGE B`,
     ///   `A INSIDE EDGE B`, `A OUTSIDE EDGE B` and what `NOT` leaves of A; `EXPAND EDGE`: `extended`.
@@ -524,26 +524,27 @@ impl Tr<'_> {
                 let absent = self.fresh(format!("absent({b}, \"{name}\")"));
                 Ok((if form.starts_with("L NOT") { format!("({a} if {absent} else db.Region())") } else { "db.Region()".into() }, Kind::Region))
             }
-            // RECTANGLE: the polygons that are rectangles, at any angle unless ORTHOGONAL ONLY; with `== a BY == b`, a
-            // across x and b along y (deck-check does not run a layout holding one the other way round)
-            "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY"
-            | "RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n" | "RECTANGLE L == n BY == n ORTHOGONAL ONLY"
-            | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
+            // RECTANGLE: the polygons that are rectangles, at any angle unless ORTHOGONAL ONLY
+            "RECTANGLE L" | "NOT RECTANGLE L" | "RECTANGLE L ORTHOGONAL ONLY" | "NOT RECTANGLE L ORTHOGONAL ONLY" => {
                 let a = region(self, 0)?;
                 let py = |b: bool| if b { "True" } else { "False" };
-                let size = if nums.len() == 2 { format!("({}, {})", self.units(nums[0]), self.units(nums[1])) } else { "None".into() };
-                Ok((format!("rects({a}, {}, {}, {size})", py(!form.starts_with("NOT")), py(form.ends_with("ORTHOGONAL ONLY"))), Kind::Region))
+                Ok((format!("rects({a}, {}, {})", py(!form.starts_with("NOT")), py(form.ends_with("ORTHOGONAL ONLY"))), Kind::Region))
             }
-            // with other comparisons: the first across x, the second along y (deck-check runs only layouts on which the other
-            // readings agree, and no angled shape)
-            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && f.contains(" BY ") && nums.len() == 2 => {
-                let w: Vec<&str> = f.split(' ').filter(|x| *x != "NOT").collect();
-                let ["RECTANGLE", "L", c1 @ ("<" | "<=" | ">" | ">=" | "=="), "n", "BY", c2 @ ("<" | "<=" | ">" | ">=" | "=="), "n"] = w[..] else {
-                    return Err(format!("not translated: {form}"));
+            // with sides: one pair meets the first comparison, the other pair the second, whichever way the rectangle lies;
+            // with one `==` alone, one pair meets it
+            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && !f.contains("ASPECT") => {
+                let g = f.strip_prefix("NOT ").unwrap_or(f);
+                let w: Vec<&str> = g.strip_suffix(" ORTHOGONAL ONLY").unwrap_or(g).split(' ').collect();
+                let second = match w[..] {
+                    ["RECTANGLE", "L", "==", "n"] => "None, 0".to_string(),
+                    ["RECTANGLE", "L", "<" | "<=" | ">" | ">=" | "==", "n", "BY", c2 @ ("<" | "<=" | ">" | ">=" | "=="), "n"] => {
+                        format!("\"{c2}\", {}", self.units(nums[1]))
+                    }
+                    _ => return Err(format!("not translated: {form}")),
                 };
                 let a = region(self, 0)?;
-                let want = if f.starts_with("NOT") { "False" } else { "True" };
-                Ok((format!("boxes_by({a}, {want}, \"{c1}\", {}, \"{c2}\", {})", self.units(nums[0]), self.units(nums[1])), Kind::Region))
+                let py = |b: bool| if b { "True" } else { "False" };
+                Ok((format!("sided({a}, {}, {}, \"{}\", {}, {second})", py(!f.starts_with("NOT")), py(f.ends_with("ORTHOGONAL ONLY")), w[2], self.units(nums[0])), Kind::Region))
             }
             // the vertices off a grid of n deck steps
             "OFFGRID L n" => {
@@ -584,6 +585,30 @@ impl Tr<'_> {
                 let (a, b) = (region(self, 0)?, region(self, 1)?);
                 let held = self.fresh(format!("{b}.merged(True, 0).inside({a})"));
                 Ok((format!("{a}.merged(True, 0).{}({held})", if form == "L ENCLOSE L" { "covering" } else { "not_covering" }), Kind::Region))
+            }
+            // grown a step at a time, each step cut back to the other layer (deck-check runs it where a lies inside b)
+            "SIZE L BY n INSIDE OF L STEP n" => {
+                let (a, b) = (region(self, 0)?, region(self, 1)?);
+                let (d, st) = (self.units(nums[0]), self.units(nums[1]));
+                if d < 0 || st <= 0 {
+                    return Err(format!("not translated: {form} (step)"));
+                }
+                Ok((format!("grown_inside({a}, {b}, {d}, {st})"), Kind::Region))
+            }
+            // the sides facing one way moved out or in
+            f if ["GROW L ", "SHRINK L ", "L GROW ", "L SHRINK "].iter().any(|h| f.starts_with(h)) => {
+                let w: Vec<&str> = f.split(' ').skip(2).collect();
+                let mut by = [None; 4];
+                for (c, n) in w.chunks(3).zip(&nums) {
+                    let at = ["LEFT", "BOTTOM", "RIGHT", "TOP"].iter().position(|s| *s == c[0]);
+                    let (["BY", "n"], Some(k), true) = (&c[1..], at, *n >= 0.0) else { return Err(format!("not translated: {form}")) };
+                    if by[k].replace(self.units(*n)).is_some() {
+                        return Err(format!("not translated: {form}"));
+                    }
+                }
+                let [l, b, r, t] = by.map(|d| d.unwrap_or(0));
+                let a = region(self, 0)?;
+                Ok((format!("sides_moved({a}, {}, {l}, {b}, {r}, {t})", if f.contains("GROW") { "True" } else { "False" }), Kind::Region))
             }
             // TRUNCATE acts on acute corners only, and deck-check does not run it on angled shapes. UNDEROVER: in, then out
             f if f.starts_with("SIZE L BY ") || f.starts_with("L SIZE BY ") => {
@@ -1666,34 +1691,55 @@ def tilted_sides(p):
     return v[0].x ** 2 + v[0].y ** 2, v[1].x ** 2 + v[1].y ** 2
 
 
-def rects(a, want, orthogonal, size):
-    """The polygons of a that are rectangles (of that size, when given), or the others."""
+def rects(a, want, orthogonal):
+    """The polygons of a that are rectangles, or the others."""
     a = a.merged(True, 0)
     yes, no = a.rectangles(), a.non_rectangles()
     for r in (yes, no):
         r.merged_semantics = False
-    if size:
-        w = yes.with_bbox_width(size[0], False)
-        w.merged_semantics = False
-        no += yes.with_bbox_width(size[0], True) + w.with_bbox_height(size[1], True)
-        yes = w.with_bbox_height(size[1], False)
     if not orthogonal:
         rest = db.Region()
         for p in no.each():
-            s = None if p.is_box() else tilted_sides(p)
-            hit = s is not None and (not size or sorted(s) == sorted(x * x for x in size))
-            (yes if hit else rest).insert(p)
+            (yes if tilted_sides(p) is not None else rest).insert(p)
         no = rest
     return (yes if want else no).merged(True, 0)
 
 
-def boxes_by(a, want, c1, x, c2, y):
-    """The rectangles of a whose width (c1 x) and height (c2 y) meet the comparisons, or every other polygon."""
+def sided(a, want, orthogonal, c1, x, c2, y):
+    """The rectangles of a with one pair of sides meeting (c1 x) and the other (c2 y, when given), or every other polygon."""
     def hit(p):
-        b = p.bbox()
-        return p.is_box() and HOLDS[c1](b.width(), x) and HOLDS[c2](b.height(), y)
+        if p.is_box():
+            b = p.bbox()
+            s = (b.width() ** 2, b.height() ** 2)
+        else:
+            s = None if orthogonal else tilted_sides(p)
+        return s is not None and any(HOLDS[c1](u, x * x) and (c2 is None or HOLDS[c2](v, y * y)) for u, v in (s, s[::-1]))
 
     return db.Region([p for p in a.merged(True, 0).each() if hit(p) == want])
+
+
+def grown_inside(a, b, d, step):
+    """a grown by d, a step at a time, each step cut back to b."""
+    a = a.merged(True, 0)
+    while d > 0:
+        k = min(step, d)
+        grown = (a.sized(k) & b).merged(True, 0)
+        if (grown ^ a).is_empty():
+            break
+        a, d = grown, d - k
+    return a
+
+
+def sides_moved(a, out, l, b, r, t):
+    """a with the sides facing left, down, right and up moved out (or in) by l, b, r and t."""
+    a = a.merged(True, 0)
+    if out:
+        return a.minkowski_sum(db.Box(-l, -b, r, t)).merged(True, 0)
+    if a.is_empty():
+        return a
+    m = max(l, b, r, t) + 1
+    outside = db.Region(a.bbox().enlarged(m, m)) - a
+    return (a - outside.minkowski_sum(db.Box(-r, -t, l, b))).merged(True, 0)
 
 
 def emit(rule, v):
@@ -1884,7 +1930,7 @@ mod tests {
         assert!(why["R.9"].is_some_and(|w| w.contains("ANGLE")), "{why:?}");
         assert!(s.contains("= absent(v2, \"W\")") && s.contains("emit(\"R.1\", (v1 if v3 else db.Region()))"), "{s}");
         assert!(s.contains("emit(\"R.2\", db.Region())"), "{s}");
-        assert!(s.contains("rects(v1, False, True, None)") && s.contains("rects(v1, True, False, (20, 30))"), "{s}");
+        assert!(s.contains("rects(v1, False, True)") && s.contains("sided(v1, True, False, \"==\", 20, \"==\", 30)"), "{s}");
         assert!(s.contains(".with_angle(0, 45, False, False, False) + ") && s.contains(".with_angle(-45, -0, False, False, False)"), "{s}");
         // INSIDE ALSO writes the check without it
         let calls = |r: &str| s.lines().find(|l| l.starts_with(&format!("emit(\"{r}\""))).unwrap().split_once(", ").unwrap().1.split("kisses").next().unwrap().to_string();
@@ -2012,6 +2058,22 @@ mod tests {
             assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
         }
         for has in [", 20)", ".holes() > 0", "\"<=\", 50, \">=\", 30)", "\"==\", 2, False)", "\"ENCLOSE\", \"!=\", 1, True)", "\"INT\", 10, \"triangles\")"] {
+            assert!(got.script.contains(has), "{has}");
+        }
+    }
+
+    /// Shapes moved by side, grown inside another layer, picked by the lengths of their sides.
+    #[test]
+    fn moved_sides_and_sided_rectangles() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { SHRINK A LEFT BY 0.02 TOP BY 0.03 }\nR.02 { A GROW RIGHT BY 0.02 }\nR.03 { SIZE A BY 0.1 INSIDE OF B STEP (floor(70/sqrt(2))/1000) }\n\
+                    R.04 { NOT RECTANGLE A == 0.02 ORTHOGONAL ONLY }\nR.05 { RECTANGLE A >= 0.02 BY == 0.01 }\n\
+                    R.21 { GROW A LEFT BY 0.01 LEFT BY 0.02 }\nR.22 { RECTANGLE A > 0.02 }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [", False, 20, 0, 0, 30)", ", True, 0, 0, 20, 0)", ", 100, 49)", "False, True, \"==\", 20, None, 0)", "True, False, \">=\", 20, \"==\", 10)"] {
             assert!(got.script.contains(has), "{has}");
         }
     }

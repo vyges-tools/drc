@@ -128,6 +128,8 @@ pub const FORMS: &[&str] = &[
     "L WITH WIDTH cmp n, WITH WIDTH L cmp n (any angle: an angled polygon only where its box is no wider than n)",
     "SIZE L BY [-] n [UNDEROVER|OVERUNDER] (any angle: edges of whole-unit length, corners of 90 degrees or more, every moved vertex on the grid)",
     "SIZE L BY n TRUNCATE n [UNDEROVER|OVERUNDER] (orthogonal shapes only, where it is the same SIZE)",
+    "GROW|SHRINK L LEFT|RIGHT|TOP|BOTTOM BY n ... (either operand order; orthogonal shapes only)",
+    "[NOT] RECTANGLE L cmp n BY cmp n [ORTHOGONAL ONLY], [NOT] RECTANGLE L == n [ORTHOGONAL ONLY] (whichever way it lies)",
     "EXT L [L] < n, INT L < n, [L] ENC L [L] < n [ABUT < a] [SINGULAR] [OPPOSITE] [REGION] (any angle; Euclidean, exact; REGION where exact and on the grid; ENC with every inner shape inside)",
 ];
 
@@ -900,8 +902,31 @@ fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize,
 /// tile of the layer.
 type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
 
-/// The value of a group holding only numbers and + - * / (products first), to a part in 1e9.
+/// The value of a group holding only numbers, + - * / (products first) and FLOOR, CEIL, SQRT of such a group, to a
+/// part in 1e9.
 pub(crate) fn constant(g: &[Item], num: &dyn Fn(&Item) -> Option<f64>) -> Option<f64> {
+    if g.windows(2).any(|w| matches!(w, [Item::Words(_), Item::Group(_)])) {
+        let mut flat: Vec<Item> = Vec::new();
+        let mut it = g.iter().peekable();
+        while let Some(i) = it.next() {
+            let (Item::Words(w), Some(Item::Group(h))) = (i, it.peek()) else {
+                flat.push(i.clone());
+                continue;
+            };
+            let v = if let [one] = &h[..] { num(one)? } else { constant(h, num)? };
+            flat.push(Item::Num(match w.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["FLOOR"] => v.floor(),
+                ["CEIL"] => v.ceil(),
+                ["SQRT"] if v >= 0.0 => v.sqrt(),
+                _ => return None,
+            }));
+            it.next();
+        }
+        return match flat[..] {
+            [Item::Num(v)] => Some((v * 1e9).round() / 1e9),
+            _ => constant(&flat, num),
+        };
+    }
     let mut v: Vec<f64> = Vec::new();
     let mut ops: Vec<&str> = Vec::new();
     for (k, it) in g.iter().enumerate() {
@@ -3669,6 +3694,24 @@ impl Ctx<'_> {
                 }
                 poly(grow_inside(&a, &b, d, st))
             }
+            // GROW / SHRINK A LEFT BY a RIGHT BY b TOP BY c BOTTOM BY d (any of them, either operand order): the sides facing
+            // that way moved out / in, so the shape swept over the box the distances span, or what is left of it. Angled
+            // shapes have sides facing two ways, and are not run.
+            f if side_moves(f).is_some() => {
+                let sides = side_moves(f).expect("just matched");
+                if self.angled_operands(&ops[..1])?.is_some() {
+                    return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
+                }
+                let mut by = [0i32; 4]; // left, bottom, right, top
+                for (k, n) in sides.iter().zip(&nums) {
+                    by[*k] = self.um(*n) as i32;
+                }
+                if by.iter().any(|d| *d < 0) {
+                    return Err(format!("form not run: {form} by less than 0"));
+                }
+                let a = self.poly(ops[0])?;
+                poly(if f.contains("GROW") { grow_sides(&a, by) } else { shrink_sides(&a, by) })
+            }
             // `L SIZE BY n`: the layer written first, the same SIZE
             "SIZE L BY n" | "SIZE L BY - n" | "L SIZE BY n" | "L SIZE BY - n" => {
                 let d = self.um(nums[0]) as i32;
@@ -3761,111 +3804,28 @@ impl Ctx<'_> {
                 let want = !form.starts_with("NOT");
                 poly(select(&a, |ts| is_rectangle(ts) == want))
             }
-            "NOT RECTANGLE L == n BY == n" | "NOT RECTANGLE L == n BY == n ORTHOGONAL ONLY" | "RECTANGLE L == n BY == n"
-            | "RECTANGLE L == n BY == n ORTHOGONAL ONLY" => {
-                // Which side each constraint names is not settled by any public source: the first the short side,
-                // or the first across x, or either orientation. They agree unless a rectangle of the two sizes lies
-                // with the first size along y (a rotated one), so a layout holding one is not run.
-                let (s, t) = (self.um(nums[0]), self.um(nums[1]));
-                // angled shapes: a polygon that is no rectangle, or a rectangle of other sides, is settled; a tilted
-                // rectangle of sides s and t (s != t) has no first side across x, so it is not run
+            // RECTANGLE L c1 a [BY c2 b]: a rectangle with one pair of sides meeting c1 and the other pair c2, whichever
+            // way it lies. Settled by how rules use it: bars and clusters that lie both ways are sized by one RECTANGLE,
+            // with the long side first in some rules and the short side first in others, so neither "across x, then
+            // along y" nor "short, then long" is what they mean. Without BY one pair of sides meets c1: "the length is
+            // a" on bars of another width; only == is run, whether other comparisons ask one pair or both is not settled.
+            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && sided(f).is_some() => {
+                let (c1, c2) = sided(f).expect("just matched");
+                let (l1, l2) = (self.um(nums[0]), c2.map(|_| self.um(nums[1])));
+                let (want, orth) = (!f.starts_with("NOT"), f.ends_with("ORTHOGONAL ONLY"));
+                // sides and limits squared: a tilted side need not be a whole length
+                let meets = |x2: i64, y2: i64| {
+                    compare(x2, c1, l1 * l1) && c2.zip(l2).is_none_or(|(c, l)| compare(y2, c, l * l))
+                };
+                let either = |x2: i64, y2: i64| meets(x2, y2) || meets(y2, x2);
                 if let Some(v) = self.angled_operands(&ops[..1])? {
-                    let want = !form.starts_with("NOT");
-                    let orth = form.ends_with("ORTHOGONAL ONLY");
-                    return keep_angled(&v[0], |p| {
-                        let hit = match rect_sides(p, orth) {
-                            None => false,
-                            Some((u2, v2, tilted)) => {
-                                let (s2, t2) = (s * s, t * t);
-                                if tilted && s != t && ((u2, v2) == (s2, t2) || (u2, v2) == (t2, s2)) {
-                                    return Err(format!("form not run: {form} with a tilted rectangle of those two sides (which side the first constraint names is not settled)"));
-                                }
-                                if !tilted && s != t && (u2, v2) == (t2, s2) {
-                                    return Err(format!("form not run: {form} with two different sides and a rectangle of those sides lying with the first along y (which side the first constraint names is not settled)"));
-                                }
-                                if tilted { (u2, v2) == (s2, t2) || (u2, v2) == (t2, s2) } else { (u2, v2) == (s2, t2) }
-                            }
-                        };
-                        Ok(hit == want)
-                    });
+                    return keep_angled(&v[0], |p| Ok(rect_sides(p, orth).is_some_and(|(x2, y2, _)| either(x2, y2)) == want));
                 }
                 let a = self.poly(ops[0])?;
-                let size = |ts: &[Rect]| {
-                    let bb = bbox_of(ts).expect("a polygon has a tile");
-                    (i64::from(bb.x1 - bb.x0), i64::from(bb.y1 - bb.y0))
-                };
-                let rotated = components(&a).iter().any(|c| {
-                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
-                    is_rectangle(&ts) && size(&ts) == (t, s)
-                });
-                if s != t && rotated {
-                    return Err(format!(
-                        "form not run: {form} with two different sides and a rectangle of those sides lying with the \
-                         first along y (which side the first constraint names is not settled)"
-                    ));
-                }
-                let want = !form.starts_with("NOT");
-                poly(select(&a, |ts| (is_rectangle(ts) && size(ts) == (s, t)) == want))
-            }
-            // RECTANGLE L c1 a BY c2 b with comparisons (one may be ==; both == is the arm above): the first
-            // constraint on the shorter side and the second on the longer, or the first across x and the second along
-            // y, or either orientation. The first and third agree when both are lower bounds or both upper bounds;
-            // any rectangle on which the readings differ is not run, so where they agree the reading does not matter.
-            f if (f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")) && f.contains(" BY ")
-                && f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).count() == 2
-                && f.split(' ').filter(|w| *w == "==").count() < 2
-                && nums.len() == 2 && !f.contains("ORTHOGONAL") && !f.contains("ASPECT") =>
-            {
-                if self.angled_operands(&ops[..1])?.is_some() {
-                    return Err(format!("form not run: angled shapes {ANGLED_FORM}"));
-                }
-                let cmps: Vec<&str> = f.split(' ').filter(|w| ["<", "<=", ">", ">=", "=="].contains(w)).collect();
-                let (c1, c2) = (cmps[0], cmps[1]);
-                let (l1, l2) = (self.um(nums[0]), self.um(nums[1]));
-                let a = self.poly(ops[0])?;
-                let meets = |x: i64, y: i64| compare(x, c1, l1) && compare(y, c2, l2);
-                // a reading under which the constraints hold for no rectangle at all is not the one the deck means:
-                // short-then-long cannot hold when every side the first allows is longer than every side the second
-                // does (`>= a BY == b` with b < a); it is then left out, and the other two must agree
-                let span = |c: &str, l: i64| match c {
-                    "<" => (0, l - 1),
-                    "<=" => (0, l),
-                    ">" => (l + 1, i64::MAX),
-                    ">=" => (l, i64::MAX),
-                    _ => (l, l),
-                };
-                let (sa, sb) = (span(c1, l1), span(c2, l2));
-                let short_first_can_hold = sa.0 <= sa.1 && sb.0 <= sb.1 && sa.0 <= sb.1;
-                let mut unsettled = false;
-                let mut hits = Vec::new();
-                for c in components(&a) {
-                    let ts: Vec<Rect> = c.iter().map(|&i| a.tiles[i]).collect();
-                    if !is_rectangle(&ts) {
-                        hits.push(false);
-                        continue;
-                    }
-                    let bb = bbox_of(&ts).expect("a polygon has a tile");
-                    let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
-                    let short_long = meets(w.min(h), w.max(h));
-                    let xy = meets(w, h);
-                    let either = meets(w, h) || meets(h, w);
-                    if (short_first_can_hold && short_long != xy) || xy != either {
-                        unsettled = true;
-                    }
-                    hits.push(xy);
-                }
-                if unsettled {
-                    return Err(format!("form not run: {f} with a rectangle on which the side readings differ (which side the first constraint names is not settled)"));
-                }
-                let want = !f.starts_with("NOT");
-                // where the readings that can hold agree, any of them gives the answer: x-then-y is always among them
                 poly(select(&a, |ts| {
-                    let hit = is_rectangle(ts) && {
-                        let bb = bbox_of(ts).expect("a polygon has a tile");
-                        let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
-                        meets(w, h)
-                    };
-                    hit == want
+                    let bb = bbox_of(ts).expect("a polygon has a tile");
+                    let (w, h) = (i64::from(bb.x1) - i64::from(bb.x0), i64::from(bb.y1) - i64::from(bb.y0));
+                    (is_rectangle(ts) && either(w * w, h * h)) == want
                 }))
             }
             // WITH WIDTH (reading D3, mp-signoff-scope): `> w` is the wide PART of the union, an opening by a w
@@ -5124,6 +5084,39 @@ fn grow_inside(a: &Merged, b: &Merged, d: i64, st: i64) -> Merged {
         done.extend(cur.tiles);
     }
     Merged::from_tiles(&done)
+}
+
+/// The sides a `GROW L LEFT BY n ...` or `L SHRINK TOP BY n ...` names, in order (0 left, 1 bottom, 2 right, 3 top), each
+/// once; None for any other form.
+fn side_moves(form: &str) -> Option<Vec<usize>> {
+    let w: Vec<&str> = form.split(' ').collect();
+    let (["GROW" | "SHRINK", "L", rest @ ..] | ["L", "GROW" | "SHRINK", rest @ ..]) = &w[..] else { return None };
+    let mut sides = Vec::new();
+    for c in rest.chunks(3) {
+        let [side, "BY", "n"] = c else { return None };
+        let k = ["LEFT", "BOTTOM", "RIGHT", "TOP"].iter().position(|s| s == side)?;
+        if sides.contains(&k) {
+            return None;
+        }
+        sides.push(k);
+    }
+    (!sides.is_empty()).then_some(sides)
+}
+
+/// Every edge facing left, down, right, up moved out by its own distance (`by` in that order).
+fn grow_sides(a: &Merged, by: [i32; 4]) -> Merged {
+    let t: Vec<Rect> = a.tiles.iter().map(|t| Rect { x0: t.x0 - by[0], y0: t.y0 - by[1], x1: t.x1 + by[2], y1: t.y1 + by[3] }).collect();
+    Merged::from_tiles(&t)
+}
+
+/// Every edge facing left, down, right, up moved in by its own distance: the complement of the complement grown, which
+/// grows to the right where a left edge moves in.
+fn shrink_sides(a: &Merged, by: [i32; 4]) -> Merged {
+    let Some(ext) = bbox_of(&a.tiles) else { return Merged::from_tiles(&[]) };
+    let frame = grown(&ext, by.iter().max().copied().unwrap_or(0).saturating_add(1));
+    let outside = Merged::from_tiles(&boolean::boolean(&[frame], &a.tiles, Op::Not));
+    let cut = grow_sides(&outside, [by[2], by[3], by[0], by[1]]);
+    Merged::from_tiles(&boolean::boolean(&a.tiles, &cut.tiles, Op::Not))
 }
 
 /// SIZE BY -d: every edge moved in by `d`; parts narrower than 2d vanish. The complement of the complement grown.
@@ -6386,6 +6379,19 @@ fn compare_f(v: f64, cmp: &str, lim: f64) -> bool {
     }
 }
 
+/// The comparisons of `[NOT] RECTANGLE L c1 n [BY c2 n] [ORTHOGONAL ONLY]`; None for any other form, and for a single
+/// comparison that is not `==`.
+fn sided(form: &str) -> Option<(&str, Option<&str>)> {
+    let f = form.strip_prefix("NOT ").unwrap_or(form);
+    let w: Vec<&str> = f.strip_suffix(" ORTHOGONAL ONLY").unwrap_or(f).split(' ').collect();
+    let cmp = |c: &str| ["<", "<=", ">", ">=", "=="].contains(&c);
+    match w[..] {
+        ["RECTANGLE", "L", "==", "n"] => Some(("==", None)),
+        ["RECTANGLE", "L", c1, "n", "BY", c2, "n"] if cmp(c1) && cmp(c2) => Some((c1, Some(c2))),
+        _ => None,
+    }
+}
+
 /// A polygon (its tiles) is a rectangle when it fills its bounding box.
 fn is_rectangle(ts: &[Rect]) -> bool {
     let bb = bbox_of(ts).expect("a polygon has a tile");
@@ -7577,14 +7583,12 @@ mod tests {
         assert_eq!(st, [(None, 1), (None, 1), (None, 1), (None, 1), (None, 0)]);
     }
 
-    /// Rule (the side readings, as for two comparisons): `RECTANGLE L >= a BY == b` with one exact side runs where
-    /// the three readings agree and is not run where they differ. Under `>= 0.03 BY == 0.1`, a 40 x 100 box (x by y)
-    /// meets every reading and a 40 x 30 box none: kept and left out. A 100 x 40 box meets short-then-long and either
-    /// orientation but not x-then-y: not run. Under `>= 0.05 BY == 0.004` short-then-long can hold for no rectangle
-    /// (a short side of 50 or more with a long side of 4), so it is not the deck's reading and is left out: a 90 x 4
-    /// box meets x-then-y and either orientation (kept); a 4 x 90 box meets either but not x-then-y (not run).
+    /// Rule: `RECTANGLE L c1 a BY c2 b` asks one pair of sides for c1 and the other pair for c2, whichever way the
+    /// rectangle lies and whichever constraint names the longer side. Under `>= 0.03 BY == 0.1`: a 40 x 100 box and
+    /// a 100 x 40 one are kept, a 40 x 30 is not. Under `>= 0.05 BY == 0.004` (long side first): 90 x 4 and 4 x 90
+    /// are kept, 40 x 4 is too short.
     #[test]
-    fn rectangle_with_one_exact_side_runs_where_the_readings_agree() {
+    fn rectangle_sides_are_met_whichever_way_it_lies() {
         let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER D 4\nR1 { RECTANGLE A >= 0.03 BY == 0.1 }\nR2 { NOT RECTANGLE A >= 0.03 BY == 0.1 }\n\
                     R3 { RECTANGLE B >= 0.03 BY == 0.1 }\nR4 { RECTANGLE C >= 0.05 BY == 0.004 }\nR5 { RECTANGLE A >= 0.05 BY == 0.004 }\n\
                     R6 { RECTANGLE D >= 0.05 BY == 0.004 }\n";
@@ -7596,13 +7600,31 @@ mod tests {
             ((4, 0), rect(0, 0, 90, 4)),
             ((4, 0), rect(0, 100, 40, 104)),
         ];
-        let got = go(deck, &shapes);
-        assert_eq!((&got[0].1, got[0].2, &got[1].1, got[1].2), (&None, 1, &None, 1));
-        for k in [2, 3] {
-            assert!(got[k].1.as_deref().is_some_and(|w| w.contains("readings differ")), "{:?}", got[k]);
-        }
-        assert_eq!((&got[4].1, got[4].2), (&None, 0));
-        assert_eq!((&got[5].1, got[5].2), (&None, 1), "the 90 x 4 kept, the 40 x 4 too short");
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), Some(1), Some(0), Some(1)], "{r:?}");
+    }
+
+    /// Rule: `NOT RECTANGLE L == a ORTHOGONAL ONLY` ("the bar's length is a") passes a bar with either pair of sides
+    /// a long: 110 x 30 and 30 x 110 pass, 100 x 30 does not. `== a BY >= a ORTHOGONAL ONLY` passes 80 x 90
+    /// and 90 x 80, not 70 x 90. A single comparison other than == is not run.
+    #[test]
+    fn rectangle_by_one_length_and_orthogonal_only() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { NOT RECTANGLE A == 0.11 ORTHOGONAL ONLY }\nR2 { RECTANGLE A == 0.11 }\n\
+                    R3 { NOT RECTANGLE B == 0.08 BY >= 0.08 ORTHOGONAL ONLY }\nR4 { RECTANGLE A > 0.11 }\nR5 { RECTANGLE C == 0.05 }\n\
+                    R6 { RECTANGLE C == 0.05 ORTHOGONAL ONLY }\nLAYER C 3\n";
+        let shapes = vec![
+            ((1, 0), rect(0, 0, 110, 30)),
+            ((1, 0), rect(200, 0, 230, 110)),
+            ((1, 0), rect(400, 0, 500, 30)),
+            ((2, 0), rect(0, 0, 80, 90)),
+            ((2, 0), rect(200, 0, 290, 80)),
+            ((2, 0), rect(400, 0, 470, 90)),
+            ((3, 0), vec![(0, 0), (40, 30), (25, 50), (-15, 20)]), // sides 50 and 25, tilted
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(1), None, Some(1), Some(0)], "{r:?}");
     }
 
     /// Rule (Euclidean `== d REGION`): a parallel pair facing over a run is at d over that run alone, so the region
@@ -7737,7 +7759,7 @@ mod tests {
     /// form is refused in X.
     #[test]
     fn a_refusal_names_the_innermost_deck_layer() {
-        let deck = "LAYER A 1\nX = SHRINK A LEFT BY 0.01 RIGHT BY 0.01\nY = X OR A\nR { Y }\nS { SHRINK A LEFT BY 0.01 RIGHT BY 0.01 }\n";
+        let deck = "LAYER A 1\nX = SHRINK A LEFT BY 0.01 LEFT BY 0.01\nY = X OR A\nR { Y }\nS { SHRINK A LEFT BY 0.01 LEFT BY 0.01 }\n";
         let got = go(deck, &[((1, 0), rect(0, 0, 100, 100))]);
         let why = got[0].1.as_deref().unwrap();
         assert!(why.ends_with(" [in layer X]") && why.matches("[in layer").count() == 1, "{why}");
@@ -9995,7 +10017,7 @@ mod tests {
     /// Rule (interpretation, as on orthogonal shapes): RECTANGLE keeps rectangles at any angle (ORTHOGONAL ONLY
     /// the orthogonal ones); with sizes the sides compare exactly (squared). A 30 x 40 rectangle tilted (sides
     /// (24, 18) and (-24, 32)), a diamond with sides of 50 sqrt(2) (no whole length: a 50 x 50 constraint misses
-    /// it), a triangle. `== 30 BY == 40` on the tilted one: which side is first is not settled, not run.
+    /// it), a triangle. `== 30 BY == 40` keeps the tilted one: either pair of sides may be the first.
     #[test]
     fn rectangle_on_angled_polygons() {
         let deck = "LAYER A 1\nLAYER B 2\nR1 { RECTANGLE A }\nR2 { RECTANGLE A ORTHOGONAL ONLY }\nR3 { NOT RECTANGLE A }\n\
@@ -10008,8 +10030,7 @@ mod tests {
         ];
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
-        assert_eq!(c[..5], [Some(2), Some(0), Some(1), Some(0), Some(1)], "{r:?}");
-        assert!(r[5].1.as_deref().unwrap_or("").contains("tilted rectangle"), "{r:?}");
+        assert_eq!(c, [Some(2), Some(0), Some(1), Some(0), Some(1), Some(1)], "{r:?}");
     }
 
     /// Rule (as on orthogonal shapes): ENCLOSE RECTANGLE on angled polygons. An octagon 300 across holds a 100 x
@@ -10207,9 +10228,8 @@ mod tests {
         assert_eq!(c, [Some(1), Some(1)], "orthogonal only: {r:?}");
     }
 
-    /// Rule: NOT RECTANGLE L >= a BY >= b keeps every shape that is not a rectangle at least a by b. The side
-    /// readings (shorter/longer, x/y, either orientation) agree on a 2 x 5 rectangle standing up (kept out), a 1 x 5
-    /// (kept) and an L (kept); a 5 x 3 lying down splits them (x/y says no) and is not run.
+    /// Rule: NOT RECTANGLE L >= a BY >= b keeps every shape that is not a rectangle at least a by b,
+    /// whichever way it lies: a 2 x 5 standing up and a 5 x 3 lying down are kept out, a 1 x 5 and an L are kept.
     #[test]
     fn not_rectangle_lower_bounds() {
         let deck = "LAYER A 1\nLAYER B 2\nR1 { NOT RECTANGLE A >= 2 BY >= 4.5 }\nR2 { NOT RECTANGLE B >= 2 BY >= 4.5 }\n";
@@ -10221,7 +10241,7 @@ mod tests {
         ];
         let r = go(deck, &shapes);
         assert_eq!((r[0].1.clone(), r[0].2), (None, 2), "{r:?}");
-        assert!(r[1].1.as_deref().unwrap_or("").contains("side readings differ"), "{r:?}");
+        assert_eq!((r[1].1.clone(), r[1].2), (None, 0), "{r:?}");
     }
 
     /// Rule: HOLES L EMPTY (no INNER; EMPTY read as a word, not a layer) is the holes holding no shape of L: a ring's
@@ -10266,6 +10286,39 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(0)], "{r:?}");
+    }
+
+    /// Rule: FLOOR, CEIL and SQRT in a parenthesised constant: (floor(70/sqrt(2))/1000) is 0.049 and
+    /// (ceil(48.1)/1000) too. A 10 square grown by 49 inside a wide box: 108 on a side, area 0.011664. An unknown function
+    /// is no constant.
+    #[test]
+    fn functions_in_a_constant() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { AREA (SIZE A BY 0.049 INSIDE OF B STEP (floor(70/sqrt(2))/1000)) == 0.011664 }\n\
+                    R2 { AREA (SIZE A BY (ceil(48.1)/1000)) == 0.011664 }\nR3 { SIZE A BY (tan(1)/1000) }\n";
+        let r = go(deck, &[((1, 0), rect(100, 100, 110, 110)), ((2, 0), rect(0, 0, 500, 500))]);
+        assert_eq!([(&r[0].1, r[0].2), (&r[1].1, r[1].2)], [(&None, 1), (&None, 1)], "{r:?}");
+        assert!(r[2].1.is_some(), "{r:?}");
+    }
+
+    /// Rule: GROW and SHRINK move only the sides named, each by its own distance. On an L (arm along the bottom 100 x 20,
+    /// arm up the left 20 x 100): SHRINK LEFT BY 5 RIGHT BY 5 takes 5 off both sides of the upright arm (10 wide) and both
+    /// ends of the lower one, so 90 x 20 + 10 x 80 = 2600; SHRINK BOTTOM BY 5 leaves 100 x 15 + 20 x 80 = 3100;
+    /// SHRINK LEFT BY 20 loses the upright arm: 80 x 20 = 1600. GROW LEFT BY 5 TOP BY 10: 105 x 30 + 25 x 80 = 5150. Two
+    /// boxes 30 apart join under GROW RIGHT BY 30, not under GROW LEFT BY 29.
+    #[test]
+    fn grow_and_shrink_by_side() {
+        let deck = "LAYER A 1\nLAYER B 2\nR1 { AREA (SHRINK A LEFT BY 0.005 RIGHT BY 0.005) == 0.0026 }\nR2 { AREA (A SHRINK BOTTOM BY 0.005) == 0.0031 }\n\
+                    R3 { AREA (SHRINK A LEFT BY 0.02) == 0.0016 }\nR4 { AREA (GROW A LEFT BY 0.005 TOP BY 0.01) == 0.00515 }\n\
+                    R5 { GROW B RIGHT BY 0.03 }\nR6 { B GROW LEFT BY 0.029 }\nR7 { GROW C LEFT BY 0.01 }\nLAYER C 3\n";
+        let shapes = vec![
+            ((1, 0), vec![(0, 0), (100, 0), (100, 20), (20, 20), (20, 100), (0, 100)]),
+            ((2, 0), rect(0, 0, 50, 50)),
+            ((2, 0), rect(80, 0, 130, 50)),
+            ((3, 0), vec![(0, 0), (100, 0), (0, 100)]),
+        ];
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(1), Some(1), Some(1), Some(1), Some(2), None], "{r:?}");
     }
 
     /// Rule: PARA ONLY (parallel pairs only) adds nothing to OPPOSITE, whose pairs project and so are parallel;
@@ -10381,9 +10434,8 @@ mod tests {
     }
 
     /// Rule: RECTANGLE keeps the polygons that fill their bounding box, NOT RECTANGLE the rest; NOT RECTANGLE
-    /// == s BY == s keeps all but the s x s squares; with two different sides it runs where every reading of
-    /// which side the first names agrees (short side, x side, either orientation), so not with a rotated
-    /// rectangle in the layout (NR2); EXTENTS is each polygon's
+    /// == s BY == s keeps all but the s x s squares; two different sides are met whichever way the rectangle
+    /// lies, so ND and NR2 agree; EXTENTS is each polygon's
     /// bounding box (an L of 100 x 100 becomes the 100 x 100 square: AREA pinned either side of 0.01).
     #[test]
     fn rectangles_and_extents() {
@@ -10401,7 +10453,7 @@ mod tests {
             got.iter().map(|(n, nr, c)| (n.as_str(), if nr.is_none() { Some(*c) } else { None })).collect();
         assert_eq!(
             simple,
-            [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", Some(2)), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3)), ("NR2", None)],
+            [("RX", Some(2)), ("NR", Some(1)), ("NS", Some(2)), ("ND", Some(2)), ("E1", Some(2)), ("E2", Some(3)), ("EX", Some(3)), ("NR2", Some(2))],
             "E1: the 50 square and 50 x 100 are under 0.01, the L's extent (0.01) is not; {got:?}"
         );
     }
