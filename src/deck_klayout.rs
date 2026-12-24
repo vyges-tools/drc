@@ -684,13 +684,27 @@ impl Tr<'_> {
         let (_, opts) = check_head(its).expect("a measurement has a comparison");
         let on: Vec<usize> = (0..ops.len()).filter(|&k| bare_group(ops[k]) || matches!(ops[k], Item::Bracket(_))).collect();
         let [target] = on[..] else { return refuse("both operands marked") };
+        let mut opts = opts;
+        // [NOT] CONNECTED: only pairs whose two shapes are on one net (NOT: on two)
+        let mut of_nets = String::new();
+        if let Some(k) = opts.iter().position(|o| o == "CONNECTED").filter(|_| kind == "EXT") {
+            let not = k > 0 && opts[k - 1] == "NOT";
+            opts.drain(k - usize::from(not)..=k);
+            let (nets, names) = self.nets_here()?;
+            let mut of = Vec::new();
+            for o in [ops[0], ops[ops.len() - 1]] {
+                let o = if let Item::Bracket(g) = o { Item::Group(g.clone()) } else { o.clone() };
+                let Some(n) = self.net_layer(&o, &names) else { return refuse("shapes whose nets are not known") };
+                of.push(n);
+            }
+            of_nets = format!(", nets=({nets}, \"{}\", \"{}\", {})", of[0], of[1], if not { "False" } else { "True" });
+        }
         // ENC under a limit without OPPOSITE: to the nearest point (`<=` has no counterpart: the distance is no whole number)
         let near = kind == "ENC" && !opts.iter().any(|o| o == "OPPOSITE");
         if near && (its.iter().any(|i| matches!(i, Item::Cmp(c) if c != "<")) || opts.iter().any(|o| o != "ABUT < 90")) || !near && !opts.iter().any(|o| o == "OPPOSITE") {
             return refuse("marked, without OPPOSITE");
         }
         // a least shared run
-        let mut opts = opts;
         let mut run = None;
         if let Some(k) = opts.iter().position(|o| o.starts_with("PROJ >= ")) {
             run = opts.remove(k)["PROJ >= ".len()..].parse::<f64>().ok().map(|v| self.units(v));
@@ -735,7 +749,7 @@ impl Tr<'_> {
         let py = |b: bool| if b { "True" } else { "False" };
         Ok((
             format!(
-                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {}{}{})",
+                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {}{}{}{of_nets})",
                 vs[0],
                 vs.get(1).map_or("None", |v| v),
                 py(bare_group(ops[target])),
@@ -1452,9 +1466,9 @@ def everything():
     return db.Region(b.transformed(T)) if not b.empty() else db.Region()
 
 
-def measured(kind, a, b, target, rest, d, least, abut, every, run=None, near=False):
+def measured(kind, a, b, target, rest, d, least, abut, every, run=None, near=False, nets=None):
     """The parts of the edges of the target operand in a pair under d apart (and at least so far), square across (near: to the
-    nearest point); rest: the others."""
+    nearest point); rest: the others; nets: only pairs of two shapes on one net, or on two."""
     ea, eb = edges_of(a), None if b is None else edges_of(b)
     whole = eb if target else ea
     more = {"metrics": db.Region.Euclidian if near else db.Region.Projection, "zero_distance_mode": db.Region.NeverIncludeZeroDistance}
@@ -1476,12 +1490,17 @@ def measured(kind, a, b, target, rest, d, least, abut, every, run=None, near=Fal
         p = p.with_distance(least, d, False)
     if run is not None:
         p = longer_run(p, run)
+    if nets is not None:
+        p = nets[0].pairs(p, *nets[1:])
     parts = p.edges() if b is None else p.second_edges() if target else p.first_edges()
     if abut and b is not None and kind != "INT":
         s, on = (1 if kind == "ENC" else -1), by_way(eb)
         for k, x in by_way(ea).items():
             if (s * k[0], s * k[1]) in on:
-                parts += x & on[(s * k[0], s * k[1])]
+                shared = x & on[(s * k[0], s * k[1])]
+                if nets is not None and not shared.is_empty():
+                    raise RuntimeError("the nets of abutting shapes")
+                parts += shared
     return whole - parts if rest else whole & parts
 
 

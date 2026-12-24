@@ -838,6 +838,27 @@ struct NetValues {
 }
 
 impl Nets {
+    /// The net of the polygon of `name` with the edge `s`: the one at the point one unit inside from its middle.
+    fn beside(&self, form: &str, name: &str, s: [i32; 4]) -> Result<usize, String> {
+        let (m, _, net, of) = self.layers.get(name).ok_or_else(|| self.absent(form, name))?;
+        if s[0] == s[2] && s[1] == s[3] {
+            return Err(format!("form not run: {form} CONNECTED on a corner point-touch"));
+        }
+        let e = Edge { a: (s[0], s[1]), b: (s[2], s[3]) };
+        let (ox, oy) = crate::drc::outward_edge(&e);
+        let (mx, my) = ((s[0] + s[2]) / 2 - ox as i32, (s[1] + s[3]) / 2 - oy as i32);
+        let j = m
+            .idx
+            .overlaps(&Rect { x0: mx, y0: my, x1: mx + 1, y1: my + 1 })
+            .into_iter()
+            .find(|&j| {
+                let t = m.tiles[j as usize];
+                t.x0 <= mx && mx < t.x1 && t.y0 <= my && my < t.y1
+            })
+            .ok_or_else(|| format!("form not run: {form} with an edge not found on its layer"))?;
+        Ok(net[of[j as usize]])
+    }
+
     /// Why a layer has no tiles in the connectivity: it holds angled shapes, or no CONNECT names it.
     fn absent(&self, form: &str, name: &str) -> String {
         if self.angled.contains_key(name) {
@@ -3601,35 +3622,13 @@ impl Ctx<'_> {
                         })
                         .collect::<Result<_, _>>()?;
                     let (na, nb) = (names[0].clone(), names.last().expect("one operand or two").clone());
-                    let net_at = |name: &str, s: [i32; 4]| -> Result<usize, String> {
-                        let (_, _, net, of) = nets.layers.get(name).ok_or_else(|| nets.absent(&form, name))?;
-                        if s[0] == s[2] && s[1] == s[3] {
-                            return Err(format!("form not run: {form} CONNECTED on a corner point-touch"));
-                        }
-                        // the point one unit inside the shape from the edge's middle
-                        let e = Edge { a: (s[0], s[1]), b: (s[2], s[3]) };
-                        let (ox, oy) = crate::drc::outward_edge(&e);
-                        let (mx, my) = ((s[0] + s[2]) / 2 - ox as i32, (s[1] + s[3]) / 2 - oy as i32);
-                        let m = &nets.layers[name].0;
-                        let q = Rect { x0: mx, y0: my, x1: mx + 1, y1: my + 1 };
-                        let j = m
-                            .idx
-                            .overlaps(&q)
-                            .into_iter()
-                            .find(|&j| {
-                                let t = m.tiles[j as usize];
-                                t.x0 <= mx && mx < t.x1 && t.y0 <= my && my < t.y1
-                            })
-                            .ok_or_else(|| format!("form not run: {form} with an edge not found on its layer"))?;
-                        Ok(net[of[j as usize]])
-                    };
                     let mut kept = Vec::new();
                     for m in r {
                         if let Marker::Edges { a, b, value } = m {
                             if value == 0 && a == b {
                                 return Err(format!("form not run: {form} CONNECTED on abutting or crossing shapes"));
                             }
-                            if (net_at(&na, a)? == net_at(&nb, b)?) == same {
+                            if (nets.beside(&form, &na, a)? == nets.beside(&form, &nb, b)?) == same {
                                 kept.push(m);
                             }
                         } else {
@@ -4403,7 +4402,14 @@ impl Ctx<'_> {
         let form = level_form(its);
         let refuse = |why: &str| Err(format!("form not run: {form} giving edges of one operand, {why}"));
         let (kind, ops) = measurement(its).expect("the caller checked");
-        let (_, opts) = check_head(its).expect("a measurement has a comparison");
+        let (_, mut opts) = check_head(its).expect("a measurement has a comparison");
+        // [NOT] CONNECTED: only pairs whose two shapes are on one net (NOT: on two)
+        let mut conn = None;
+        if let Some(k) = opts.iter().position(|o| o == "CONNECTED").filter(|_| kind == "EXT") {
+            let not = k > 0 && opts[k - 1] == "NOT";
+            opts.drain(k - usize::from(not)..=k);
+            conn = Some(!not);
+        }
         let mut abut = false;
         for o in &opts {
             match o.as_str() {
@@ -4484,6 +4490,25 @@ impl Ctx<'_> {
         if let ("INT", None, Some(m)) = (kind, &b, &covers[0]) {
             within_one_polygon(&mut pairs, &a, m);
         }
+        if let Some(same) = conn {
+            let nets = self.nets()?;
+            let mut names = Vec::new();
+            for o in &ops {
+                let o = if let Item::Bracket(g) = o { Item::Group(g.clone()) } else { (*o).clone() };
+                let Some(n) = net_source(&o, &|n| nets.layers.contains_key(n) || nets.angled.contains_key(n)) else { return refuse("CONNECTED on shapes whose nets are not known") };
+                names.push(n);
+            }
+            let of = b.as_deref().unwrap_or(&a);
+            let ends = |e: &Edge| [e.a.0, e.a.1, e.b.0, e.b.1];
+            let mut kept = Vec::new();
+            for p in pairs {
+                let (na, nb) = (nets.beside(&form, &names[0], ends(&a[p.a]))?, nets.beside(&form, &names[names.len() - 1], ends(&of[p.b]))?);
+                if (na == nb) == same {
+                    kept.push(p);
+                }
+            }
+            pairs = kept;
+        }
         let mut parts = match &b {
             Some(b) if target == 1 => {
                 for p in &mut pairs {
@@ -4512,7 +4537,11 @@ impl Ctx<'_> {
                     let covers: HashMap<_, EdgeCover> = by_way.iter().map(|(k, v)| (*k, EdgeCover::new(v))).collect();
                     for e in on {
                         if let Some(c) = covers.get(&way(&e)) {
-                            parts.extend(c.and(&e));
+                            let shared = c.and(&e);
+                            if conn.is_some() && !shared.is_empty() {
+                                return refuse("CONNECTED on abutting shapes");
+                            }
+                            parts.extend(shared);
                         }
                     }
                 }
@@ -8787,6 +8816,28 @@ mod tests {
         let r = go(deck, &shapes);
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         assert_eq!(c, [Some(1), Some(1), Some(2)], "{r:?}");
+    }
+
+    /// Rule: the same for the edges of one operand: `EXT [A] B ... NOT CONNECTED` gives those of A near a B on another net. A
+    /// at 50 from two B bars, one of them joined to it through C; the bars are 500 and 300 long.
+    #[test]
+    fn marked_operand_not_connected() {
+        let rules = |a: &str| {
+            format!(
+                "LAYER A 1\nLAYER C 2\nLAYER B 3\nCONNECT A C\nCONNECT B C\n\
+                 R1 {{ E = EXT [A] B < 0.06 {a} OPPOSITE NOT CONNECTED\nLENGTH E == 0.3 }}\nR2 {{ E = EXT [A] B < 0.06 {a} OPPOSITE CONNECTED\nLENGTH E == 0.5 }}\n\
+                 R3 {{ EXT [A] B < 0.06 {a} OPPOSITE }}\nR4 {{ EXT A [B] < 0.06 {a} OPPOSITE NOT CONNECTED }}\nR5 {{ E = EXT (A) B < 0.06 {a} OPPOSITE NOT CONNECTED\nLENGTH E == 0.2 }}\n\
+                 R6 {{ EXT [B] < 0.3 {a} OPPOSITE NOT CONNECTED }}\nR7 {{ EXT [(A AND C)] B < 0.12 {a} OPPOSITE NOT CONNECTED }}\n"
+            )
+        };
+        let mut shapes = vec![((3, 0), rect(0, 0, 100, 500)), ((1, 0), rect(150, 0, 250, 500)), ((3, 0), rect(300, 0, 400, 300)), ((2, 0), rect(50, 400, 200, 450))];
+        let count = |shapes: &[_], a: &str| go(&rules(a), shapes).iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect::<Vec<Option<usize>>>();
+        assert_eq!(count(&shapes, ""), [Some(1), Some(1), Some(2), Some(1), Some(1), Some(2), None], "R7: A and C are both in the connectivity");
+        assert_eq!(count(&shapes, "ABUT < 90"), [Some(1), Some(1), Some(2), Some(1), Some(1), Some(2), None]);
+        // a B on the edge of A: with ABUT < 90 their nets are not settled
+        shapes.push(((3, 0), rect(150, 500, 250, 600)));
+        assert_eq!(count(&shapes, "ABUT < 90")[0], None);
+        assert_eq!(count(&shapes, "")[0], Some(1), "not asked for");
     }
 
     /// Rule (as on orthogonal shapes): a layer with angled shapes joins the connectivity, its polygons joining
