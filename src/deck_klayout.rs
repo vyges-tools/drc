@@ -623,6 +623,21 @@ impl Tr<'_> {
                 let (pairs, kind) = self.check("EXT L L <= n OPPOSITE", &ops, &nums[1..2]).unwrap_or_else(|| Err(format!("not translated: {form}")))?;
                 Ok((format!("longer_run({pairs}.with_distance({}, {}, False), {})", self.units(nums[0]).max(1), self.units(nums[1]) + 1, self.units(nums[2])), kind))
             }
+            // the pairs square across whose shared run is within limits (they are parallel already)
+            f if (f.starts_with("EXT L ") || f.starts_with("INT L ")) && f.contains(" OPPOSITE") && f.contains(" PROJ ") && !f.contains(" NOT PROJ ") => {
+                let refuse = || Err(format!("not translated: {form}"));
+                let Some((plain, run)) = f.split_once(" PROJ ") else { return refuse() };
+                let plain = plain.strip_suffix(" PARA ONLY").unwrap_or(plain);
+                let k = run.split(' ').filter(|x| *x == "n").count();
+                if run.split(' ').count() != 2 * k || k >= nums.len() {
+                    return refuse();
+                }
+                let (first, last) = nums.split_at(nums.len() - k);
+                let (lo, hi) = self.limits(run, last, self.per_um)?;
+                let (pairs, kind) = self.check(plain, &ops, first).unwrap_or_else(refuse)?;
+                let (pairs, end) = pairs.strip_suffix(".polygons()").map_or((&pairs[..], ""), |p| (p, ".polygons()"));
+                Ok((format!("longer_run({pairs}, {lo}, {hi}){end}"), kind))
+            }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
     }
@@ -672,6 +687,15 @@ impl Tr<'_> {
         if !opts.iter().any(|o| o == "OPPOSITE") {
             return refuse("marked, without OPPOSITE");
         }
+        // a least shared run
+        let mut opts = opts;
+        let mut run = None;
+        if let Some(k) = opts.iter().position(|o| o.starts_with("PROJ >= ")) {
+            run = opts.remove(k)["PROJ >= ".len()..].parse::<f64>().ok().map(|v| self.units(v));
+            if run.is_none() {
+                return refuse("marked, the limit of PROJ");
+            }
+        }
         if let Some(o) = opts.iter().find(|o| !["OPPOSITE", "SYMMETRIC", "MEASURE", "ALL", "ABUT > 0 < 90", "ABUT < 90", "ABUT == 0"].contains(&o.as_str())) {
             return refuse(&format!("marked, option {o}"));
         }
@@ -709,13 +733,14 @@ impl Tr<'_> {
         let py = |b: bool| if b { "True" } else { "False" };
         Ok((
             format!(
-                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {})",
+                "measured(\"{kind}\", {}, {}, {target}, {}, {d}, {}, {}, {}{})",
                 vs[0],
                 vs.get(1).map_or("None", |v| v),
                 py(bare_group(ops[target])),
                 if lo > 0 { lo.to_string() } else { "None".into() },
                 py(abut),
-                py(every)
+                py(every),
+                run.map_or(String::new(), |r| format!(", {r}"))
             ),
             Kind::Edges,
         ))
@@ -1304,12 +1329,13 @@ def coin_side(a, b, same, want):
     return out
 
 
-def longer_run(pairs, n):
-    """The pairs of edges square across from each other that share a run of n or more."""
+def longer_run(pairs, least, under=None):
+    """The pairs of edges square across from each other that share a run of at least so much, and under so much."""
     out = db.EdgePairs()
     for q in pairs.each():
         a, b = q.first.bbox(), q.second.bbox()
-        if (min(a.right, b.right) - max(a.left, b.left) if a.height() == 0 else min(a.top, b.top) - max(a.bottom, b.bottom)) >= n:
+        run = min(a.right, b.right) - max(a.left, b.left) if a.height() == 0 else min(a.top, b.top) - max(a.bottom, b.bottom)
+        if (least is None or run >= least) and (under is None or run < under):
             out.insert(q)
     return out
 
@@ -1423,7 +1449,7 @@ def everything():
     return db.Region(b.transformed(T)) if not b.empty() else db.Region()
 
 
-def measured(kind, a, b, target, rest, d, least, abut, every):
+def measured(kind, a, b, target, rest, d, least, abut, every, run=None):
     """The parts of the edges of the target operand in a pair under d apart (and at least so far), square across; rest: the others."""
     ea, eb = edges_of(a), None if b is None else edges_of(b)
     whole = eb if target else ea
@@ -1444,6 +1470,8 @@ def measured(kind, a, b, target, rest, d, least, abut, every):
         p = fa.width_check(d, **more) if kind == "INT" else fa.space_check(d, **more)
     if least is not None:
         p = p.with_distance(least, d, False)
+    if run is not None:
+        p = longer_run(p, run)
     parts = p.edges() if b is None else p.second_edges() if target else p.first_edges()
     if abut and b is not None and kind != "INT":
         s, on = (1 if kind == "ENC" else -1), by_way(eb)
@@ -2048,5 +2076,20 @@ mod tests {
             assert!(line(r).contains("NeverIncludeZeroDistance") && !line(r).contains("WhenOverlapping"), "{}", line(r));
         }
         assert!(line("R.03").contains("IncludeZeroDistanceWhenTouching"), "{}", line("R.03"));
+    }
+
+    /// PROJ after OPPOSITE: limits on the run a pair shares, for the pairs, their region, and the parts of a marked operand.
+    #[test]
+    fn limits_on_the_shared_run() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { INT A == 0.02 OPPOSITE REGION PARA ONLY PROJ < 0.05 }\nR.02 { INT [A] >= 0.02 <= 0.03 OPPOSITE PROJ >= 0.1 }\n\
+                    R.03 { EXT A B < 0.03 OPPOSITE PROJ >= 0.02 < 0.05 }\nR.21 { EXT A B < 0.03 OPPOSITE NOT PROJ }\nR.22 { EXT A < 0.03 PROJ > 0 }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in [", None, 50).polygons())", "0, False, 31, 20, False, False, 100)", ", 20, 50))"] {
+            assert!(got.script.contains(has), "{has}\n{}", got.script);
+        }
     }
 }
