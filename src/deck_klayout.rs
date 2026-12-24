@@ -189,6 +189,9 @@ impl Tr<'_> {
         }
         let its = &quoted[..];
         let form = level_form(its);
+        if form.contains("INTERSECTING ONLY") {
+            return self.at_corners(its, &form);
+        }
         // a measured layer's bare name in parentheses asks for its edges that are NOT measured, one in brackets for those that are
         if measurement(its).is_some() && its.iter().any(|i| bare_group(i) || matches!(i, Item::Bracket(_))) {
             return self.marked(its, &form);
@@ -455,6 +458,39 @@ impl Tr<'_> {
             }
             f => self.check(f, &ops, &nums).unwrap_or_else(|| Err(format!("not translated: {form}"))),
         }
+    }
+
+    /// `EXT|INT A < n ABUT == 90 INTERSECTING ONLY`: the square corners themselves, EXT the inner ones (open to the outside), INT
+    /// the outer ones. `[A]` gives the two edge ends at each, no longer than n; REGION EXTENTS the square between them, REGION
+    /// the triangle.
+    fn at_corners(&mut self, its: &[Item], form: &str) -> Result<(String, Kind), String> {
+        let refuse = || Err(format!("not translated: {form}"));
+        let has = |w: &str| form.split(' ').any(|x| x == w);
+        let t: Vec<&str> = form.split(' ').filter(|x| !["REGION", "EXTENTS"].contains(x)).collect();
+        let [kind @ ("EXT" | "INT"), of @ ("L" | "[..]"), "<" | "<=", "n", "ABUT", "==", "n", "INTERSECTING", "ONLY"] = t[..] else { return refuse() };
+        let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
+        let what = match (of == "[..]", has("REGION"), has("EXTENTS")) {
+            (true, false, false) => "ends",
+            (false, true, true) => "squares",
+            (false, true, false) => "triangles",
+            (false, false, false) => "corners",
+            _ => return refuse(),
+        };
+        if nums.len() != 2 || nums[1] != 90.0 {
+            return refuse();
+        }
+        let a = match its.iter().find(|i| matches!(i, Item::Layer(_) | Item::Group(_) | Item::Bracket(_))) {
+            Some(Item::Group(g) | Item::Bracket(g)) => self.expr(g).map(|(c, k)| (self.fresh(c), k))?,
+            Some(o) => self.operand(o)?,
+            None => return refuse(),
+        };
+        let (a, Kind::Region) = a else { return Err(format!("not translated: {form} (on an edge layer)")) };
+        let kind_out = match what {
+            "ends" => Kind::Edges,
+            "corners" => Kind::Pairs,
+            _ => Kind::Region,
+        };
+        Ok((format!("at_corners({a}, \"{kind}\", {}, \"{what}\")", self.units(nums[0]).max(1)), kind_out))
     }
 
     /// EXT, INT or ENC with one operand marked, giving edges of that operand: `[A]` the measured parts, `(A)` the rest. With
@@ -977,6 +1013,31 @@ def filled(e, o, i):
     return out.merged()
 
 
+def at_corners(a, kind, d, what):
+    """At each square corner of a, inner (EXT) or outer (INT): the ends of its two edges up to d long, or what lies between them."""
+    ends, shapes = [], []
+    for p in a.merged(True, 0).each():
+        for r in [list(p.each_edge(0))] + [list(p.each_edge(h + 1)) for h in range(p.holes())]:
+            for i, y in enumerate(r):
+                x = r[i - 1]
+                u, v = x.d(), y.d()
+                # the shape lies on the right of each edge: a left turn is an inner corner
+                if u.x * v.x + u.y * v.y != 0 or (u.x * v.y - u.y * v.x > 0) != (kind == "EXT") or (u.x and u.y):
+                    continue
+                c = y.p1
+                m, n = min(d, abs(u.x) + abs(u.y)), min(d, abs(v.x) + abs(v.y))
+                s = lambda k: (k > 0) - (k < 0)
+                e = db.Point(c.x - s(u.x) * m, c.y - s(u.y) * m)
+                f = db.Point(c.x + s(v.x) * n, c.y + s(v.y) * n)
+                ends += [db.Edge(e, c), db.Edge(c, f)]
+                shapes.append(db.Polygon([e, c, f]) if what == "triangles" else db.Polygon(db.Box(e, f)))
+    if what == "ends":
+        return raw_edges(ends)
+    if what == "corners":  # one result each
+        return db.EdgePairs([db.EdgePair(x, y) for x, y in zip(ends[::2], ends[1::2])])
+    return db.Region(shapes).merged()
+
+
 def everything():
     """The box around every shape drawn, on a layer of the deck or not."""
     b = db.Box()
@@ -1409,6 +1470,22 @@ mod tests {
             "\"TOUCH\", \">=\", 1, True)", "\"ENCLOSE\", \"<\", 3, True)", "\"POINTS\", \"==\", 1, True)", "emit(\"R.08\", everything())", "turning(",
             "filled(", ", 0, 10)", "v1.sized(20).sized(-20)",
         ] {
+            assert!(got.script.contains(has), "{has}\n{}", got.script);
+        }
+    }
+
+    /// INTERSECTING ONLY: the corners themselves, in each way they can be given.
+    #[test]
+    fn corners_alone() {
+        let deck = "PRECISION 1000\nLAYER A 1\nLAYER B 2\n\
+                    R.01 { EXT [A] < 0.01 ABUT == 90 INTERSECTING ONLY }\nR.02 { INT A <= 0.01 ABUT == 90 INTERSECTING ONLY REGION EXTENTS }\n\
+                    R.03 { INT A < 0.01 ABUT == 90 REGION INTERSECTING ONLY }\nR.04 { EXT A < 0.01 ABUT == 90 INTERSECTING ONLY }\n\
+                    R.21 { EXT A < 0.01 ABUT < 90 INTERSECTING ONLY }\nR.22 { EXT A B < 0.01 ABUT == 90 INTERSECTING ONLY }\n";
+        let got = emit_deck(deck, &["R."]);
+        for (r, why) in &got.rules {
+            assert_eq!(why.is_some(), r.starts_with("R.2"), "{r}: {why:?}");
+        }
+        for has in ["\"EXT\", 10, \"ends\")", "\"INT\", 10, \"squares\")", "\"INT\", 10, \"triangles\")", "\"EXT\", 10, \"corners\")"] {
             assert!(got.script.contains(has), "{has}\n{}", got.script);
         }
     }
