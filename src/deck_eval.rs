@@ -79,11 +79,14 @@ pub const FORMS: &[&str] = &[
     "DFM PROPERTY L L... OVERLAP ABUT ALSO MULTI [name = expression]... (no limit, no division: the first layer)",
     "EXTENT",
     "HOLES INNER L (as HOLES L INNER)",
-    "EXPAND TEXT s|n L BY n (no such label)",
+    "EXPAND TEXT s|n L BY n [PRIMARY ONLY] (`?` in a name: any run of characters; a variable may list names)",
     "VERTEX L cmp n [cmp n] (polygons with no hole, no angled edge)",
     "L WITH WIDTH == n, WITH WIDTH L == n (rectangles, and polygons with no part that wide)",
     "EXTENTS L CENTERS n (where the square lands on the grid)",
     "MERGE L BY - n (the merged layer; an interpretation)",
+    "[NOT] NET L name..., L [NOT] NET name... (polygons on the nets with these labels; `?` in a quoted name: any run of characters)",
+    "PATHCHK POWER [PORTS ALSO] [L] POWERNAME name... (only where no net has such a name: nothing)",
+    "L [NOT] INTERACT L cmp n BY NET (the nets met are counted, not the polygons)",
     "L INTERACT L",
     "L INTERACT L SINGULAR ALSO",
     "L NOT INTERACT L",
@@ -192,9 +195,12 @@ fn net_origin(its: &[Item]) -> Option<String> {
     match its {
         [one] => of(one),
         [Item::Words(w), l] if w[..] == ["COPY"] => of(l),
-        [Item::Words(w), l, ..] if w[..] == ["NET", "AREA", "RATIO"] => of(l),
+        [Item::Words(w), l, ..] if w[..] == ["NET", "AREA", "RATIO"] || w[..] == ["NET"] || w[..] == ["NOT", "NET"] => of(l),
         [l, Item::Words(w), ..] => {
             let op = if w[0] == "NOT" { w.get(1).map_or("NOT", String::as_str) } else { w[0].as_str() };
+            if op == "NET" {
+                return of(l);
+            }
             let keeps = ["AND", "NOT", "INTERACT", "INSIDE", "OUTSIDE", "ENCLOSE", "TOUCH", "CUT"].contains(&op);
             (keeps && w.get(1).map(String::as_str) != Some("EDGE") && w.get(2).map(String::as_str) != Some("EDGE")).then(|| of(l))?
         }
@@ -816,6 +822,12 @@ pub(crate) struct Ctx<'a> {
     /// (an empty entry is a DISCONNECT); with DRC INCREMENTAL CONNECT YES those before the statement evaluated, otherwise all
     pub connects: Vec<Vec<String>>,
     pub conn: usize,
+    /// `ATTACH textlayer layer`: a label of the text layer on a polygon of the layer names its net
+    attach: Vec<(String, String)>,
+    /// the variables that list names: `VARIABLE V "a" "b"`
+    name_lists: &'a HashMap<String, Vec<String>>,
+    /// the labels of each net, by connectivity seen
+    net_labels: HashMap<usize, Arc<BTreeMap<usize, BTreeSet<String>>>>,
     /// per deck-level definition, the CONNECTs before it
     pub def_conn: HashMap<String, usize>,
     /// values carried by the ACCUMULATE outputs this rule has read
@@ -832,6 +844,8 @@ pub(crate) struct Nets {
     layers: HashMap<String, NetLayer>,
     /// a layer holding angled shapes -> its exact polygons and the net of each
     angled: HashMap<String, (Arc<Vec<Polygon>>, Vec<usize>)>,
+    /// the lower layers of a soft connection with a shape reached by two nets, or not looked at: no net is right for it
+    torn: BTreeSet<String>,
 }
 
 /// How the error for a definition met again while it is being evaluated ends, after the name.
@@ -883,9 +897,29 @@ enum SelNet {
     Exact(Arc<Vec<Polygon>>, Vec<usize>),
 }
 
+impl SelNet {
+    /// The polygons on the nets asked for.
+    fn kept(&self, want: impl Fn(usize) -> bool) -> Value {
+        match self {
+            SelNet::Tiles((_, ts, net, _)) => {
+                let kept: Vec<Rect> = ts.iter().zip(net).filter(|(_, n)| want(**n)).flat_map(|(t, _)| t.iter().copied()).collect();
+                Value::Poly(Arc::new(Merged::from_tiles(&kept)))
+            }
+            SelNet::Exact(ps, net) => angled_value(ps.iter().zip(net).filter(|(_, n)| want(**n)).map(|(p, _)| p.clone()).collect()),
+        }
+    }
+}
+
+/// The layers a `CONNECT a b c...` without BY joins: the first with each of the others (decks list a contact and every
+/// kind of diffusion it lands on), and each with the next.
+fn connected_pairs(c: &[String]) -> Vec<(&String, &String)> {
+    let first = c.iter().skip(2).map(|b| (&c[0], b));
+    c.windows(2).map(|w| (&w[0], &w[1])).chain(first).collect()
+}
+
 /// The pairs (piece of `a`, piece of `b`) sharing area, where `a` or `b` holds angled shapes (exact). A piece is
-/// the polygons of one connected part of a layer.
-fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize, usize)>, String> {
+/// the polygons of one connected part of a layer. `side`: or sharing a length of side.
+fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>], side: bool) -> Result<Vec<(usize, usize)>, String> {
     let bx = |ps: &[Polygon]| ps.iter().map(hull_box).reduce(|u, v| Rect { x0: u.x0.min(v.x0), y0: u.y0.min(v.y0), x1: u.x1.max(v.x1), y1: u.y1.max(v.y1) });
     let bb: Vec<Option<Rect>> = b.iter().map(|q| bx(q)).collect();
     let mut out = Vec::new();
@@ -893,8 +927,9 @@ fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize,
         let Some(pb) = bx(p) else { continue };
         for (j, q) in b.iter().enumerate() {
             let Some(qb) = bb[j] else { continue };
-            if pb.x0.max(qb.x0) < pb.x1.min(qb.x1) && pb.y0.max(qb.y0) < pb.y1.min(qb.y1)
-                && !ba::boolean_polygons(p, q, Op::And).map_err(refused)?.is_empty()
+            let boxes_overlap = pb.x0.max(qb.x0) < pb.x1.min(qb.x1) && pb.y0.max(qb.y0) < pb.y1.min(qb.y1);
+            if (boxes_overlap && !ba::boolean_polygons(p, q, Op::And).map_err(refused)?.is_empty())
+                || (side && boxes_meet(&pb, &qb) && p.iter().any(|x| contact_angled(x, q).0))
             {
                 out.push((i, j));
             }
@@ -1051,6 +1086,28 @@ impl<'a> Ctx<'a> {
 
     /// `NET AREA RATIO`: see the form's comment in `expr`.
     fn net_area_ratio(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        // `a OVER b` between two operands is `a b`
+        if let [head, a, Item::Words(w), b, rest @ ..] = its {
+            if w[..] == ["OVER"] {
+                let v: Vec<Item> = [head, a, b].into_iter().cloned().chain(rest.iter().cloned()).collect();
+                return self.net_area_ratio(&v, form);
+            }
+        }
+        // `a b == 0`: a's polygons on the nets that hold none of b (an interpretation, from decks that find a floating
+        // gate this way, layer after layer: a polygon has an area, so no other net has the ratio 0)
+        if let [_, a, b, Item::Cmp(c), lim] = its {
+            if c == "==" && self.num(lim) == Some(0.0) {
+                let nets = self.nets()?;
+                let held: BTreeSet<usize> = if self.is_empty(b) {
+                    BTreeSet::new()
+                } else {
+                    match self.on_nets(b, &nets, form)? {
+                        SelNet::Tiles((_, _, net, _)) | SelNet::Exact(_, net) => net.into_iter().collect(),
+                    }
+                };
+                return Ok(self.on_nets(a, &nets, form)?.kept(|n| !held.contains(&n)));
+            }
+        }
         let mut layers: Vec<String> = Vec::new();
         // operands written as expressions, under a name of their own
         let mut made: Vec<(String, &[Item])> = Vec::new();
@@ -1094,6 +1151,9 @@ impl<'a> Ctx<'a> {
         let mut extra: HashMap<String, NetLayer> = HashMap::new();
         let mut extra_angled: HashMap<String, (Arc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         for l in &layers {
+            if let Some(x) = self.origin_in(l, &nets).filter(|x| nets.torn.contains(x)) {
+                return Err(format!("form not run: {form} with a shape of {x} softly connected to two nets, or one not looked at"));
+            }
             if !nets.layers.contains_key(l) && !nets.angled.contains_key(l) {
                 let got = match made.iter().find(|m| m.0 == *l) {
                     Some((_, g)) => {
@@ -1125,6 +1185,7 @@ impl<'a> Ctx<'a> {
         let nets = Arc::new(Nets {
             layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect(),
             angled: nets.angled.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra_angled).collect(),
+            torn: nets.torn.clone(),
         });
         let pu = self.per_um;
         // per net: area and perimeter per listed layer
@@ -1303,7 +1364,7 @@ impl<'a> Ctx<'a> {
             let sel = as_polygons(v)?;
             let groups: Vec<Vec<Polygon>> = sel.iter().map(|p| vec![p.clone()]).collect();
             let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); sel.len()];
-            for (i, j) in angled_overlaps(&groups, &xs)? {
+            for (i, j) in angled_overlaps(&groups, &xs, false)? {
                 seen[i].insert(xnet[j]);
             }
             if seen.iter().any(|n| n.len() != 1) {
@@ -1357,10 +1418,209 @@ impl<'a> Ctx<'a> {
         }))
     }
 
+    /// The labels on each net (`ATTACH textlayer layer`: a label of the text layer on a polygon of the layer names its
+    /// net), and the layers whose labels are not read: those holding angled shapes.
+    fn labelled(&self, nets: &Nets) -> (BTreeMap<usize, BTreeSet<String>>, Vec<String>) {
+        let mut named: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut unread = Vec::new();
+        for (text, layer) in &self.attach {
+            // a text layer given another name (A = B) is that layer
+            let mut text = text;
+            for _ in 0..16 {
+                match self.defs.get(text).map(|t| t.as_slice()) {
+                    Some([Tok::Word(b)]) => text = b,
+                    _ => break,
+                }
+            }
+            let Some(srcs) = self.text_map.get(text) else { continue };
+            let mut labels = srcs.iter().flat_map(|k| self.texts.get(k).into_iter().flatten()).peekable();
+            if labels.peek().is_some() && nets.angled.contains_key(layer) {
+                unread.push(layer.clone());
+            }
+            let Some((m, _, net, of)) = nets.layers.get(layer) else { continue };
+            for (x, y, t) in labels {
+                let here = Rect { x0: x - 1, y0: y - 1, x1: x + 1, y1: y + 1 };
+                for i in m.idx.overlaps(&here) {
+                    let u = m.tiles[i as usize];
+                    if u.x0 <= *x && *x <= u.x1 && u.y0 <= *y && *y <= u.y1 {
+                        named.entry(net[of[i as usize]]).or_default().insert(t.trim().to_string());
+                    }
+                }
+            }
+        }
+        (named, unread)
+    }
+
+    /// The polygons of a layer or expression, each with its net: a layer of the connectivity, or whole polygons of
+    /// one selected or cut out of it.
+    fn on_nets(&mut self, it: &Item, nets: &Nets, form: &str) -> Result<SelNet, String> {
+        let unknown = || format!("form not run: {form} of a layer whose nets are not known");
+        let origin = match it {
+            Item::Layer(l) => self.origin_in(l, nets),
+            Item::Group(g) => net_origin(g).and_then(|x| self.origin_in(&x, nets)),
+            _ => None,
+        };
+        if let Some(l) = origin.filter(|l| nets.torn.contains(l)) {
+            return Err(format!("form not run: {form} with a shape of {l} softly connected to two nets, or one not looked at"));
+        }
+        let from = match it {
+            Item::Layer(l) => {
+                if let Some(x) = nets.layers.get(l) {
+                    return Ok(SelNet::Tiles(x.clone()));
+                }
+                if let Some((ps, net)) = nets.angled.get(l) {
+                    return Ok(SelNet::Exact(ps.clone(), net.clone()));
+                }
+                if let Some(x) = self.selected_net_layer(l, nets)? {
+                    return Ok(x);
+                }
+                self.origin_in(l, nets)
+            }
+            Item::Group(g) => net_origin(g).and_then(|x| self.origin_in(&x, nets)),
+            _ => None,
+        };
+        let v = self.value(it)?;
+        let none = match &v {
+            Value::Poly(m) => m.tiles.is_empty(),
+            Value::Angled(ps) => ps.is_empty(),
+            _ => false,
+        };
+        if none {
+            return Ok(SelNet::Tiles((Arc::new(Merged::from_tiles(&[])), Vec::new(), Vec::new(), Vec::new())));
+        }
+        let from = from.ok_or_else(unknown)?;
+        self.pieces_of(v, &from, nets)?.ok_or_else(|| format!("form not run: {form} with a shape not on one net"))
+    }
+
+    /// `NET L name...`: the polygons of L on the nets that carry one of the names as a label, `?` standing for any run
+    /// of characters; `NOT NET`: L's other polygons, those on nets with no label among them. Letter case is not
+    /// looked at (an interpretation), so labels that differ in nothing else are refused.
+    fn on_named_nets(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let [Item::Words(op), of, names @ ..] = its else { return Err(format!("form not run: {form}")) };
+        let nets = self.nets()?;
+        let wanted = self.nets_named(names, &nets, form)?;
+        let keep = op[0] != "NOT";
+        Ok(self.on_nets(of, &nets, form)?.kept(|n| wanted.contains(&n) == keep))
+    }
+
+    /// `PATHCHK POWER [PORTS ALSO] [L] POWERNAME name...`: the polygons (of L) on the nets with a path, through devices, to a
+    /// supply of one of the names. Run only where no net has such a name, and so no net a path to it: nothing.
+    fn no_path_to(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        // with no layer the words run on: PATHCHK POWER ... POWERNAME name
+        let (w, names) = match its {
+            [Item::Words(_), Item::Layer(_), Item::Words(w), names @ ..] | [Item::Words(w), names @ ..] => (w, names),
+            _ => return Err(format!("form not run: {form}")),
+        };
+        let Some(at) = w.iter().position(|x| x == "POWERNAME") else { return Err(format!("form not run: {form}")) };
+        let first = Item::Words(w[at + 1..].to_vec());
+        let names: Vec<Item> = std::iter::once(first).filter(|f| !matches!(f, Item::Words(w) if w.is_empty())).chain(names.iter().cloned()).collect();
+        let nets = self.nets()?;
+        if !self.nets_named(&names, &nets, form)?.is_empty() {
+            return Err(format!("form not run: {form} with such a supply in the layout"));
+        }
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&[]))))
+    }
+
+    /// The nets with one of the names among their labels, see `on_named_nets`.
+    fn nets_named(&mut self, names: &[Item], nets: &Nets, form: &str) -> Result<BTreeSet<usize>, String> {
+        let mut pats: Vec<String> = Vec::new();
+        for x in names {
+            match x {
+                Item::Words(w) => pats.extend(w.iter().map(|v| v.to_ascii_uppercase())),
+                Item::Str(v) | Item::Layer(v) => pats.push(v.to_ascii_uppercase()),
+                _ => return Err(format!("form not run: {form} with a net name not read")),
+            }
+        }
+        if pats.is_empty() {
+            return Err(format!("form not run: {form} without a net name"));
+        }
+        let labels = match self.net_labels.get(&self.conn) {
+            Some(l) => l.clone(),
+            None => {
+                let (named, unread) = self.labelled(nets);
+                if let Some(l) = unread.first() {
+                    return Err(format!("form not run: {form} with labels on {l}, which holds angled shapes"));
+                }
+                let l = Arc::new(named);
+                self.net_labels.insert(self.conn, l.clone());
+                l
+            }
+        };
+        let mut wanted: BTreeSet<usize> = BTreeSet::new();
+        let mut spelt: BTreeMap<String, &String> = BTreeMap::new();
+        for (n, ts) in labels.iter() {
+            for t in ts {
+                let up = t.to_ascii_uppercase();
+                if pats.iter().any(|p| text_matches(p, &up)) {
+                    if spelt.get(&up).is_some_and(|other| *other != t) {
+                        return Err(format!("form not run: {form} with labels that differ only in letter case"));
+                    }
+                    spelt.insert(up, t);
+                    wanted.insert(*n);
+                }
+            }
+        }
+        Ok(wanted)
+    }
+
+    /// `A [NOT] INTERACT B cmp n BY NET`: the polygons of A by the number of different nets of B they meet.
+    fn interact_nets(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let [a, Item::Words(op), b, Item::Cmp(cmp), lim, Item::Words(_)] = its else { return Err(format!("form not run: {form}")) };
+        let lim = self.num(lim).ok_or_else(|| format!("form not run: {form}"))?.round() as i64;
+        let want = op[0] != "NOT";
+        let nets = self.nets()?;
+        let av = self.value(a)?;
+        match (self.on_nets(b, &nets, form)?, av) {
+            (SelNet::Tiles((bm, _, net, of)), Value::Poly(am)) => {
+                let mut kept: Vec<Rect> = Vec::new();
+                for c in components(&am) {
+                    let ts: Vec<Rect> = c.iter().map(|&i| am.tiles[i]).collect();
+                    let mut met: BTreeSet<usize> = BTreeSet::new();
+                    for t in &ts {
+                        for j in bm.idx.within(t, 1, None) {
+                            let u = bm.tiles[j as usize];
+                            let ox = i64::from(t.x1.min(u.x1)) - i64::from(t.x0.max(u.x0));
+                            let oy = i64::from(t.y1.min(u.y1)) - i64::from(t.y0.max(u.y0));
+                            if ox >= 0 && oy >= 0 && (ox > 0 || oy > 0) {
+                                met.insert(net[of[j as usize]]);
+                            }
+                        }
+                    }
+                    if compare(met.len() as i64, cmp, lim) == want {
+                        kept.extend(ts);
+                    }
+                }
+                Ok(Value::Poly(Arc::new(Merged::from_tiles(&kept))))
+            }
+            (bn, av) => {
+                let (bs, net) = match bn {
+                    SelNet::Exact(ps, net) => (ps.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>(), net),
+                    SelNet::Tiles((_, ts, net, _)) => (ts.iter().map(|t| ba::polygons_of_rects(t)).collect(), net),
+                };
+                let ps = as_polygons(av)?;
+                let mut met: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ps.len()];
+                for (p, m) in ps.iter().zip(&mut met) {
+                    let pb = hull_box(p);
+                    for (q, n) in bs.iter().zip(&net) {
+                        if m.contains(n) || !q.iter().any(|x| boxes_meet(&pb, &hull_box(x))) {
+                            continue;
+                        }
+                        let over = !ba::boolean_polygons(std::slice::from_ref(p), q, Op::And).map_err(refused)?.is_empty();
+                        if over || contact_angled(p, q).0 {
+                            m.insert(*n);
+                        }
+                    }
+                }
+                Ok(angled_value(ps.iter().zip(&met).filter(|(_, m)| compare(m.len() as i64, cmp, lim) == want).map(|(p, _)| p.clone()).collect()))
+            }
+        }
+    }
+
     /// The layer of the connectivity a layer is selected from or cut out of, through any number of definitions.
     fn origin_in(&self, name: &str, nets: &Nets) -> Option<String> {
         let mut at = name.to_string();
-        for _ in 0..12 {
+        // decks chain a hundred selections, each from the one before; the end is there for a layer made of itself
+        for _ in 0..4096 {
             if nets.layers.contains_key(&at) || nets.angled.contains_key(&at) {
                 return Some(at);
             }
@@ -1465,7 +1725,7 @@ impl<'a> Ctx<'a> {
         };
         let groups: Vec<Vec<Polygon>> = ps.iter().map(|p| vec![p.clone()]).collect();
         let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ps.len()];
-        for (i, j) in angled_overlaps(&groups, &xs)? {
+        for (i, j) in angled_overlaps(&groups, &xs, false)? {
             seen[i].insert(xnet[j]);
         }
         seen.iter()
@@ -1594,14 +1854,16 @@ impl<'a> Ctx<'a> {
                 .clone()
         };
         for c in &connects {
-            let pairs: Vec<(&String, &String)> = match c.iter().position(|w| w == "BY") {
+            let by = c.iter().position(|w| w == "BY");
+            let pairs: Vec<(&String, &String)> = match by {
                 Some(p) => c[..p].iter().map(|a| (a, &c[p + 1])).collect(),
-                None => c.windows(2).map(|w| (&w[0], &w[1])).collect(),
+                None => connected_pairs(c),
             };
             for (a, b) in pairs {
                 if angled.contains_key(a) || angled.contains_key(b) {
                     let (pa, pb) = (as_exact(a), as_exact(b));
-                    for (i, j) in angled_overlaps(&pa, &pb)? {
+                    // without a contact between them, sharing a length of side joins two shapes too
+                    for (i, j) in angled_overlaps(&pa, &pb, by.is_none())? {
                         let (x, y) = (find(&mut parent, base[a] + i), find(&mut parent, base[b] + j));
                         parent[x] = y;
                     }
@@ -1633,17 +1895,22 @@ impl<'a> Ctx<'a> {
                     join(a, v, false, &mut parent);
                 }
             } else {
-                for w in c.windows(2) {
-                    join(&w[0], &w[1], self.lenient.is_some(), &mut parent);
+                for (a, b) in connected_pairs(c) {
+                    // sharing a length of side is enough: decks cut a gate out of its poly and connect the two again
+                    join(a, b, true, &mut parent);
                 }
             }
         }
         // SCONNECT upper lower [BY contact]: a shape of the lower layer (a well) takes the net of the upper shapes that
         // reach it, through a contact where one is named. One way: two upper nets reaching one well stay two nets,
         // and the well is reported, since it would hide a break in a supply.
+        let mut torn: BTreeSet<String> = BTreeSet::new();
+        // the net a lower shape was given by an earlier statement: another net from a later one is a conflict too
+        let mut given: HashMap<(&String, usize), usize> = HashMap::new();
         for (up, low, by) in &soft {
             let (Some(u), Some(l)) = (layers.get(up), layers.get(low)) else {
                 self.soft_conflicts.push(format!("SCONNECT {up} {low}: angled shapes"));
+                torn.insert(low.clone());
                 continue;
             };
             let hit = |a: &Rect, m: &NetLayer| -> Vec<usize> {
@@ -1665,11 +1932,19 @@ impl<'a> Ctx<'a> {
                         Some(None) => {}
                     }
                 }
-                if seen.len() > 1 {
+                let before = given.get(&(low, j)).copied().map(|n| find(&mut parent, n));
+                if seen.len() == 1 && before.is_some_and(|n| !seen.contains(&n)) {
+                    self.soft_conflicts.push(format!("{low}: one shape reached by a net of {up} and by another net"));
+                    torn.insert(low.clone());
+                } else if seen.len() > 1 {
                     self.soft_conflicts.push(format!("{low}: one shape reached by {} nets of {up}", seen.len()));
+                    torn.insert(low.clone());
                 } else if let Some(&n) = seen.iter().next() {
-                    let x = find(&mut parent, base[low] + j);
-                    parent[x] = n;
+                    if before.is_none() {
+                        let x = find(&mut parent, base[low] + j);
+                        parent[x] = n;
+                        given.insert((low, j), n);
+                    }
                 }
             }
         }
@@ -1680,7 +1955,7 @@ impl<'a> Ctx<'a> {
             if angled.contains_key(sname) || angled.contains_key(b) {
                 let (ps, pb) = (as_exact(sname), as_exact(b));
                 let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ps.len()];
-                for (i, j) in angled_overlaps(&ps, &pb)? {
+                for (i, j) in angled_overlaps(&ps, &pb, false)? {
                     seen[i].insert(find(&mut parent, base[b] + j));
                 }
                 for (i, nets) in seen.iter().enumerate() {
@@ -1720,7 +1995,7 @@ impl<'a> Ctx<'a> {
         for (name, l) in angled.iter_mut() {
             l.1 = (0..l.0.len()).map(|j| find(&mut parent, base[name] + j)).collect();
         }
-        let r = Arc::new(Nets { layers, angled });
+        let r = Arc::new(Nets { layers, angled, torn });
         if let (true, Some(c)) = (whole, claim) {
             c.keep(Made::Nets(r.clone()));
         }
@@ -2400,19 +2675,29 @@ impl<'a> Ctx<'a> {
         Ok(Value::Poly(Arc::new(Merged::from_tiles(&out))))
     }
 
-    /// DENSITY A [expression of AREA(A)] cmp n with no window: the whole layout is one, given where the limit is met.
+    /// DENSITY A [B ...] [expression of their AREAs] cmp n with no window, the expression before the comparison or
+    /// after it: the whole layout is one window, given where the limit is met. An expression that divides by zero is
+    /// not kept, as in `density_by_polygon`.
     fn density_of_all(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
-        let (Some(a @ Item::Layer(name)), Some(Item::Bracket(e)), Some(Item::Cmp(cmp)), Some(lim)) =
-            (its.get(1), its.get(2), its.get(3), its.get(4).and_then(|i| self.num(i)))
-        else {
-            return Err(format!("form not run: {form}"));
+        let no = || format!("form not run: {form}");
+        let (names, e, cmp, lim) = match its {
+            [_, ls @ .., Item::Bracket(e), Item::Cmp(c), lim] | [_, ls @ .., Item::Cmp(c), lim, Item::Bracket(e)] => (ls, e, c, self.num(lim).ok_or_else(no)?),
+            _ => return Err(no()),
         };
-        let m = self.poly(a)?;
-        let area = m.tiles.iter().map(area).sum::<i64>() as f64 / (self.per_um * self.per_um);
-        let get = |f: &str, l: &str| {
-            if f == "AREA" && l == name { Ok(area) } else { Err(format!("reading {f}({l})")) }
+        let mut areas: HashMap<&str, f64> = HashMap::new();
+        for l in names {
+            let Item::Layer(n) = l else { return Err(no()) };
+            let m = self.poly(l)?;
+            areas.insert(n, m.tiles.iter().map(area).sum::<i64>() as f64 / (self.per_um * self.per_um));
+        }
+        let get = |f: &str, l: &str| match areas.get(l) {
+            Some(a) if f == "AREA" => Ok(*a),
+            _ => Err(format!("reading {f}({l})")),
         };
-        let v = ratio_expr(e, &get).map_err(|w| format!("form not run: {form} ({w})"))?;
+        let v = match ratio_expr(e, &get) {
+            Err(why) if why == ZERO_OVER_ZERO || why == OVER_ZERO => return Ok(Value::Poly(Arc::new(Merged::from_tiles(&[])))),
+            r => r.map_err(|w| format!("form not run: {form} ({w})"))?,
+        };
         if compare_f((v * 1e9).round() / 1e9, cmp, lim) {
             return self.expr(&[Item::Words(vec!["EXTENT".into()])]);
         }
@@ -2745,6 +3030,16 @@ impl<'a> Ctx<'a> {
                 return self.expr_forms(&v);
             }
         }
+        // `A NET name...` / `A NOT NET name...`: the layer written first, the same as `NET A name...`
+        if let [a @ (Item::Layer(_) | Item::Group(_)), Item::Words(w), rest @ ..] = its {
+            let at = usize::from(w[0] == "NOT");
+            if w.get(at).is_some_and(|x| x == "NET") && w.get(at + 1).is_none_or(|x| x != "AREA") {
+                let mut v = vec![Item::Words(w[..=at].to_vec()), a.clone()];
+                v.extend((w.len() > at + 1).then(|| Item::Words(w[at + 1..].to_vec())));
+                v.extend(rest.iter().cloned());
+                return self.expr_forms(&v);
+            }
+        }
         // `INSIDE EDGE A B`, `OUTSIDE EDGE`, `COIN EDGE`, `TOUCH EDGE` (and NOT): the operation written first, the same as `A INSIDE EDGE B`
         if let [Item::Words(w), a @ (Item::Layer(_) | Item::Group(_)), b @ (Item::Layer(_) | Item::Group(_))] = its {
             let k = w.join(" ");
@@ -2835,27 +3130,39 @@ impl<'a> Ctx<'a> {
             "MERGE L BY - n" => Ok(Value::Poly(self.poly(ops[0])?)),
             // the option written before the layer, the same as after it
             "HOLES INNER L" => self.expr_forms(&[Item::Words(vec!["HOLES".into()]), ops[0].clone(), Item::Words(vec!["INNER".into()])]),
-            // EXPAND TEXT "t" layer BY d: a box around each label t of the layer. No such label (in either letter
-            // case): none; otherwise not run
+            // EXPAND TEXT "t" layer BY d [PRIMARY ONLY]: a box d to each side of each label t of the layer (the decks
+            // mark a net so; an interpretation of d). t may hold `?`, any run of characters, or be a variable that
+            // lists names. The labels read are the top cell's own, so PRIMARY ONLY changes nothing. A label that is t
+            // but for its letter case is not run.
             f if f.starts_with("EXPAND TEXT ") => {
-                // None: a variable whose value is not a number read here, so any label could be it
-                let t = match its.get(1) {
-                    Some(Item::Str(v)) => Some(v.clone()),
-                    Some(v @ (Item::Num(_) | Item::Var(_))) => self.num(v).map(fmt_num),
+                let [_, t, Item::Layer(tname), Item::Words(by), d, rest @ ..] = its else { return Err(format!("form not run: {form}")) };
+                let primary = |r: &[Item]| r.is_empty() || matches!(r, [Item::Words(w)] if w[..] == ["PRIMARY", "ONLY"]);
+                let (true, true, Some(d)) = (by[..] == ["BY"], primary(rest), self.num(d)) else { return Err(format!("form not run: {form}")) };
+                // None: a variable whose value is neither a number nor names, so any label could be it
+                let names: Option<Vec<String>> = match t {
+                    Item::Str(v) => Some(vec![v.trim().to_string()]),
+                    Item::Num(_) => self.num(t).map(|v| vec![fmt_num(v)]),
+                    Item::Var(v) => self.num(t).map(|x| vec![fmt_num(x)]).or_else(|| self.name_lists.get(v).cloned()),
                     _ => return Err(format!("form not run: {form}")),
                 };
-                let Some(Item::Layer(tname)) = its.get(2) else { return Err(format!("form not run: {form}")) };
                 // a layer with no TEXTTYPE map: the labels on its layer number, of any type
                 let on = |k: &(i16, i16)| match (self.text_map.get(tname), self.map.get(tname)) {
                     (Some(v), _) => v.contains(k),
                     (None, Some(v)) => v.iter().any(|(l, _)| *l == k.0),
                     _ => true,
                 };
-                let hit = |v: &str| t.as_ref().is_none_or(|t| v.trim().eq_ignore_ascii_case(t.trim()));
-                if self.texts.iter().filter(|(k, _)| on(k)).flat_map(|(_, v)| v).any(|(_, _, v)| hit(v)) {
-                    return Err(format!("form not run: {form} with such a label in the layout"));
+                let d = (d * self.per_um).round() as i32;
+                let mut boxes: Vec<Rect> = Vec::new();
+                for (x, y, v) in self.texts.iter().filter(|(k, _)| on(k)).flat_map(|(_, v)| v) {
+                    let Some(names) = &names else { return Err(format!("form not run: {form} with a variable not read, and a label in the layout")) };
+                    let (v, up) = (v.trim(), v.trim().to_ascii_uppercase());
+                    if names.iter().any(|n| text_matches(n, v)) {
+                        boxes.push(Rect { x0: x - d, y0: y - d, x1: x + d, y1: y + d });
+                    } else if names.iter().any(|n| text_matches(&n.to_ascii_uppercase(), &up)) {
+                        return Err(format!("form not run: {form} with a label of other letter case"));
+                    }
                 }
-                poly(Merged::from_tiles(&[]))
+                poly(Merged::from_tiles(&boxes))
             }
             // the polygons with that many corners
             f if f.strip_prefix("VERTEX L ").is_some_and(|t| t.split(' ').enumerate().all(|(i, w)| if i % 2 == 0 { w != "n" } else { w == "n" }))
@@ -2940,6 +3247,9 @@ impl<'a> Ctx<'a> {
             // output gave the net's gates; the first layer's polygons of each net meeting the constraint are the
             // output. With ACCUMULATE the value is kept per gate polygon for a later ACCUMULATE to add.
             f if f.starts_with("NET AREA RATIO") && !f.starts_with("NET AREA RATIO PRINT") => self.net_area_ratio(its, &form),
+            f if f.starts_with("NET L ") || f.starts_with("NOT NET L ") => self.on_named_nets(its, &form),
+            f if ["PATHCHK POWER L POWERNAME", "PATHCHK POWER POWERNAME", "PATHCHK POWER PORTS ALSO L POWERNAME", "PATHCHK POWER PORTS ALSO POWERNAME"].iter().any(|h| f.starts_with(h)) => self.no_path_to(its, &form),
+            f if f.ends_with(" n BY NET") && (f.starts_with("L INTERACT L ") || f.starts_with("L NOT INTERACT L ")) => self.interact_nets(its, &form),
             // NET AREA a cmp v: the polygons of a whose net holds an area of a meeting the constraint
             "NET AREA L > n" | "NET AREA L >= n" | "NET AREA L < n" | "NET AREA L <= n" | "NET AREA L == n" => {
                 let name = match ops[0] {
@@ -4072,7 +4382,10 @@ impl<'a> Ctx<'a> {
             f if f.starts_with("DENSITY L ") && self.empty_boundary(its) => poly(Merged::from_tiles(&[])),
             f if f.starts_with("DENSITY L ") && (f.contains("BY POLYGON") || (f.contains(" [..] ") && f.contains("INSIDE OF LAYER"))) => self.density_by_polygon(its, &form),
             // no window: the whole layout is one
-            f if f.strip_prefix("DENSITY L [..] ").is_some_and(|r| ["< n", "<= n", "> n", ">= n"].contains(&r)) => self.density_of_all(its, &form),
+            f if f.strip_prefix("DENSITY ").is_some_and(|r| {
+                let r = r.trim_start_matches("L ");
+                ["<", "<=", ">", ">="].iter().any(|c| r == format!("[..] {c} n") || r == format!("{c} n [..]"))
+            }) => self.density_of_all(its, &form),
             f if f.starts_with("DENSITY L ") => {
                 let mut its2: Vec<Item> = Vec::new();
                 let mut k = 0;
@@ -7290,33 +7603,7 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
             return out;
         }
     };
-    // ATTACH textlayer layer: a label of the text layer on a polygon of the layer names its net
-    let mut named: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    for st in stmts {
-        let Stmt::Plain { toks, .. } = st else { continue };
-        let [Tok::Word(h), Tok::Word(text), Tok::Word(layer)] = toks.as_slice() else { continue };
-        if !h.eq_ignore_ascii_case("ATTACH") {
-            continue;
-        }
-        // a text layer given another name (A = B) is that layer
-        let mut text = text;
-        for _ in 0..16 {
-            match cx.defs.get(text).map(|t| t.as_slice()) {
-                Some([Tok::Word(b)]) => text = b,
-                _ => break,
-            }
-        }
-        let (Some(srcs), Some((m, _, net, of))) = (cx.text_map.get(text), nets.layers.get(layer)) else { continue };
-        for (x, y, t) in srcs.iter().flat_map(|k| cx.texts.get(k).into_iter().flatten()) {
-            let here = Rect { x0: x - 1, y0: y - 1, x1: x + 1, y1: y + 1 };
-            for i in m.idx.overlaps(&here) {
-                let u = m.tiles[i as usize];
-                if u.x0 <= *x && *x <= u.x1 && u.y0 <= *y && *y <= u.y1 {
-                    named.entry(net[of[i as usize]]).or_default().insert(t.trim().to_string());
-                }
-            }
-        }
-    }
+    let (named, _) = cx.labelled(&nets);
     let mut seen: BTreeMap<&String, usize> = BTreeMap::new();
     for (n, ts) in &named {
         if ts.len() > 1 {
@@ -7577,20 +7864,39 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
     let defs = definitions(stmts);
     let vars = variables(stmts, &sy);
     let (connects, def_conn, at) = connectivity(stmts);
-    // soft connections matter to devices only (the body of a transistor is a well, tied through them)
+    // soft connections: the body of a transistor is a well, tied through them, and rules ask for a well's net
     let soft: Vec<(String, String, Option<String>)> = stmts
         .iter()
         .filter_map(|st| {
             let Stmt::Plain { toks, .. } = st else { return None };
             let w: Vec<&String> = toks.iter().filter_map(|t| if let Tok::Word(w) = t { Some(w) } else { None }).collect();
             match w.as_slice() {
-                _ if devices.is_none() => None,
                 [h, a, b] if h.eq_ignore_ascii_case("SCONNECT") => Some((a.to_string(), b.to_string(), None)),
                 [h, a, b, by, c] if h.eq_ignore_ascii_case("SCONNECT") && by.eq_ignore_ascii_case("BY") => {
                     Some((a.to_string(), b.to_string(), Some(c.to_string())))
                 }
                 _ => None,
             }
+        })
+        .collect();
+    let name_lists: HashMap<String, Vec<String>> = stmts
+        .iter()
+        .filter_map(|st| {
+            let Stmt::Plain { toks, .. } = st else { return None };
+            let [Tok::Word(h), Tok::Word(name), names @ ..] = toks.as_slice() else { return None };
+            let names: Option<Vec<String>> = names.iter().map(|t| if let Tok::Str(v) = t { Some(v.trim().to_string()) } else { None }).collect();
+            (h.eq_ignore_ascii_case("VARIABLE")).then_some(())?;
+            names.filter(|n| !n.is_empty()).map(|n| (name.clone(), n))
+        })
+        .collect();
+    let attach: Vec<(String, String)> = stmts
+        .iter()
+        .filter_map(|st| match st {
+            Stmt::Plain { toks, .. } => match toks.as_slice() {
+                [Tok::Word(h), Tok::Word(text), Tok::Word(layer)] if h.eq_ignore_ascii_case("ATTACH") => Some((text.clone(), layer.clone())),
+                _ => None,
+            },
+            _ => None,
         })
         .collect();
     let total = connects.len();
@@ -7625,6 +7931,9 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         soft_conflicts: Vec::new(),
         connects: connects.clone(),
         conn: total,
+        attach: attach.clone(),
+        name_lists: &name_lists,
+        net_labels: HashMap::new(),
         def_conn: def_conn.clone(),
         acc: HashMap::new(),
         last_acc: None,
@@ -9278,6 +9587,187 @@ mod tests {
         assert!(r[2].1.as_deref().unwrap_or("").contains("on a polygon's boundary"), "{r:?}");
     }
 
+    /// Rule: NET keeps the polygons on nets that carry one of the names, NOT NET the others, a net without any label
+    /// among them. The net runs through every connected layer: the well of the second pair has its name on the metal
+    /// only. `?` is any run of characters. A layer selected or cut out of a connected one keeps its nets; a layer that
+    /// is in no CONNECT has none, and is not run.
+    #[test]
+    fn polygons_by_net_name() {
+        let deck = "LAYER W 1\nLAYER M 2\nLAYER X 3\nLAYER MAP 9 TEXTTYPE 0 20\nLAYER T 20\nCONNECT W M\nATTACH T M\n\
+                    R1 { NET W VDD }\nR2 { NOT NET W VDD }\nR3 { NET W VDD VSS }\nR4 { NET W \"V?\" }\nR5 { NET W NONE }\n\
+                    B = W AND X\nR6 { NET B VSS }\nR7 { NET X VDD }\nR8 { NOT NET (W AND X) VSS }\n\
+                    R9 { W NET VDD VSS }\nR10 { W NOT NET \"VDD\" }\n";
+        let mut shapes = Vec::new();
+        for x in [0, 1000, 2000] {
+            shapes.push(((1, 0), rect(x, 0, x + 500, 100)));
+            shapes.push(((2, 0), rect(x + 400, 50, x + 800, 100)));
+        }
+        shapes.push(((3, 0), rect(100, 0, 1200, 100)));
+        let labels = [(9, 0, 700, 75, "VDD"), (9, 0, 1700, 75, "VSS")];
+        let r = go_text(deck, &shapes, &labels);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(1), Some(2), Some(2), Some(2), Some(0), Some(1), None, Some(1), Some(2), Some(2)], "{r:?}");
+        let twice = [(9, 0, 700, 75, "VDD"), (9, 0, 1700, 75, "Vdd")];
+        let r = go_text(deck, &shapes, &twice);
+        assert!(r[0].1.as_deref().is_some_and(|w| w.contains("letter case")), "{r:?}");
+    }
+
+    /// Rule (interpretation, from decks that look for floating gates so): `a OVER b == 0` keeps a's polygons on the nets
+    /// that hold none of b, one layer after the other; a layer without shapes takes nothing away, and one in no CONNECT
+    /// is not run. `OVER` between two layers is the ratio without it.
+    #[test]
+    fn nets_without_a_layer() {
+        let deck = "LAYER G 1\nLAYER M 2\nLAYER D 3\nLAYER P 4\nLAYER E 5\nLAYER X 6\nCONNECT G M\nCONNECT M D\nCONNECT M P\nCONNECT M E\n\
+                    F1 = NET AREA RATIO G OVER D == 0\nF2 = NET AREA RATIO F1 OVER P == 0\nR1 { COPY F1 }\nR2 { COPY F2 }\n\
+                    R3 { NET AREA RATIO F2 OVER E == 0 }\nR4 { NET AREA RATIO G D == 0 }\nR5 { NET AREA RATIO G OVER D > 0 }\n\
+                    R6 { NET AREA RATIO G OVER X == 0 }\n";
+        let mut shapes = Vec::new();
+        for (x, on) in [(0, Some(3)), (1000, Some(4)), (2000, None)] {
+            shapes.push(((1, 0), rect(x, 0, x + 100, 100)));
+            shapes.push(((2, 0), rect(x + 50, 0, x + 500, 50)));
+            if let Some(l) = on {
+                shapes.push(((l, 0), rect(x + 400, 0, x + 450, 50)));
+            }
+        }
+        shapes.push(((6, 0), rect(5000, 0, 5100, 100)));
+        let r = go(deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(1), Some(1), Some(2), Some(1), None], "{r:?}");
+    }
+
+    /// Rule: EXPAND TEXT draws a box around each label of the layer with the name, with one of the names a variable
+    /// lists, or that fits a pattern; joined to the metal under it, the box marks the net (here R4: the poly whose net
+    /// has a named pin). A variable that holds neither names nor a number is not run where there are labels.
+    #[test]
+    fn boxes_around_labels() {
+        let deck = "LAYER G 1\nLAYER M 2\nLAYER MAP 9 TEXTTYPE 0 20\nLAYER T 20\nVARIABLE V \"VDD\" \"VCC\"\nCONNECT G M\n\
+                    P = EXPAND TEXT V T BY 0.01\nCONNECT M P\nR1 { COPY P }\nR2 { EXPAND TEXT \"?\" T BY 0.01 PRIMARY ONLY }\n\
+                    R3 { AREA P == 0.0004 }\nR4 { NET AREA RATIO G OVER P > 0 }\nR5 { NET AREA RATIO G OVER P == 0 }\n\
+                    VARIABLE Q A + \"x\"\nR6 { EXPAND TEXT Q T BY 0.01 }\n";
+        let mut shapes = Vec::new();
+        for x in [0, 1000, 2000] {
+            shapes.push(((1, 0), rect(x, 0, x + 100, 100)));
+            shapes.push(((2, 0), rect(x + 50, 0, x + 500, 50)));
+        }
+        let labels = [(9, 0, 400, 25, "VDD"), (9, 0, 1400, 25, "VCC"), (9, 0, 2400, 25, "A")];
+        let r = go_text(deck, &shapes, &labels);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(2), Some(3), Some(2), Some(2), Some(1), None], "{r:?}");
+    }
+
+    /// Rule: a soft connection gives a well the net of its tap, so a well can be asked for by its supply's name; the
+    /// taps of one well on two nets stay two nets, also when they are of two layers, and the well then has none: a rule
+    /// that asks for its net is not run, one that counts the taps' nets finds the well.
+    #[test]
+    fn a_well_by_the_name_of_its_supply() {
+        let deck = "LAYER W 1\nLAYER A 2\nLAYER B 3\nLAYER M 4\nLAYER MAP 9 TEXTTYPE 0 20\nLAYER T 20\nCONNECT M A\nCONNECT M B\n\
+                    SCONNECT A W\nSCONNECT B W\nATTACH T M\nR1 { NET W VDD }\nR2 { NOT NET W VDD }\nR3 { NET M VSS }\n\
+                    R4 { W INTERACT (A OR B) > 0 }\nR5 { W INTERACT A > 0 BY NET }\nR6 { NET M VDD }\n";
+        let well = |x: i32| ((1, 0), rect(x, 0, x + 1000, 100));
+        let tap = |l: i16, x: i32| [((l, 0), rect(x, 20, x + 50, 60)), ((4, 0), rect(x, 20, x + 80, 60))];
+        let labels = [(9, 0, 40, 40, "VDD"), (9, 0, 2040, 40, "VSS")];
+        let mut shapes = vec![well(0), well(2000)];
+        shapes.extend([tap(2, 0), tap(3, 2000)].concat());
+        let count = |r: &[(String, Option<String>, usize)]| r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect::<Vec<_>>();
+        let r = go_text(deck, &shapes, &labels);
+        assert_eq!(count(&r), [Some(1), Some(1), Some(1), Some(2), Some(1), Some(1)], "{r:?}");
+        // the first well is tied to VSS as well, by a tap of the other layer
+        shapes.extend(tap(3, 500));
+        let labels = [(9, 0, 40, 40, "VDD"), (9, 0, 2040, 40, "VSS"), (9, 0, 540, 40, "VSS")];
+        let r = go_text(deck, &shapes, &labels);
+        assert_eq!(count(&r), [None, None, Some(2), Some(2), Some(1), Some(1)], "{r:?}");
+        assert!(r[0].1.as_deref().is_some_and(|w| w.contains("two nets")), "{r:?}");
+    }
+
+    /// Rule: no path leads to a supply that no net is named after, so a path check for one selects nothing; for a supply
+    /// that is there the paths would have to be followed through the devices, and it is not run.
+    #[test]
+    fn paths_to_a_supply_that_is_not_there() {
+        let deck = "LAYER M 1\nLAYER N 2\nLAYER MAP 9 TEXTTYPE 0 20\nLAYER T 20\nCONNECT M N\nATTACH T M\n\
+                    R1 { PATHCHK POWER M POWERNAME VIO \"VAUX\" }\nR2 { PATHCHK POWER PORTS ALSO M POWERNAME VIO }\nR3 { PATHCHK POWER M POWERNAME VIO VDD }\n\
+                    R4 { PATHCHK POWER PORTS ALSO POWERNAME VIO }\nR5 { PATHCHK POWER POWERNAME VDD }\n";
+        let r = go_text(deck, &[((1, 0), rect(0, 0, 100, 100))], &[(9, 0, 50, 50, "VDD")]);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        assert_eq!(c, [Some(0), Some(0), None, Some(0), None], "{r:?}");
+    }
+
+    /// Rule: CONNECT of two layers joins shapes that share a length of side as well as shapes that overlap, not shapes
+    /// that share a corner: a gate cut out of its poly is on the net of the poly beside it. The same when the poly is
+    /// drawn with an angled end.
+    #[test]
+    fn connect_joins_shapes_side_by_side() {
+        let deck = "LAYER G 1\nLAYER P 2\nLAYER D 3\nCONNECT G P\nCONNECT P D\nR1 { NET AREA RATIO G OVER D == 0 }\n";
+        for angled in [false, true] {
+            let end = |x: i32, y: i32| if angled { vec![(x, y), (x + 100, y), (x + 120, y + 20), (x, y + 20)] } else { rect(x, y, x + 100, y + 20) };
+            let shapes = vec![
+                ((1, 0), rect(0, 0, 20, 20)), ((2, 0), end(20, 0)), ((3, 0), rect(50, 5, 60, 15)),
+                ((1, 0), rect(1000, 0, 1020, 20)), ((2, 0), end(1020, 20)), ((3, 0), rect(1050, 25, 1060, 35)),
+            ];
+            let r = go(deck, &shapes);
+            assert_eq!((r[0].1.clone(), r[0].2), (None, 1), "angled {angled}: {r:?}");
+        }
+    }
+
+    /// Rule: CONNECT of several layers joins the first with each of the others: a contact layer listed with the kinds of
+    /// diffusion it lands on is on the net of every one, not of the first kind only.
+    #[test]
+    fn connect_joins_the_first_layer_with_each() {
+        let deck = "LAYER T 1\nLAYER A 2\nLAYER B 3\nLAYER C 4\nLAYER W 5\nCONNECT T A B C\nR1 { W INTERACT C > 1 BY NET }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 500, 20)), ((4, 0), rect(0, 0, 100, 100)), ((4, 0), rect(400, 0, 500, 100)), ((5, 0), rect(90, 40, 410, 60))];
+        assert_eq!(go(deck, &shapes)[0].2, 0, "one net through T");
+        assert_eq!(go(deck, &shapes[1..])[0].2, 1, "without T two");
+    }
+
+    /// Rule: a layer selected from another keeps its nets however long the chain of selections.
+    #[test]
+    fn nets_through_a_long_chain() {
+        let mut deck = "LAYER G 1\nLAYER D 2\nLAYER P 3\nCONNECT G D\nCONNECT G P\nF0 = NET AREA RATIO G OVER D == 0\n".to_string();
+        for i in 1..100 {
+            deck += &format!("F{i} = NET AREA RATIO F{} OVER D == 0\n", i - 1);
+        }
+        deck += "R1 { NET AREA RATIO F99 OVER P == 0 }\nR2 { COPY F99 }\n";
+        let mut shapes: Vec<_> = [0, 1000, 2000].iter().map(|&x| ((1, 0), rect(x, 0, x + 100, 100))).collect();
+        shapes.extend([((2, 0), rect(0, 0, 50, 50)), ((3, 0), rect(1000, 0, 1050, 50))]);
+        let r = go(&deck, &shapes);
+        assert_eq!(r.iter().map(|x| (x.1.is_none(), x.2)).collect::<Vec<_>>(), [(true, 1), (true, 2)], "{r:?}");
+    }
+
+    /// Rule: DENSITY of several layers with no window compares one value of their total areas, the expression written
+    /// on either side of the limit; with nothing to divide by there is no value, and no result.
+    #[test]
+    fn density_of_several_layers_over_the_layout() {
+        let deck = "LAYER A 1\nLAYER B 2\nLAYER C 3\nLAYER E 4\nR1 { DENSITY A B C > 0.33 [ AREA(A) / (AREA(B) + AREA(C)) ] }\n\
+                    R2 { DENSITY A B C > 0.24 [ AREA(A) / (AREA(B) + AREA(C)) ] }\nR3 { DENSITY A B C [ AREA(A) / (AREA(B) + AREA(C)) ] > 0.24 }\n\
+                    R4 { DENSITY A E > 0.1 [ AREA(A) / AREA(E) ] }\n";
+        let shapes = vec![((1, 0), rect(0, 0, 100, 100)), ((2, 0), rect(0, 0, 200, 100)), ((3, 0), rect(500, 0, 700, 100))];
+        let r = go(deck, &shapes);
+        assert_eq!(r.iter().map(|x| (x.1.is_none(), x.2)).collect::<Vec<_>>(), [(true, 0), (true, 1), (true, 1), (true, 0)], "{r:?}");
+    }
+
+    /// Rule: with BY NET, INTERACT counts the nets met and not the polygons: a well with two ties on one net has one,
+    /// with ties on two nets two. The same with the well drawn as an angled shape.
+    #[test]
+    fn interact_counts_nets() {
+        let deck = "LAYER W 1\nLAYER D 2\nLAYER M 3\nCONNECT D M\nR1 { W INTERACT D > 1 }\nR2 { W INTERACT D > 1 BY NET }\n\
+                    R3 { INTERACT W D == 1 BY NET }\nR4 { W NOT INTERACT D > 0 BY NET }\nR5 { W INTERACT D == 0 BY NET }\n";
+        let mut shapes = Vec::new();
+        for x in [0, 2000] {
+            shapes.push(((2, 0), rect(x + 200, 40, x + 250, 60)));
+            shapes.push(((2, 0), rect(x + 800, 40, x + 850, 60)));
+        }
+        shapes.push(((3, 0), rect(200, 40, 850, 60)));
+        for angled in [false, true] {
+            let mut all = shapes.clone();
+            for x in [0, 2000, 4000] {
+                let cut = if angled { vec![(x, 0), (x + 900, 0), (x + 1000, 100), (x, 100)] } else { rect(x, 0, x + 1000, 100) };
+                all.push(((1, 0), cut));
+            }
+            let r = go(deck, &all);
+            let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+            assert_eq!(c, [Some(2), Some(1), Some(1), Some(1), Some(1)], "angled {angled}: {r:?}");
+        }
+    }
+
     /// Rule: NOT WITH TEXT keeps the polygons WITH TEXT drops.
     #[test]
     fn not_with_text() {
@@ -9921,7 +10411,7 @@ mod tests {
         drawn.insert((2, 0), c.iter().cloned().chain([rect(90, 10, 100, 90)]).collect());
         let texts: Texts = [((1, 5), vec![(5, 5, "VDD".to_string())])].into();
         let got = run(&st, &drawn, &texts, 1000.0, &[]).0;
-        assert_eq!(got.iter().map(|g| (g.not_run.is_none(), g.markers.len())).collect::<Vec<_>>(), [(true, 0), (true, 1), (true, 0), (false, 0), (false, 0), (true, 0)], "{got:?}");
+        assert_eq!(got.iter().map(|g| (g.not_run.is_none(), g.markers.len())).collect::<Vec<_>>(), [(true, 0), (true, 1), (true, 0), (false, 0), (true, 0), (true, 0)], "{got:?}");
     }
 
     /// Rule: VERTEX keeps the polygons with that many corners, counted on the merged polygon (two boxes that share a
