@@ -50,7 +50,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::deck_store::{Got, Key, Made, Store};
 
 use crate::any_measure;
 use crate::deck::{items, signature, Item, Stmt, Symbols, Tok};
@@ -136,19 +138,19 @@ pub const FORMS: &[&str] = &[
 /// What an expression evaluates to.
 #[derive(Clone)]
 pub(crate) enum Value {
-    Poly(Rc<Merged>),
-    Results(Rc<Vec<Marker>>),
+    Poly(Arc<Merged>),
+    Results(Arc<Vec<Marker>>),
     /// An edge layer: directed boundary edges (or parts of them), the solid on the left of each.
-    Edges(Rc<Vec<Edge>>),
+    Edges(Arc<Vec<Edge>>),
     /// The regions of a check's measured pairs (`REGION`), each bounded by what every reading holds and a box
     /// every reading lies within (see [`Region`]).
-    Regions(Rc<Vec<Region>>),
+    Regions(Arc<Vec<Region>>),
     /// A polygon layer holding angled edges: its merged polygons, exact (connected through an edge in common,
     /// not through a point).
-    Angled(Rc<Vec<Polygon>>),
+    Angled(Arc<Vec<Polygon>>),
     /// An edge layer holding an angled edge: directed edges (or parts of them), the solid on the left of each.
     /// Kept apart from [`Value::Edges`] so a form with no any-angle reading never takes it as rectilinear.
-    AngledEdges(Rc<Vec<Edge>>),
+    AngledEdges(Arc<Vec<Edge>>),
 }
 
 /// One measured pair's region (`EXT|INT|ENC ... REGION`). The region of a pair is the area between its two
@@ -789,7 +791,12 @@ pub(crate) struct Ctx<'a> {
     pub per_um: f64,
     /// the deck's PRECISION (its own units per micron), when stated
     pub precision: Option<f64>,
-    pub memo: HashMap<String, Result<Value, String>>,
+    /// the layers and nets made once for all threads, and which thread this is
+    store: &'a Store,
+    me: usize,
+    /// the deck-level layers being derived on this thread, and those of this rule that are not for the others: read
+    /// on the way to themselves, or made while their maker waited for us
+    memo: HashMap<String, Result<Value, String>>,
     /// seconds spent so far in layers read by the layer being derived, and the layers that took a second or more
     /// by themselves since the last rule ended
     pub inner: f64,
@@ -811,14 +818,12 @@ pub(crate) struct Ctx<'a> {
     pub conn: usize,
     /// per deck-level definition, the CONNECTs before it
     pub def_conn: HashMap<String, usize>,
-    /// nets per CONNECT prefix length
-    pub nets: HashMap<usize, Rc<Nets>>,
-    /// values carried by ACCUMULATE outputs: per gate polygon (its bounding box), the value of its net
-    pub acc: HashMap<String, Rc<Vec<(Rect, f64)>>>,
+    /// values carried by the ACCUMULATE outputs this rule has read
+    pub acc: HashMap<String, Accumulated>,
     /// the values an ACCUMULATE statement just produced, kept under the name it is assigned to
-    pub last_acc: Option<Rc<Vec<(Rect, f64)>>>,
+    pub last_acc: Option<Accumulated>,
     /// the values of DFM PROPERTY NET statements, by connectivity seen, name and property
-    net_values: HashMap<(usize, String, String), Rc<NetValues>>,
+    net_values: HashMap<(usize, String, String), Arc<NetValues>>,
 }
 
 /// Connectivity from a prefix of the CONNECT statements: per layer, its polygons and each polygon's net.
@@ -826,7 +831,7 @@ pub(crate) struct Nets {
     /// layer name -> (layer, its polygons' tiles, the net of each polygon)
     layers: HashMap<String, NetLayer>,
     /// a layer holding angled shapes -> its exact polygons and the net of each
-    angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)>,
+    angled: HashMap<String, (Arc<Vec<Polygon>>, Vec<usize>)>,
 }
 
 /// How the error for a definition met again while it is being evaluated ends, after the name.
@@ -875,7 +880,7 @@ impl Nets {
 /// shapes on either side) with the net of each.
 enum SelNet {
     Tiles(NetLayer),
-    Exact(Rc<Vec<Polygon>>, Vec<usize>),
+    Exact(Arc<Vec<Polygon>>, Vec<usize>),
 }
 
 /// The pairs (piece of `a`, piece of `b`) sharing area, where `a` or `b` holds angled shapes (exact). A piece is
@@ -898,9 +903,12 @@ fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize,
     Ok(out)
 }
 
+/// Per gate polygon (its bounding box) the value of its net, as `ACCUMULATE` leaves it beside its layer.
+pub(crate) type Accumulated = Arc<Vec<(Rect, f64)>>;
+
 /// One layer in the connectivity: the layer, its polygons' tiles, the net of each polygon, the polygon of each
 /// tile of the layer.
-type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
+type NetLayer = (Arc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
 
 /// The deck's variables that are numbers: written as one, or as arithmetic on numbers and variables above it
 /// (`VARIABLE S (1/10 * 25)`). One that is anything else has no value, and a rule that uses it is not run.
@@ -992,7 +1000,7 @@ pub(crate) fn constant(g: &[Item], num: &dyn Fn(&Item) -> Option<f64>) -> Option
     Some((r * 1e9).round() / 1e9)
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn um(&self, v: f64) -> i64 {
         (v * self.per_um).round() as i64
     }
@@ -1084,7 +1092,7 @@ impl Ctx<'_> {
         let nets = self.nets()?;
         // a listed layer that selects whole polygons of a connected layer (`X NOT INTERACT Y`) keeps their nets
         let mut extra: HashMap<String, NetLayer> = HashMap::new();
-        let mut extra_angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
+        let mut extra_angled: HashMap<String, (Arc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         for l in &layers {
             if !nets.layers.contains_key(l) && !nets.angled.contains_key(l) {
                 let got = match made.iter().find(|m| m.0 == *l) {
@@ -1114,7 +1122,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let nets = Rc::new(Nets {
+        let nets = Arc::new(Nets {
             layers: nets.layers.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra).collect(),
             angled: nets.angled.iter().map(|(k, v)| (k.clone(), v.clone())).chain(extra_angled).collect(),
         });
@@ -1154,7 +1162,7 @@ impl Ctx<'_> {
             (None, Some((ps, gnet))) => (ps.iter().map(hull_box).collect(), gnet.clone()),
             _ => return Err(nets.absent(form, &gate)),
         };
-        let prior_vals: Option<Rc<Vec<(Rect, f64)>>> = match &prior {
+        let prior_vals: Option<Arc<Vec<(Rect, f64)>>> = match &prior {
             Some(p) => {
                 // the prior output evaluates (and keeps its values) at its own place
                 self.layer(p)?;
@@ -1241,7 +1249,7 @@ impl Ctx<'_> {
             }
         }
         if accumulate {
-            self.last_acc = Some(Rc::new(keep_vals));
+            self.last_acc = Some(Arc::new(keep_vals));
         }
         if let Some((ps, fnet)) = nets.angled.get(&layers[0]) {
             let keep: Vec<Polygon> = ps.iter().enumerate().filter(|(j, _)| kept_nets.binary_search(&fnet[*j]).is_ok()).map(|(_, p)| p.clone()).collect();
@@ -1251,7 +1259,7 @@ impl Ctx<'_> {
             return Err(nets.absent(form, &layers[0]));
         };
         let keep: Vec<Rect> = fts.iter().enumerate().filter(|(j, _)| kept_nets.binary_search(&fnet[*j]).is_ok()).flat_map(|(_, t)| t.iter().copied()).collect();
-        Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&keep))))
     }
 
     /// A layer defined as whole polygons selected from a connected layer (`X INTERACT ...`, `X NOT INSIDE ...`
@@ -1384,7 +1392,7 @@ impl Ctx<'_> {
         let values = match self.net_values.get(&key) {
             Some(v) => v.clone(),
             None => {
-                let v = Rc::new(self.net_values_of(p, &prop, &nets).map_err(|why| format!("form not run: {form} ({p}: {why})"))?);
+                let v = Arc::new(self.net_values_of(p, &prop, &nets).map_err(|why| format!("form not run: {form} ({p}: {why})"))?);
                 self.net_values.insert(key, v.clone());
                 v
             }
@@ -1403,7 +1411,7 @@ impl Ctx<'_> {
             .map(|n| compare_f(value_of.get(n).copied().unwrap_or(values.last), cmp, lim))
             .collect();
         let tiles: Vec<Rect> = m.tiles.iter().zip(of).filter(|(_, k)| keep[**k]).map(|(t, _)| *t).collect();
-        Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&tiles)))))
+        Ok(Some(Value::Poly(Arc::new(Merged::from_tiles(&tiles)))))
     }
 
     fn net_values_of(&mut self, p: &str, prop: &str, nets: &Nets) -> Result<NetValues, String> {
@@ -1443,10 +1451,10 @@ impl Ctx<'_> {
 
     /// The net of each polygon of `ps`, the polygons of the connected layer `name` (any angle): the one net of the
     /// pieces of `name` in the connectivity it shares area with. A polygon over none, or over two, is not run.
-    fn polygon_nets(&mut self, form: &str, name: &str, ps: &Rc<Vec<Polygon>>) -> Result<Vec<usize>, String> {
+    fn polygon_nets(&mut self, form: &str, name: &str, ps: &Arc<Vec<Polygon>>) -> Result<Vec<usize>, String> {
         let nets = self.nets()?;
         if let Some((qs, net)) = nets.angled.get(name) {
-            if Rc::ptr_eq(qs, ps) {
+            if Arc::ptr_eq(qs, ps) {
                 return Ok(net.clone());
             }
         }
@@ -1472,11 +1480,14 @@ impl Ctx<'_> {
     /// are one net (in device extraction also those sharing a length of side: an interpretation, a gate beside the
     /// rest of its poly, held by a cell library's known netlists); CONNECT a b ... BY v: each of a, b, ... joins the polygons of v it overlaps. Overlap is a
     /// shared area.
-    fn nets(&mut self) -> Result<Rc<Nets>, String> {
+    fn nets(&mut self) -> Result<Arc<Nets>, String> {
         let k = self.conn;
-        if let Some(n) = self.nets.get(&k) {
-            return Ok(n.clone());
-        }
+        // given up on the way out when the nets cannot be made, or not whole
+        let claim = match self.stored(&Key::Nets(k)) {
+            Got::Made(Made::Nets(n)) => return Ok(n),
+            Got::Make(c) => Some(c),
+            _ => None,
+        };
         let mut names: Vec<String> = Vec::new();
         // STAMP S = STAMP A BY B: S's polygons take the net of the polygons of B they overlap (a stamped layer is
         // connected through B; one overlapping two nets of B is not run)
@@ -1528,7 +1539,7 @@ impl Ctx<'_> {
             names.push(sname.clone());
         }
         let mut layers: HashMap<String, NetLayer> = HashMap::new();
-        let mut angled: HashMap<String, (Rc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
+        let mut angled: HashMap<String, (Arc<Vec<Polygon>>, Vec<usize>)> = HashMap::new();
         let mut base: HashMap<String, usize> = HashMap::new();
         let mut comp_of: HashMap<String, Vec<usize>> = HashMap::new();
         let mut n = 0;
@@ -1538,7 +1549,7 @@ impl Ctx<'_> {
                 (Ok(v), _) => v,
                 (Err(why), Some(l)) => {
                     l.push(format!("{name}: {why}"));
-                    Value::Poly(Rc::new(Merged::from_tiles(&[])))
+                    Value::Poly(Arc::new(Merged::from_tiles(&[])))
                 }
                 (Err(why), None) => return Err(why),
             };
@@ -1571,14 +1582,14 @@ impl Ctx<'_> {
             x
         }
         // per rectilinear polygon, its exact polygons (for a join with an angled layer), made when first needed
-        let mut exact: HashMap<String, Rc<Vec<Vec<Polygon>>>> = HashMap::new();
-        let mut as_exact = |name: &str| -> Rc<Vec<Vec<Polygon>>> {
+        let mut exact: HashMap<String, Arc<Vec<Vec<Polygon>>>> = HashMap::new();
+        let mut as_exact = |name: &str| -> Arc<Vec<Vec<Polygon>>> {
             exact
                 .entry(name.to_string())
                 .or_insert_with(|| match angled.get(name) {
-                    Some((ps, _)) => Rc::new(ps.iter().map(|p| vec![p.clone()]).collect()),
+                    Some((ps, _)) => Arc::new(ps.iter().map(|p| vec![p.clone()]).collect()),
                     // per piece of the layer, in piece order, its polygons
-                    None => Rc::new(layers[name].1.iter().map(|ts| ba::polygons_of_rects(ts)).collect()),
+                    None => Arc::new(layers[name].1.iter().map(|ts| ba::polygons_of_rects(ts)).collect()),
                 })
                 .clone()
         };
@@ -1709,25 +1720,45 @@ impl Ctx<'_> {
         for (name, l) in angled.iter_mut() {
             l.1 = (0..l.0.len()).map(|j| find(&mut parent, base[name] + j)).collect();
         }
-        let r = Rc::new(Nets { layers, angled });
-        if whole {
-            self.nets.insert(k, r.clone());
+        let r = Arc::new(Nets { layers, angled });
+        if let (true, Some(c)) = (whole, claim) {
+            c.keep(Made::Nets(r.clone()));
         }
         Ok(r)
+    }
+
+    /// What the store has under `key`; the time spent waiting for it is not this layer's.
+    fn stored(&mut self, key: &Key) -> Got<'a> {
+        let t0 = std::time::Instant::now();
+        let got = self.store.get(self.me, key);
+        self.inner += t0.elapsed().as_secs_f64();
+        got
     }
 
     fn deck_layer(&mut self, name: &str) -> Result<Value, String> {
         if let Some(v) = self.memo.get(name) {
             return v.clone();
         }
+        let claim = match self.stored(&Key::Layer(name.to_string())) {
+            Got::Made(Made::Layer(v, acc)) => {
+                if let Some(a) = acc {
+                    self.acc.insert(name.to_string(), a);
+                }
+                return v;
+            }
+            Got::Make(c) => Some(c),
+            _ => None,
+        };
         // a guard against a definition that reads itself
         self.memo.insert(name.to_string(), Err(format!("{name}{READS_ITSELF}")));
         let (t0, before) = (std::time::Instant::now(), std::mem::take(&mut self.inner));
+        let mut acc = None;
         let v = if let Some(toks) = self.defs.get(name) {
             let its = items(toks, self.sy);
             self.last_acc = None;
             let v = self.expr(&its);
             if let Some(a) = self.last_acc.take() {
+                acc = Some(a.clone());
                 self.acc.insert(name.to_string(), a);
             }
             v
@@ -1744,10 +1775,10 @@ impl Ctx<'_> {
             let angled = polys.iter().filter(|p| !is_manhattan(p)).count();
             if angled > 0 {
                 ba::boolean_any(&polys, &[], Op::Or)
-                    .map(|ps| Value::Angled(Rc::new(ps)))
+                    .map(|ps| Value::Angled(Arc::new(ps)))
                     .map_err(|r| format!("form not run: layer {name} has {angled} polygon(s) with an angled edge: {r}"))
             } else {
-                Ok(Value::Poly(Rc::new(Merged::new(&polys))))
+                Ok(Value::Poly(Arc::new(Merged::new(&polys))))
             }
         } else {
             Err(format!("layer {name} is neither drawn nor derived"))
@@ -1760,7 +1791,16 @@ impl Ctx<'_> {
         // a form refused while deriving a deck layer names the innermost such layer, once, so a rule reading it
         // through others can be traced to the expression (a definition reading itself keeps its own marker last)
         let v = v.map_err(|e| if e.contains(" [in layer ") || e.ends_with(READS_ITSELF) { e } else { format!("{e} [in layer {name}]") });
-        self.memo.insert(name.to_string(), v.clone());
+        match claim {
+            // one that failed only because it was read on the way to itself is good for this way alone
+            Some(c) if !matches!(&v, Err(why) if why.ends_with(READS_ITSELF)) => {
+                self.memo.remove(name);
+                c.keep(Made::Layer(v.clone(), acc));
+            }
+            _ => {
+                self.memo.insert(name.to_string(), v.clone());
+            }
+        }
         v
     }
 
@@ -1809,14 +1849,14 @@ impl Ctx<'_> {
 
     /// The regions of the first operand when it is a REGION output whose shape is not settled (an exact one is
     /// a plain polygon layer and takes the polygon path).
-    fn open_regions(&mut self, it: &Item) -> Result<Option<Rc<Vec<Region>>>, String> {
+    fn open_regions(&mut self, it: &Item) -> Result<Option<Arc<Vec<Region>>>, String> {
         Ok(match self.value(it)? {
             Value::Regions(r) if !r.iter().all(Region::exact) => Some(r),
             _ => None,
         })
     }
 
-    fn poly(&mut self, it: &Item) -> Result<Rc<Merged>, String> {
+    fn poly(&mut self, it: &Item) -> Result<Arc<Merged>, String> {
         let v = match it {
             Item::Layer(n) => self.layer(n)?,
             Item::Group(g) => self.group(g)?,
@@ -1895,7 +1935,7 @@ impl Ctx<'_> {
         let cmps: Vec<&str> = form.split(' ').filter(|w| ["<", "<=", ">", ">=", "==", "!="].contains(w)).collect();
         let lims: Vec<i64> = nums.iter().map(|n| self.um(*n)).collect();
         let a = self.poly(op)?;
-        Ok(Value::Poly(Rc::new(select(&a, |ts| {
+        Ok(Value::Poly(Arc::new(select(&a, |ts| {
             let per: i64 = Merged::from_tiles(ts).edges().iter().map(|e| e.len()).sum();
             cmps.iter().zip(&lims).all(|(c, l)| if *c == "!=" { per != *l } else { compare(per, c, *l) })
         }))))
@@ -1920,10 +1960,10 @@ impl Ctx<'_> {
         } else {
             grow(&a, d)
         };
-        Ok(Value::Poly(Rc::new(m)))
+        Ok(Value::Poly(Arc::new(m)))
     }
 
-    fn angled_operands(&mut self, ops: &[&Item]) -> Result<Option<Vec<Rc<Vec<Polygon>>>>, String> {
+    fn angled_operands(&mut self, ops: &[&Item]) -> Result<Option<Vec<Arc<Vec<Polygon>>>>, String> {
         let vs: Vec<Value> = ops.iter().map(|o| self.value(o)).collect::<Result<_, _>>()?;
         if !vs.iter().any(|v| matches!(v, Value::Angled(_))) {
             return Ok(None);
@@ -1932,20 +1972,20 @@ impl Ctx<'_> {
     }
 
     /// An operand's edges: a polygon layer's boundary, or an edge layer as it is.
-    fn edges(&mut self, it: &Item) -> Result<Rc<Vec<Edge>>, String> {
+    fn edges(&mut self, it: &Item) -> Result<Arc<Vec<Edge>>, String> {
         let v = match it {
             Item::Layer(n) => self.layer(n)?,
             Item::Group(g) | Item::Bracket(g) => self.group(g)?,
             _ => return Err(format!("not a layer operand: {}", signature(std::slice::from_ref(it)))),
         };
         match v {
-            Value::Poly(m) => Ok(Rc::new(m.edges())),
+            Value::Poly(m) => Ok(Arc::new(m.edges())),
             Value::Edges(e) => Ok(e),
             // a check with no result: no pair, so no edge under any reading of a result used as an edge layer
-            Value::Results(r) if r.is_empty() => Ok(Rc::new(Vec::new())),
+            Value::Results(r) if r.is_empty() => Ok(Arc::new(Vec::new())),
             Value::Results(_) => Err("a check result used as a layer".into()),
-            Value::Regions(r) => Ok(Rc::new(regions_poly(&r)?.edges())),
-            v @ Value::Angled(_) => Ok(Rc::new(as_poly(v)?.edges())),
+            Value::Regions(r) => Ok(Arc::new(regions_poly(&r)?.edges())),
+            v @ Value::Angled(_) => Ok(Arc::new(as_poly(v)?.edges())),
             Value::AngledEdges(e) => {
                 if e.iter().all(|x| x.a.0 == x.b.0 || x.a.1 == x.b.1) {
                     Ok(e)
@@ -1965,7 +2005,7 @@ impl Ctx<'_> {
     }
 
     /// The polygon layer an operand is, when it is one on orthogonal shapes.
-    fn cover(&mut self, it: &Item) -> Result<Option<Rc<Merged>>, String> {
+    fn cover(&mut self, it: &Item) -> Result<Option<Arc<Merged>>, String> {
         let v = match it {
             Item::Bracket(g) => self.expr(g)?,
             it => self.value(it)?,
@@ -2143,10 +2183,10 @@ impl Ctx<'_> {
         if let (false, false, Some(b)) = (internal, opts.iter().any(|o| o == "MEASURE"), eb.as_mut()) {
             let cover = [self.cover(first)?, self.cover(ops[1])?];
             if let Some(m) = &cover[1] {
-                ea = Rc::new(uncovered(&ea, m, ext > 0));
+                ea = Arc::new(uncovered(&ea, m, ext > 0));
             }
             if let Some(m) = &cover[0] {
-                *b = Rc::new(uncovered(b, m, ext > 0));
+                *b = Arc::new(uncovered(b, m, ext > 0));
             }
         }
         let mut pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
@@ -2162,16 +2202,16 @@ impl Ctx<'_> {
                 .iter()
                 .map(|p| region_of(seg_of(&ea[p.a], p.lo, p.hi), seg_of(&eb[p.b], p.lo, p.hi), p.dist, p.dist, true))
                 .collect::<Result<Vec<Region>, String>>()?;
-            return Ok(Value::Regions(Rc::new(rs)));
+            return Ok(Value::Regions(Arc::new(rs)));
         }
         if bracketed {
-            Ok(Value::Edges(Rc::new(measured_parts(&ea, &pairs, eb.is_none()))))
+            Ok(Value::Edges(Arc::new(measured_parts(&ea, &pairs, eb.is_none()))))
         } else {
             let r = pairs
                 .iter()
                 .map(|p| Marker::Edges { a: seg_of(&ea[p.a], p.lo, p.hi), b: seg_of(&eb.as_deref().unwrap_or(&ea)[p.b], p.lo, p.hi), value: p.dist })
                 .collect();
-            Ok(Value::Results(Rc::new(r)))
+            Ok(Value::Results(Arc::new(r)))
         }
     }
 
@@ -2310,7 +2350,7 @@ impl Ctx<'_> {
                 }
                 for (n, g) in names.iter().zip([p, &pb[j]]) {
                     self.locals.insert(n.clone(), Vec::new());
-                    self.local_memo.insert(n.clone(), Ok(Value::Poly(Rc::new(Merged::from_tiles(g)))));
+                    self.local_memo.insert(n.clone(), Ok(Value::Poly(Arc::new(Merged::from_tiles(g)))));
                 }
                 let mut v = vec![Item::Words(vec!["EXT".into()]), Item::Layer(names[0].clone()), Item::Layer(names[1].clone())];
                 v.extend(rest.iter().cloned());
@@ -2322,15 +2362,15 @@ impl Ctx<'_> {
             }
         }
         if rest.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "REGION"))) {
-            return Ok(Value::Poly(Rc::new(Merged::from_tiles(&regions))));
+            return Ok(Value::Poly(Arc::new(Merged::from_tiles(&regions))));
         }
-        Ok(Value::Results(Rc::new(out)))
+        Ok(Value::Results(Arc::new(out)))
     }
 
     /// A AND B NOT CONNECTED: where a polygon of A lies over one of B on another net.
     fn and_of_two_nets(&mut self, ops: &[&Item], form: &str) -> Result<Value, String> {
         if ops.iter().any(|o| self.is_empty(o)) {
-            return Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))));
+            return Ok(Value::Poly(Arc::new(Merged::from_tiles(&[]))));
         }
         let nets = self.nets()?;
         let mut sides: Vec<NetLayer> = Vec::new();
@@ -2357,7 +2397,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        Ok(Value::Poly(Rc::new(Merged::from_tiles(&out))))
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&out))))
     }
 
     /// DENSITY A [expression of AREA(A)] cmp n with no window: the whole layout is one, given where the limit is met.
@@ -2376,7 +2416,7 @@ impl Ctx<'_> {
         if compare_f((v * 1e9).round() / 1e9, cmp, lim) {
             return self.expr(&[Item::Words(vec!["EXTENT".into()])]);
         }
-        Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))))
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&[]))))
     }
 
     /// DENSITY A [B ...] [\[expression\]] cmp n WINDOW w STEP s BACKUP INSIDE OF LAYER L BY POLYGON, the options in any order:
@@ -2475,7 +2515,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        Ok(Value::Poly(Rc::new(Merged::from_tiles(&kept))))
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&kept))))
     }
 
     /// A measurement between two layers one of which holds nothing: no pair of edges under any option, so nothing;
@@ -2492,9 +2532,9 @@ impl Ctx<'_> {
             return None;
         }
         match [a, b].into_iter().find(|i| bare_group(i)) {
-            Some(x) => self.edges(x).ok().map(|e| Value::Edges(Rc::new(e.to_vec()))),
-            None if [a, b].iter().any(|i| matches!(i, Item::Bracket(_))) => Some(Value::Edges(Rc::new(Vec::new()))),
-            None => Some(Value::Results(Rc::new(Vec::new()))),
+            Some(x) => self.edges(x).ok().map(|e| Value::Edges(Arc::new(e.to_vec()))),
+            None if [a, b].iter().any(|i| matches!(i, Item::Bracket(_))) => Some(Value::Edges(Arc::new(Vec::new()))),
+            None => Some(Value::Results(Arc::new(Vec::new()))),
         }
     }
 
@@ -2506,7 +2546,7 @@ impl Ctx<'_> {
 
     /// WITH TEXT: see the form's place in [`Self::expr_forms`]. Its own function, as [`Self::holes_of`] is.
     fn with_text(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
-        let poly = |m: Merged| Ok(Value::Poly(Rc::new(m)));
+        let poly = |m: Merged| Ok(Value::Poly(Arc::new(m)));
         // NOT WITH TEXT: the polygons WITH TEXT would not keep
         let neg = form.starts_with("NOT ") || form.starts_with("L NOT ");
         let infix = form.starts_with("L ");
@@ -2693,7 +2733,7 @@ impl Ctx<'_> {
                 kept.push(pts.clone());
             }
         }
-        Ok(Value::Poly(Rc::new(Merged::new(&kept))))
+        Ok(Value::Poly(Arc::new(Merged::new(&kept))))
     }
 
     fn expr_forms(&mut self, its: &[Item]) -> Result<Value, String> {
@@ -2760,7 +2800,7 @@ impl Ctx<'_> {
         let form = level_form(its);
         let ops: Vec<&Item> = its.iter().filter(|i| matches!(i, Item::Layer(_) | Item::Group(_))).collect();
         let nums: Vec<f64> = its.iter().filter_map(|i| self.num(i)).collect();
-        let poly = |m: Merged| Ok(Value::Poly(Rc::new(m)));
+        let poly = |m: Merged| Ok(Value::Poly(Arc::new(m)));
         match form.as_str() {
             "L" => match its.first() {
                 Some(Item::Layer(n)) => self.layer(n),
@@ -2889,7 +2929,7 @@ impl Ctx<'_> {
                         (false, false) => Some(!keep),
                         _ => None,
                     })?;
-                    return Ok(Value::Regions(Rc::new(r)));
+                    return Ok(Value::Regions(Arc::new(r)));
                 }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| ts.iter().any(|t| contact(t, &b, singular)) == keep))
@@ -3242,7 +3282,7 @@ impl Ctx<'_> {
                     let near = Near::new(&e, edge_box);
                     return keep_angled(&pa, |p| {
                         let bb = grown(&hull_box(p), 1);
-                        let bnd: Vec<Edge> = angled_edges(Value::Angled(Rc::new(vec![p.clone()])))?.to_vec();
+                        let bnd: Vec<Edge> = angled_edges(Value::Angled(Arc::new(vec![p.clone()])))?.to_vec();
                         let n = near
                             .at(&bb)
                             .into_iter()
@@ -3365,7 +3405,7 @@ impl Ctx<'_> {
                         (_, Some(true)) if !inside => Some(!neg),
                         _ => None,
                     })?;
-                    return Ok(Value::Regions(Rc::new(r)));
+                    return Ok(Value::Regions(Arc::new(r)));
                 }
                 let (a, b) = (self.poly(ops[0])?, self.poly(ops[1])?);
                 poly(select(&a, |ts| {
@@ -3548,7 +3588,7 @@ impl Ctx<'_> {
                             Value::Results(_) => false,
                         };
                         if empty {
-                            return Ok(if region { Value::Poly(Rc::new(Merged::from_tiles(&[]))) } else { Value::Results(Rc::new(Vec::new())) });
+                            return Ok(if region { Value::Poly(Arc::new(Merged::from_tiles(&[]))) } else { Value::Results(Arc::new(Vec::new())) });
                         }
                     }
                 }
@@ -3567,7 +3607,7 @@ impl Ctx<'_> {
                 for o in &ops {
                     if let Ok(Value::Edges(e)) = self.value(o) {
                         if e.is_empty() {
-                            return Ok(if region { Value::Regions(Rc::new(Vec::new())) } else { Value::Results(Rc::new(Vec::new())) });
+                            return Ok(if region { Value::Regions(Arc::new(Vec::new())) } else { Value::Results(Arc::new(Vec::new())) });
                         }
                         edge_layer = true;
                     }
@@ -3799,9 +3839,9 @@ impl Ctx<'_> {
                             _ => Err("form not run: REGION of a result that is not an edge pair".to_string()),
                         })
                         .collect::<Result<Vec<Region>, String>>()?;
-                    return Ok(Value::Regions(Rc::new(rs)));
+                    return Ok(Value::Regions(Arc::new(rs)));
                 }
-                Ok(Value::Results(Rc::new(r)))
+                Ok(Value::Results(Arc::new(r)))
             }
             // SIZE A BY d INSIDE OF B STEP s: grown s at a time, each step cut back to B, until d (the last step the
             // rest), so the growth follows B's inside. A shape of A reaching outside B (kept or cut at the first
@@ -3876,7 +3916,7 @@ impl Ctx<'_> {
                 let lims: Vec<i64> = nums.iter().map(|&n| self.um(n)).collect();
                 let kept: Vec<Edge> =
                     a.iter().filter(|e| cmps.iter().zip(&lims).all(|(c, l)| compare(e.len(), c, *l))).cloned().collect();
-                Ok(Value::Edges(Rc::new(kept)))
+                Ok(Value::Edges(Arc::new(kept)))
             }
             // AREA: the polygons whose area meets the constraint (one or two), compared in whole square database
             // units
@@ -4077,7 +4117,7 @@ impl Ctx<'_> {
                     Value::Angled(ps) => Some(ps),
                     _ => None,
                 };
-                let a = if angled_a.is_some() { Rc::new(Merged::from_tiles(&[])) } else { self.poly(ops[0])? };
+                let a = if angled_a.is_some() { Arc::new(Merged::from_tiles(&[])) } else { self.poly(ops[0])? };
                 let bound = match inside {
                     Some(b) => {
                         let m = self.poly(b)?;
@@ -4199,13 +4239,13 @@ impl Ctx<'_> {
                 if skew {
                     return Err(format!("form not run: {form} on a layout with a skew edge"));
                 }
-                Ok(Value::Edges(Rc::new(Vec::new())))
+                Ok(Value::Edges(Arc::new(Vec::new())))
             }
             // DFM COPY of an edge layer with EDGE: the same edges
             "DFM COPY L EDGE" => match self.value(ops[0])? {
                 Value::Edges(e) => Ok(Value::Edges(e)),
                 // a check or DFM result with nothing in it: no edge to copy
-                Value::Results(r) if r.is_empty() => Ok(Value::Edges(Rc::new(Vec::new()))),
+                Value::Results(r) if r.is_empty() => Ok(Value::Edges(Arc::new(Vec::new()))),
                 _ => Err(format!("form not run: {form} of a layer other than an edge layer")),
             },
             // NOT ANGLE: the edges ANGLE would not keep
@@ -4222,7 +4262,7 @@ impl Ctx<'_> {
                     _ => return Err(format!("form not run: {form}")),
                 }
                 let Value::Edges(k) = self.expr(&v)? else { return Err(format!("form not run: {form}")) };
-                Ok(Value::Edges(Rc::new(edges_left(&e, &k))))
+                Ok(Value::Edges(Arc::new(edges_left(&e, &k))))
             }
             // ANGLE: edges by their angle to the x axis (0..90). Shapes here are rectilinear (a layer with an angled
             // edge does not run), so an edge is 0 or 90.
@@ -4253,7 +4293,7 @@ impl Ctx<'_> {
                 let e = self.edges(ops[0])?;
                 let angle = |e: &Edge| if e.axis() == Axis::Horizontal { 0.0 } else { 90.0 };
                 let kept: Vec<Edge> = e.iter().filter(|x| cons.iter().all(|(c, v)| compare_f(angle(x), c, *v))).copied().collect();
-                Ok(Value::Edges(Rc::new(kept)))
+                Ok(Value::Edges(Arc::new(kept)))
             }
             // HOLES L cmp area: each hole of L (an inner ring) as a filled polygon, kept by its area. A hole holding
             // an island of L has no settled output (filled or not), so that layer does not run.
@@ -4304,7 +4344,7 @@ impl Ctx<'_> {
                     return Ok(edges_value(out));
                 }
                 let (a, b) = (self.edges(ops[0])?, self.poly(ops[1])?);
-                Ok(Value::Edges(Rc::new(a.iter().flat_map(|e| edge_parts_by_sides(e, &b, inside, neg)).collect())))
+                Ok(Value::Edges(Arc::new(a.iter().flat_map(|e| edge_parts_by_sides(e, &b, inside, neg)).collect())))
             }
             // TOUCH EDGE: the whole edges of A coinciding with an edge of B over a run of positive length (COIN EDGE
             // gives only the coincident part); NOT TOUCH EDGE the other edges of A. As for COIN EDGE, a point
@@ -4322,14 +4362,14 @@ impl Ctx<'_> {
                 // B's cover built once (per edge of A it was quadratic: hours on a block)
                 let cov = EdgeCover::new(&be);
                 let kept: Vec<Edge> = a.iter().filter(|e| cov.and(e).is_empty() != want).copied().collect();
-                Ok(Value::Edges(Rc::new(kept)))
+                Ok(Value::Edges(Arc::new(kept)))
             }
             // OR EDGE: the edges of either layer; where both hold an edge, it is taken once (A's)
             "L OR EDGE L" => {
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
                 let mut out: Vec<Edge> = a.as_ref().clone();
                 out.extend(edges_not(&b, &a));
-                Ok(Value::Edges(Rc::new(out)))
+                Ok(Value::Edges(Arc::new(out)))
             }
             // COIN INSIDE EDGE: the parts of A's edges coinciding with an edge of B where B lies on A's inside (the
             // two shapes on the same side: both edges run the same way, the solid on the left); COIN OUTSIDE EDGE
@@ -4350,7 +4390,7 @@ impl Ctx<'_> {
                     });
                     out.extend(if neg { cov.not(e) } else { cov.and(e) });
                 }
-                Ok(Value::Edges(Rc::new(out)))
+                Ok(Value::Edges(Arc::new(out)))
             }
             "L COIN EDGE L" | "L NOT COIN EDGE L" => {
                 if let Some(v) = self.angled_values(&ops[..2])? {
@@ -4365,7 +4405,7 @@ impl Ctx<'_> {
                     return Ok(edges_value(out));
                 }
                 let (a, b) = (self.edges(ops[0])?, self.edges(ops[1])?);
-                Ok(Value::Edges(Rc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
+                Ok(Value::Edges(Arc::new(if form == "L COIN EDGE L" { edges_and(&a, &b) } else { edges_not(&a, &b) })))
             }
             f if f.starts_with("CONVEX EDGE L ") || f.starts_with("L CONVEX EDGE ") => {
                 let spec = self.convex_spec(its).map_err(|why| format!("form not run: {form} ({why})"))?;
@@ -4378,7 +4418,7 @@ impl Ctx<'_> {
                 let Some(e) = convex_readings(&a, &spec) else {
                     return Err(format!("form not run: {form} (different constraints at the two ends, and an edge that meets them one way round only)"));
                 };
-                Ok(Value::Edges(Rc::new(e)))
+                Ok(Value::Edges(Arc::new(e)))
             }
             "EXTENTS L" => {
                 let a = self.poly(ops[0])?;
@@ -4418,14 +4458,14 @@ impl Ctx<'_> {
                     Value::Regions(r) => r.is_empty(),
                 }) =>
             {
-                Ok(Value::Results(Rc::new(Vec::new())))
+                Ok(Value::Results(Arc::new(Vec::new())))
             }
             // ENC/EXT/INT with an operand in brackets (the output: the measured parts of its edges), where that operand
             // has no edges: no part is measured under any reading
             f if (f.starts_with("ENC [..] ") || f.starts_with("EXT [..] ") || f.starts_with("INT [..] "))
                 && its.iter().find(|i| matches!(i, Item::Bracket(_))).is_some_and(|b| self.edges(b).is_ok_and(|e| e.is_empty())) =>
             {
-                Ok(Value::Edges(Rc::new(Vec::new())))
+                Ok(Value::Edges(Arc::new(Vec::new())))
             }
             "L AND L NOT CONNECTED" => self.and_of_two_nets(&ops, &form),
             // the box around everything on L (read where that is one shape, or none)
@@ -4478,7 +4518,7 @@ impl Ctx<'_> {
             let (s, e) = ((p + q - w) / 2, (p + q + w) / 2);
             out.push(if flat { Rect { x0: lo, y0: s, x1: hi, y1: e } } else { Rect { x0: s, y0: lo, x1: e, y1: hi } });
         }
-        Ok(Value::Poly(Rc::new(Merged::from_tiles(&out))))
+        Ok(Value::Poly(Arc::new(Merged::from_tiles(&out))))
     }
 
     /// `EXT|INT|ENC` of one or two layers, `OPPOSITE`, giving edges of one operand: in brackets, the parts measured;
@@ -4635,9 +4675,9 @@ impl Ctx<'_> {
             }
         }
         if pairs_only {
-            return Ok(Value::Results(Rc::new(parts.iter().map(|e| Marker::Shape { rect: bbox_edge(e), value: 0 }).collect())));
+            return Ok(Value::Results(Arc::new(parts.iter().map(|e| Marker::Shape { rect: bbox_edge(e), value: 0 }).collect())));
         }
-        Ok(Value::Edges(Rc::new(if rest { edges_not(&whole, &parts) } else { edges_and(&whole, &parts) })))
+        Ok(Value::Edges(Arc::new(if rest { edges_not(&whole, &parts) } else { edges_and(&whole, &parts) })))
     }
 
     /// Whether an operand evaluates to nothing.
@@ -4773,12 +4813,12 @@ impl Ctx<'_> {
                 }
             }
             return match (bracket, has("REGION"), has("EXTENTS")) {
-                (true, false, false) => Ok(Some(Value::Edges(Rc::new(ends)))),
-                (false, true, true) => Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&boxes))))),
-                (false, false, false) => Ok(Some(Value::Results(Rc::new(boxes.iter().map(|r| Marker::Shape { rect: *r, value: 0 }).collect())))),
+                (true, false, false) => Ok(Some(Value::Edges(Arc::new(ends)))),
+                (false, true, true) => Ok(Some(Value::Poly(Arc::new(Merged::from_tiles(&boxes))))),
+                (false, false, false) => Ok(Some(Value::Results(Arc::new(boxes.iter().map(|r| Marker::Shape { rect: *r, value: 0 }).collect())))),
                 // REGION alone is the triangle between the two ends
                 (false, true, false) if !triangles.is_empty() => ba::boolean_polygons(&triangles, &[], Op::Or).map(|v| Some(angled_value(v))).map_err(refused),
-                _ if boxes.is_empty() => Ok(Some(Value::Poly(Rc::new(Merged::from_tiles(&[]))))),
+                _ if boxes.is_empty() => Ok(Some(Value::Poly(Arc::new(Merged::from_tiles(&[]))))),
                 _ => Ok(None),
             };
         }
@@ -4790,7 +4830,7 @@ impl Ctx<'_> {
     fn composed(&mut self, its: &[Item], form: &str, ops: &[&Item], nums: &[f64]) -> Result<Value, String> {
         let refuse = |why: &str| Err(format!("form not run: {form}{}{why}", if why.is_empty() { "" } else { " " }));
         let words = |w: &str| Item::Words(w.split(' ').map(str::to_string).collect());
-        let nothing = || Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))));
+        let nothing = || Ok(Value::Poly(Arc::new(Merged::from_tiles(&[]))));
         // `IN`, `OUT` for INSIDE, OUTSIDE before EDGE or BY
         if its.iter().any(|i| matches!(i, Item::Words(w) if w.iter().any(|x| x == "IN" || x == "OUT"))) {
             let v: Vec<Item> = its
@@ -4851,7 +4891,7 @@ impl Ctx<'_> {
             }
             let all = self.edges(ops[0])?;
             let Value::Edges(k) = self.expr(&v)? else { return refuse("") };
-            return Ok(Value::Edges(Rc::new(edges_left(&all, &k))));
+            return Ok(Value::Edges(Arc::new(edges_left(&all, &k))));
         }
         // A op B with a count: `!= n` is the rest of `== n`, `NOT op cmp n` the rest of `op cmp n`. A polygon with
         // none of B is where readings part (is a count of 0 compared, or never selected?): then not run.
@@ -4938,7 +4978,7 @@ impl Ctx<'_> {
                         keep.extend(c.iter().map(|&i| a.tiles[i]));
                     }
                 }
-                Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+                Ok(Value::Poly(Arc::new(Merged::from_tiles(&keep))))
             }
             // WITH NEIGHBOR A [B] cmp n SPACE < d CENTERS: the polygons of A with that many others (of B, or of A
             // itself) whose middle (of the box around it) lies within d of theirs
@@ -4986,7 +5026,7 @@ impl Ctx<'_> {
                         keep.extend(ts.iter().copied());
                     }
                 }
-                Ok(Value::Poly(Rc::new(Merged::from_tiles(&keep))))
+                Ok(Value::Poly(Arc::new(Merged::from_tiles(&keep))))
             }
             // TOUCH EDGE with ENDPOINT: also (only) edges that meet an edge of B in a point. Settled for an end on an
             // end; an end on the middle of the other edge, or a coincidence beside a point, is not.
@@ -5021,7 +5061,7 @@ impl Ctx<'_> {
                         held.push(*e);
                     }
                 }
-                Ok(Value::Edges(Rc::new(held)))
+                Ok(Value::Edges(Arc::new(held)))
             }
             // OFFGRID A n: the corners of A off a grid of n units of the deck's own PRECISION
             "OFFGRID L n" => {
@@ -5036,7 +5076,7 @@ impl Ctx<'_> {
                     None => self.poly(ops[0])?.rings().iter().flatten().map(|e| e.a).collect(),
                 };
                 let bad = pts.iter().filter(|q| !on(q.0) || !on(q.1));
-                Ok(Value::Results(Rc::new(bad.map(|q| Marker::Shape { rect: Rect { x0: q.0, y0: q.1, x1: q.0, y1: q.1 }, value: 0 }).collect())))
+                Ok(Value::Results(Arc::new(bad.map(|q| Marker::Shape { rect: Rect { x0: q.0, y0: q.1, x1: q.0, y1: q.1 }, value: 0 }).collect())))
             }
             // every result of these is a polygon (or part) of the first layer
             f if (f.starts_with("L INSIDE CELL ") || f.starts_with("L NOT INSIDE CELL ") || f.starts_with("RECTANGLE L ") || f.starts_with("NOT RECTANGLE L ")
@@ -5047,7 +5087,7 @@ impl Ctx<'_> {
             f if (f.starts_with("INT L ") || f.starts_with("EXT L ") || f.starts_with("ENC L ") || f.starts_with("L ENC L ") || f.starts_with("L EXT L "))
                 && (self.is_empty(ops[0]) || ops.len() > 1 && !f.contains("OUTSIDE") && self.is_empty(ops[1])) =>
             {
-                Ok(Value::Results(Rc::new(Vec::new())))
+                Ok(Value::Results(Arc::new(Vec::new())))
             }
             _ => refuse(""),
         }
@@ -5093,7 +5133,7 @@ fn turning_edges(e: &[Edge], spec: &ConvexSpec) -> Option<Value> {
         at.entry(x.b).or_default().push(x.axis());
     }
     let turns = |x: &Edge| [x.a, x.b].iter().any(|p| at[p].iter().any(|o| *o != x.axis()));
-    Some(Value::Edges(Rc::new(e.iter().filter(|x| turns(x)).copied().collect())))
+    Some(Value::Edges(Arc::new(e.iter().filter(|x| turns(x)).copied().collect())))
 }
 
 /// Which end is end 1 is not settled by any public source: the edges under both readings, when they agree.
@@ -5578,21 +5618,21 @@ fn measured_parts(ea: &[Edge], pairs: &[Pair], both: bool) -> Vec<Edge> {
 /// An edge layer's value: rectilinear when no edge is angled.
 fn edges_value(e: Vec<Edge>) -> Value {
     if e.iter().all(|x| x.a.0 == x.b.0 || x.a.1 == x.b.1) {
-        Value::Edges(Rc::new(e))
+        Value::Edges(Arc::new(e))
     } else {
-        Value::AngledEdges(Rc::new(e))
+        Value::AngledEdges(Arc::new(e))
     }
 }
 
 /// A value's edges at any angle: a polygon layer's boundary (the solid on the left of each edge), or an edge
 /// layer as it is.
-fn angled_edges(v: Value) -> Result<Rc<Vec<Edge>>, String> {
+fn angled_edges(v: Value) -> Result<Arc<Vec<Edge>>, String> {
     match v {
         Value::Edges(e) | Value::AngledEdges(e) => Ok(e),
-        Value::Angled(ps) => Ok(Rc::new(
+        Value::Angled(ps) => Ok(Arc::new(
             ps.iter().flat_map(|p| std::iter::once(&p.hull).chain(&p.holes)).flat_map(|r| r.windows(2).map(|w| Edge { a: w[0], b: w[1] })).collect(),
         )),
-        v => Ok(Rc::new(as_poly(v)?.edges())),
+        v => Ok(Arc::new(as_poly(v)?.edges())),
     }
 }
 
@@ -5688,7 +5728,7 @@ fn gaps(e: &Edge, on: &[Run]) -> Vec<Edge> {
 
 /// The edges of polygons, holes included.
 fn boundary_edges(b: &[Polygon]) -> Result<Vec<Edge>, String> {
-    Ok(angled_edges(Value::Angled(Rc::new(b.to_vec())))?.to_vec())
+    Ok(angled_edges(Value::Angled(Arc::new(b.to_vec())))?.to_vec())
 }
 
 /// The parts of edge `e` with the polygons `b` on both sides (`inside`) or on neither side (not `inside`); `neg`
@@ -5777,7 +5817,7 @@ const ANGLED_FORM: &str = "in a form not run on angled shapes";
 
 /// An operand of the any-angle measurement as the evaluator holds it.
 enum AnyOperand {
-    Polys(Rc<Vec<Polygon>>),
+    Polys(Arc<Vec<Polygon>>),
     Edges(Vec<((i32, i32), (i32, i32))>),
 }
 
@@ -5895,7 +5935,7 @@ fn any_angle_check_between(
         found = kept;
     }
     if !region {
-        return Ok(Value::Results(Rc::new(
+        return Ok(Value::Results(Arc::new(
             found
                 .iter()
                 .map(|f| Marker::Edges { a: [f.e1.0 .0, f.e1.0 .1, f.e1.1 .0, f.e1.1 .1], b: [f.e2.0 .0, f.e2.0 .1, f.e2.1 .0, f.e2.1 .1], value: f.value })
@@ -5931,16 +5971,16 @@ fn any_angle_check_between(
 
 /// A value as a rectilinear polygon layer; an angled layer whose shapes are all rectilinear is one, any other
 /// is NOT RUN here (the form has no any-angle reading yet).
-fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
+fn as_poly(v: Value) -> Result<Arc<Merged>, String> {
     match v {
         Value::Poly(m) => Ok(m),
         // a check with no result: no area under any reading of a result used as a layer
-        Value::Results(r) if r.is_empty() => Ok(Rc::new(Merged::from_tiles(&[]))),
+        Value::Results(r) if r.is_empty() => Ok(Arc::new(Merged::from_tiles(&[]))),
         Value::Results(_) => Err("a check result used as a layer".into()),
         Value::Edges(_) | Value::AngledEdges(_) => Err("form not run: an edge layer used as a polygon layer".into()),
         Value::Regions(r) => regions_poly(&r),
         Value::Angled(ps) => match ba::tiles_of(&ps) {
-            Some(t) => Ok(Rc::new(Merged::from_tiles(&t))),
+            Some(t) => Ok(Arc::new(Merged::from_tiles(&t))),
             None => {
                 let n = ps.iter().filter(|p| ba::tiles_of(std::slice::from_ref(*p)).is_none()).count();
                 Err(format!("form not run: a layer with {n} angled polygon(s), {ANGLED_FORM}"))
@@ -5950,18 +5990,18 @@ fn as_poly(v: Value) -> Result<Rc<Merged>, String> {
 }
 
 /// A value as exact polygons (any angle).
-fn as_polygons(v: Value) -> Result<Rc<Vec<Polygon>>, String> {
+fn as_polygons(v: Value) -> Result<Arc<Vec<Polygon>>, String> {
     match v {
         Value::Angled(ps) => Ok(ps),
-        v => Ok(Rc::new(ba::polygons_of_rects(&as_poly(v)?.tiles))),
+        v => Ok(Arc::new(ba::polygons_of_rects(&as_poly(v)?.tiles))),
     }
 }
 
 /// A boolean's polygons as a value: rectilinear again when no angled edge is left.
 fn angled_value(ps: Vec<Polygon>) -> Value {
     match ba::tiles_of(&ps) {
-        Some(t) => Value::Poly(Rc::new(Merged::from_tiles(&t))),
-        None => Value::Angled(Rc::new(ps)),
+        Some(t) => Value::Poly(Arc::new(Merged::from_tiles(&t))),
+        None => Value::Angled(Arc::new(ps)),
     }
 }
 
@@ -6401,9 +6441,9 @@ fn edge_parts_by_sides(e: &Edge, b: &Merged, inside: bool, neg: bool) -> Vec<Edg
 }
 
 /// Regions as a polygon layer: only when every region is exact (the shape is settled).
-fn regions_poly(rs: &[Region]) -> Result<Rc<Merged>, String> {
+fn regions_poly(rs: &[Region]) -> Result<Arc<Merged>, String> {
     if rs.iter().all(Region::exact) {
-        Ok(Rc::new(Merged::from_tiles(&rs.iter().map(|r| r.hi).collect::<Vec<_>>())))
+        Ok(Arc::new(Merged::from_tiles(&rs.iter().map(|r| r.hi).collect::<Vec<_>>())))
     } else {
         Err("form not run: a REGION shape not settled by any public source is used as a layer".into())
     }
@@ -6762,6 +6802,8 @@ pub(crate) fn eval_rule(cx: &mut Ctx, name: &str, body: &[Vec<Tok>]) -> RuleRun 
     cx.locals = body.iter().filter_map(|t| assignment(t)).map(|(n, rhs)| (n.clone(), rhs.to_vec())).collect();
     cx.local_memo.clear();
     cx.group_memo.clear();
+    cx.memo.clear();
+    cx.acc.clear();
     let mut markers = Vec::new();
     for toks in body {
         if assignment(toks).is_some() {
@@ -7063,7 +7105,7 @@ fn meet(a: &Rect, b: &Rect) -> bool {
 /// One measurement statement evaluated: its primary layer's polygons, and per polygon the values of its properties.
 struct Measured {
     name: String,
-    prim: Rc<Merged>,
+    prim: Arc<Merged>,
     /// the polygon of each tile of `prim`
     poly_of: Vec<usize>,
     values: Vec<Vec<(String, f64)>>,
@@ -7300,7 +7342,7 @@ fn find_devices(cx: &mut Ctx, stmts: &[Stmt], models: &[String], measures: &[Str
                 continue;
             }
         };
-        let aux: Vec<(&String, Result<Rc<Merged>, String>)> =
+        let aux: Vec<(&String, Result<Arc<Merged>, String>)> =
             if seed.tiles.is_empty() { Vec::new() } else { d.aux.iter().map(|l| (l, cx.layer(l).and_then(as_poly))).collect() };
         for g in components(&seed) {
             let ts: Vec<Rect> = g.iter().map(|&i| seed.tiles[i]).collect();
@@ -7391,7 +7433,7 @@ pub fn devices(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models
 pub fn devices_measured(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, models: &[String], measures: &[String]) -> Devices {
     let run = |less_island| {
         let (_, _, d, met) =
-            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }), &|_, _, _| {});
+            drive(stmts, drawn, texts, per_um, &[], Some(models), measures, Some(HoleReading { less_island }), 1, &|_, _, _| {});
         (d, met)
     };
     let (first, met) = run(false);
@@ -7510,21 +7552,22 @@ pub fn vacuous_rules(stmts: &[Stmt], drawn: &Drawn, texts: &Texts) -> std::colle
 }
 
 pub fn run(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String]) -> (Vec<RuleRun>, Vec<String>) {
-    run_told(stmts, drawn, texts, per_um, only, &|_, _, _| {})
+    run_told(stmts, drawn, texts, per_um, only, 4, &|_, _, _| {})
 }
 
 /// Told at the end of a rule: the rule, its seconds, and the layers derived for it that took a second or more.
 pub type Told<'a> = &'a dyn Fn(&RuleRun, f64, &[(String, f64)]);
 
 /// `run`, with each rule and the seconds it took told as it ends: a whole deck on a whole block is long, and a
-/// silent run cannot be told from a stuck one.
-pub fn run_told(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], done: Told) -> (Vec<RuleRun>, Vec<String>) {
-    let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None, done);
+/// silent run cannot be told from a stuck one. The rules run on so many threads; what comes back does not depend
+/// on it, only the order in which `done` hears of them.
+pub fn run_told(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], threads: usize, done: Told) -> (Vec<RuleRun>, Vec<String>) {
+    let (runs, problems, ..) = drive(stmts, drawn, texts, per_um, only, None, &[], None, threads, done);
     (runs, problems)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>, done: Told) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
+fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[String], devices: Option<&[String]>, measures: &[String], holes: Option<HoleReading>, threads: usize, done: Told) -> (Vec<RuleRun>, Vec<String>, Devices, bool) {
     let (stmts, unexpanded) = expand_deck_macros(stmts);
     let stmts = &stmts[..];
     let tmap = text_map(stmts);
@@ -7551,7 +7594,9 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         })
         .collect();
     let total = connects.len();
-    let mut cx = Ctx {
+    let context = |store, me| Ctx {
+        store,
+        me,
         holes,
         holes_met: false,
         sy: &sy,
@@ -7576,17 +7621,18 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         local_memo: HashMap::new(),
         group_memo: HashMap::new(),
         lenient: devices.map(|_| Vec::new()),
-        soft,
+        soft: soft.clone(),
         soft_conflicts: Vec::new(),
-        connects,
+        connects: connects.clone(),
         conn: total,
-        def_conn,
-        nets: HashMap::new(),
+        def_conn: def_conn.clone(),
         acc: HashMap::new(),
         last_acc: None,
         net_values: HashMap::new(),
     };
     if let Some(models) = devices {
+        let store = Store::default();
+        let mut cx = context(&store, 0);
         let d = find_devices(&mut cx, stmts, models, measures);
         return (Vec::new(), problems, d, cx.holes_met);
     }
@@ -7622,25 +7668,67 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
         }
         Ok(v)
     };
-    let mut out = Vec::new();
-    let mut k = 0;
-    for st in stmts {
-        if let Stmt::Rule { name, body, .. } = st {
-            cx.conn = at[k];
-            k += 1;
-            if only.is_empty() || only.iter().any(|o| o == name) {
-                let t0 = std::time::Instant::now();
-                let r = match expand(body) {
-                    Ok(b) => eval_rule(&mut cx, name, &b),
-                    Err(why) => RuleRun { name: name.to_string(), not_run: Some(why), markers: vec![] },
-                };
-                done(&r, t0.elapsed().as_secs_f64(), &std::mem::take(&mut cx.slow));
-                out.push(r);
-            }
+    // each rule with the CONNECTs before it
+    let rules = stmts.iter().filter_map(|st| if let Stmt::Rule { name, body, .. } = st { Some((name, expand(body))) } else { None });
+    let rules: Vec<_> = rules.zip(&at).filter(|((name, _), _)| only.is_empty() || only.contains(name)).map(|((name, body), &conn)| (name, body, conn)).collect();
+    // what each definition and each rule names, and the connectivity it may ask for
+    let named = |toks: &mut dyn Iterator<Item = &Tok>, conn: usize| -> Vec<Key> {
+        let words = toks.filter_map(|t| if let Tok::Word(w) = t { Some(w) } else { None });
+        let names: BTreeSet<&String> = words.filter(|w| defs.contains_key(*w) || map.contains_key(*w)).collect();
+        names.into_iter().map(|n| Key::Layer(n.clone())).chain(std::iter::once(Key::Nets(conn))).collect()
+    };
+    let def_reads = defs.iter().map(|(n, toks)| (n.clone(), named(&mut toks.iter(), def_conn.get(n).copied().unwrap_or(total)))).collect();
+    let reads: Vec<Vec<Key>> = rules.iter().map(|(_, b, conn)| b.as_ref().map_or_else(|_| Vec::new(), |b| named(&mut b.iter().flatten(), *conn))).collect();
+    // any connectivity may ask for these
+    let stamped = defs.iter().filter(|(_, t)| matches!(t.first(), Some(Tok::Word(s)) if s.eq_ignore_ascii_case("STAMP"))).map(|(n, _)| n);
+    let pinned = connects.iter().flatten().chain(stamped).map(|n| Key::Layer(n.clone())).collect();
+    let store = Store::new(def_reads, &reads, &pinned, threads.max(1));
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let holes_met = std::sync::atomic::AtomicBool::new(false);
+    let mut out: Vec<Option<RuleRun>> = rules.iter().map(|_| None).collect();
+    let work = |me: usize, told: std::sync::mpsc::Sender<Ended>| {
+        let mut cx = context(&store, me);
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((name, body, conn)) = rules.get(i) else { break };
+            cx.conn = *conn;
+            let place = store.enter();
+            let t0 = std::time::Instant::now();
+            let r = match body {
+                Ok(b) => eval_rule(&mut cx, name, b),
+                Err(why) => RuleRun { name: name.to_string(), not_run: Some(why.clone()), markers: vec![] },
+            };
+            store.read(&reads[i]);
+            drop(place);
+            // the receiver outlives the workers
+            let _ = told.send((i, r, t0.elapsed().as_secs_f64(), std::mem::take(&mut cx.slow)));
         }
-    }
-    (out, problems, Devices::default(), cx.holes_met)
+        holes_met.fetch_or(cx.holes_met, std::sync::atomic::Ordering::Relaxed);
+    };
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for me in 0..(threads.max(1) * WAITING).clamp(1, rules.len().max(1)) {
+            let (tx, work) = (tx.clone(), &work);
+            std::thread::Builder::new().stack_size(WORKER_STACK).spawn_scoped(s, move || work(me, tx)).expect("a thread for the rules");
+        }
+        drop(tx);
+        for (i, r, secs, slow) in rx {
+            done(&r, secs, &slow);
+            out[i] = Some(r);
+        }
+    });
+    (out.into_iter().flatten().collect(), problems, Devices::default(), holes_met.into_inner())
 }
+
+/// A rule by its place in the deck, its result, its seconds, and the layers derived for it that took a second or more.
+type Ended = (usize, RuleRun, f64, Vec<(String, f64)>);
+
+/// Threads per place to work, so that a place is not empty while others wait for a layer.
+const WAITING: usize = 4;
+
+/// A definition nested deeply is evaluated by recursion.
+const WORKER_STACK: usize = 64 << 20;
 
 #[cfg(test)]
 mod tests {

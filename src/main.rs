@@ -64,7 +64,9 @@ flags:
                         browser reads it); the text report lists the first 200
   --json                machine-readable JSON instead of text
   --progress            a line on stderr for each finished step of `check`
-  --threads N           threads for `check` (default: all); the report does not depend on it
+  --threads N           threads for `check` (default: all) and `deck-check` (default: the physical cores,
+                        at most the suite's cap); the report does not depend on it, the memory of
+                        `deck-check` does
   --fail-on-violation   exit 3 when any violation is found (CI gate); mask-check: a rule with
                         severity=warning (a recommended rule) is reported, never fails
   --views DIR    render ranked violation views (PNG) into DIR — diagnostic evidence,
@@ -700,7 +702,7 @@ fn deck_check(args: &[String]) {
         exit(2);
     };
     let valued = [
-        "--deck", "--env-file", "--set", "--top", "--rules", "--waive", "--waiver-report", "--markers", "--devices", "--measure",
+        "--deck", "--env-file", "--set", "--top", "--rules", "--waive", "--waiver-report", "--markers", "--devices", "--measure", "--threads",
     ];
     if let Some(e) = stray_argument(args, &valued, &["--nets", "--progress"]) {
         diag!("error: `deck-check`: {e}");
@@ -819,6 +821,13 @@ fn deck_check(args: &[String]) {
         diag!("note: {} device(s), {} not settled, {} layer(s) left out of the connectivity", d.found.len(), unsettled.len(), d.left_out.len());
         exit(if unsettled.is_empty() { 0 } else { 4 });
     }
+    let threads = opt(args, "--threads").map(|n| {
+        n.parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            diag!("error: --threads needs a number above 0, got {n:?}");
+            exit(2);
+        })
+    });
+    let threads = vyges_loom::threads::pick(threads, &[]).threads;
     // --progress: every rule and every derived layer that took a second or more, and a line per 1000 rules
     let t0 = std::time::Instant::now();
     let told = args.iter().any(|a| a == "--progress");
@@ -832,7 +841,7 @@ fn deck_check(args: &[String]) {
             eprintln!("  .. {:7.1} s  rule {}: {} took {s:.1} s", t0.elapsed().as_secs_f64(), count.get(), r.name);
         }
     };
-    let (mut runs, mp) = vyges_drc::deck_eval::run_told(&stmts, &drawn, &texts, per_um, &only, &tell);
+    let (mut runs, mp) = vyges_drc::deck_eval::run_told(&stmts, &drawn, &texts, per_um, &only, threads, &tell);
     for p in mp.iter().take(10) {
         diag!("layer map: {p}");
     }
