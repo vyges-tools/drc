@@ -902,6 +902,33 @@ fn angled_overlaps(a: &[Vec<Polygon>], b: &[Vec<Polygon>]) -> Result<Vec<(usize,
 /// tile of the layer.
 type NetLayer = (Rc<Merged>, Vec<Vec<Rect>>, Vec<usize>, Vec<usize>);
 
+/// The deck's variables that are numbers: written as one, or as arithmetic on numbers and variables above it
+/// (`VARIABLE S (1/10 * 25)`). One that is anything else has no value, and a rule that uses it is not run.
+pub(crate) fn variables(stmts: &[Stmt], sy: &crate::deck::Symbols) -> HashMap<String, f64> {
+    let mut vars: HashMap<String, f64> = HashMap::new();
+    for st in stmts {
+        let Stmt::Plain { toks, .. } = st else { continue };
+        let [Tok::Word(h), Tok::Word(n), value @ ..] = &toks[..] else { continue };
+        if !h.eq_ignore_ascii_case("VARIABLE") {
+            continue;
+        }
+        let num = |i: &Item| match i {
+            Item::Num(v) => Some(*v),
+            Item::Var(n) => vars.get(n).copied(),
+            _ => None,
+        };
+        let v = match &items(value, sy)[..] {
+            [Item::Group(g)] => constant(g, &num),
+            [one] => num(one),
+            many => constant(many, &num),
+        };
+        if let Some(v) = v {
+            vars.insert(n.clone(), v);
+        }
+    }
+    vars
+}
+
 /// The value of a group holding only numbers, + - * / (products first) and FLOOR, CEIL, SQRT of such a group, to a
 /// part in 1e9.
 pub(crate) fn constant(g: &[Item], num: &dyn Fn(&Item) -> Option<f64>) -> Option<f64> {
@@ -2350,6 +2377,105 @@ impl Ctx<'_> {
             return self.expr(&[Item::Words(vec!["EXTENT".into()])]);
         }
         Ok(Value::Poly(Rc::new(Merged::from_tiles(&[]))))
+    }
+
+    /// DENSITY A [B ...] [\[expression\]] cmp n WINDOW w STEP s BACKUP INSIDE OF LAYER L BY POLYGON, the options in any order:
+    /// each polygon of L has its own windows, from its lower left, the last ones moved back to end on it. The value of a
+    /// window is the expression of the layers' areas in it (`AREA()` the window's own), or with no expression the share
+    /// of the one layer. A window whose expression divides by zero is not kept, under either comparison: decks leave
+    /// out windows that way (`/ !AREA(exempt)`). Without BY POLYGON the same, for an L of one polygon. Not run: a polygon
+    /// of L that is no rectangle, or smaller than a window.
+    fn density_by_polygon(&mut self, its: &[Item], form: &str) -> Result<Value, String> {
+        let no = |why: &str| format!("form not run: {form}{why}");
+        let cmp_at = its.iter().position(|i| matches!(i, Item::Cmp(_))).ok_or_else(|| no(""))?;
+        let (Item::Cmp(cmp), Some(lim)) = (&its[cmp_at], its.get(cmp_at + 1).and_then(|i| self.num(i))) else {
+            return Err(no(""));
+        };
+        let (names, expr) = match &its[1..cmp_at] {
+            [ls @ .., Item::Bracket(e)] => (ls, Some(e)),
+            ls => (ls, None),
+        };
+        let names: Vec<&String> = names.iter().filter_map(|i| if let Item::Layer(n) = i { Some(n) } else { None }).collect();
+        // each item before the comparison is DENSITY, a layer or the expression
+        if names.len() + usize::from(expr.is_some()) + 1 != cmp_at || (expr.is_none() && names.len() != 1) || !["<", "<=", ">", ">="].contains(&cmp.as_str()) {
+            return Err(no(""));
+        }
+        let (mut window, mut step, mut backup, mut by_polygon, mut inside) = (None, None, false, false, None);
+        let mut rest = its[cmp_at + 2..].iter();
+        while let Some(it) = rest.next() {
+            let Item::Words(w) = it else { return Err(no("")) };
+            let mut w: Vec<&str> = w.iter().map(String::as_str).collect();
+            while !w.is_empty() {
+                let used = match w[..] {
+                    ["BACKUP", ..] => {
+                        backup = true;
+                        1
+                    }
+                    ["BY", "POLYGON", ..] => {
+                        by_polygon = true;
+                        2
+                    }
+                    ["WINDOW"] => {
+                        window = rest.next().and_then(|i| self.num(i));
+                        1
+                    }
+                    ["STEP"] => {
+                        step = rest.next().and_then(|i| self.num(i));
+                        1
+                    }
+                    ["INSIDE", "OF", "LAYER"] => {
+                        inside = rest.next();
+                        3
+                    }
+                    _ => return Err(no("")),
+                };
+                w.drain(..used);
+            }
+        }
+        let (Some(window), Some(step), true, Some(inside)) = (window, step, backup, inside) else { return Err(no(" (window, step, BACKUP or boundary not read)")) };
+        let (w, st) = (self.um(window) as i32, self.um(step) as i32);
+        if w <= 0 || st <= 0 {
+            return Err(no(" with no window"));
+        }
+        let bound = self.poly(inside)?;
+        let mut kept = Vec::new();
+        let layers = names.iter().map(|n| self.poly(&Item::Layer(n.to_string()))).collect::<Result<Vec<_>, _>>()?;
+        let polygons = components(&bound);
+        if !by_polygon && polygons.len() > 1 {
+            return Err(no(" with a boundary of several polygons"));
+        }
+        for c in polygons {
+            let [t] = c[..] else { return Err(no(" with a boundary that is not a rectangle")) };
+            let b = bound.tiles[t];
+            if b.x1 - b.x0 < w || b.y1 - b.y0 < w {
+                return Err(no(" with a window larger than the boundary"));
+            }
+            let starts = |lo: i32, hi: i32| -> Vec<i32> { (lo..hi - w).step_by(st as usize).chain([hi - w]).collect() };
+            let (xs, ys) = (starts(b.x0, b.x1), starts(b.y0, b.y1));
+            let sums: Vec<AreaGrid> = layers.iter().map(|m| AreaGrid::new(m, &b, &xs, &ys, w)).collect();
+            for &x in &xs {
+                for &y in &ys {
+                    let win = Rect { x0: x, y0: y, x1: x + w, y1: y + w };
+                    let um2 = |a: i64| a as f64 / (self.per_um * self.per_um);
+                    let get = |f: &str, l: &str| match (f, names.iter().position(|n| *n == l)) {
+                        ("AREA", Some(k)) => Ok(um2(sums[k].of(&win))),
+                        ("AREA", None) if l.is_empty() => Ok(um2(area(&win))),
+                        _ => Err(format!("reading {f}({l})")),
+                    };
+                    let v = match expr {
+                        Some(e) => match ratio_expr(e, &get) {
+                            Err(why) if why == ZERO_OVER_ZERO || why == OVER_ZERO => continue,
+                            r => r.map_err(|why| no(&format!(" ({why})")))?,
+                        },
+                        None => sums[0].of(&win) as f64 / area(&win) as f64,
+                    };
+                    if compare_f((v * 1e9).round() / 1e9, cmp, lim) {
+                        kept.push(win);
+                    }
+                }
+            }
+        }
+        Ok(Value::Poly(Rc::new(Merged::from_tiles(&kept))))
     }
 
     /// A measurement between two layers one of which holds nothing: no pair of edges under any option, so nothing;
@@ -3904,6 +4030,7 @@ impl Ctx<'_> {
             // without BACKUP, GRADIENT and other options.
             // inside a layer with nothing in it (a block smaller than the window): no window to measure
             f if f.starts_with("DENSITY L ") && self.empty_boundary(its) => poly(Merged::from_tiles(&[])),
+            f if f.starts_with("DENSITY L ") && (f.contains("BY POLYGON") || (f.contains(" [..] ") && f.contains("INSIDE OF LAYER"))) => self.density_by_polygon(its, &form),
             // no window: the whole layout is one
             f if f.strip_prefix("DENSITY L [..] ").is_some_and(|r| ["< n", "<= n", "> n", ">= n"].contains(&r)) => self.density_of_all(its, &form),
             f if f.starts_with("DENSITY L ") => {
@@ -6515,6 +6642,11 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
                 *i += 1;
                 Ok(if unary(e, i, get)? == 0.0 { 1.0 } else { 0.0 })
             }
+            // 1 for a value of 0 or less: `~(AREA(b) / w - 0.5)` holds where b fills at most half of w
+            Some(Item::Sym(s)) if s == "~" => {
+                *i += 1;
+                Ok(if unary(e, i, get)? <= 0.0 { 1.0 } else { 0.0 })
+            }
             Some(Item::Sym(s)) if s == "-" => {
                 *i += 1;
                 Ok(-unary(e, i, get)?)
@@ -6535,6 +6667,11 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
             Some(Item::Words(w)) if w.len() == 1 && ["AREA", "PERIMETER", "LENGTH", "COUNT"].contains(&w[0].as_str()) => {
                 let f = w[0].clone();
                 match e.get(*i + 1) {
+                    // AREA(): of the window
+                    Some(Item::Group(g)) if g.is_empty() => {
+                        *i += 2;
+                        get(&f, "")
+                    }
                     Some(Item::Group(g)) if g.len() == 1 => {
                         let Item::Layer(l) = &g[0] else { return Err("AREA of an expression".into()) };
                         *i += 2;
@@ -6552,6 +6689,60 @@ fn ratio_expr(e: &[Item], get: &dyn Fn(&str, &str) -> Result<f64, String>) -> Re
         return Err(format!("unread {:?}", &e[i..]));
     }
     Ok(v)
+}
+
+/// The areas of a layer in the windows of one boundary: summed over the cells between all the windows' sides, so that a
+/// window is read from four sums however small the step is.
+struct AreaGrid {
+    xs: Vec<i32>,
+    ys: Vec<i32>,
+    /// Area below and left of the crossing of `xs[i]` and `ys[j]`, at `i * ys.len() + j`.
+    sums: Vec<i64>,
+}
+
+impl AreaGrid {
+    /// For the windows of side `w` starting at every pair of `starts_x` and `starts_y`, all of them inside `b`.
+    fn new(m: &Merged, b: &Rect, starts_x: &[i32], starts_y: &[i32], w: i32) -> AreaGrid {
+        let sides = |starts: &[i32]| {
+            let mut v: Vec<i32> = starts.iter().flat_map(|&s| [s, s + w]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (xs, ys) = (sides(starts_x), sides(starts_y));
+        let n = ys.len();
+        let mut sums = vec![0i64; xs.len() * n];
+        for i in m.idx.overlaps(b) {
+            let t = m.tiles[i as usize];
+            // the cell of a side: the last one starting at or before it
+            let first = |v: &[i32], at: i32| v.partition_point(|&s| s <= at).saturating_sub(1);
+            for i in first(&xs, t.x0)..xs.len() - 1 {
+                if xs[i] >= t.x1 {
+                    break;
+                }
+                let dx = (t.x1.min(xs[i + 1]) - t.x0.max(xs[i])).max(0) as i64;
+                for j in first(&ys, t.y0)..n - 1 {
+                    if ys[j] >= t.y1 {
+                        break;
+                    }
+                    sums[(i + 1) * n + j + 1] += dx * (t.y1.min(ys[j + 1]) - t.y0.max(ys[j])).max(0) as i64;
+                }
+            }
+        }
+        for i in 1..xs.len() {
+            for j in 1..n {
+                sums[i * n + j] += sums[(i - 1) * n + j] + sums[i * n + j - 1] - sums[(i - 1) * n + j - 1];
+            }
+        }
+        AreaGrid { xs, ys, sums }
+    }
+
+    fn of(&self, win: &Rect) -> i64 {
+        let at = |v: &[i32], s: i32| v.binary_search(&s).expect("a window's side is a side of the grid");
+        let (i0, i1, j0, j1) = (at(&self.xs, win.x0), at(&self.xs, win.x1), at(&self.ys, win.y0), at(&self.ys, win.y1));
+        let s = |i: usize, j: usize| self.sums[i * self.ys.len() + j];
+        s(i1, j1) - s(i0, j1) - s(i1, j0) + s(i0, j0)
+    }
 }
 
 /// The polygons of `m` for which `keep` holds (given the polygon's tiles).
@@ -7341,16 +7532,7 @@ fn drive(stmts: &[Stmt], drawn: &Drawn, texts: &Texts, per_um: f64, only: &[Stri
     let (map, mut problems) = layer_map(stmts);
     problems.extend(unexpanded);
     let defs = definitions(stmts);
-    let mut vars = HashMap::new();
-    for st in stmts {
-        if let Stmt::Plain { toks, .. } = st {
-            if let (Some(Tok::Word(h)), Some(Tok::Word(n)), Some(Tok::Num(v))) = (toks.first(), toks.get(1), toks.get(2)) {
-                if h.eq_ignore_ascii_case("VARIABLE") && toks.len() == 3 {
-                    vars.insert(n.clone(), *v);
-                }
-            }
-        }
-    }
+    let vars = variables(stmts, &sy);
     let (connects, def_conn, at) = connectivity(stmts);
     // soft connections matter to devices only (the body of a transistor is a well, tied through them)
     let soft: Vec<(String, String, Option<String>)> = stmts
@@ -9940,6 +10122,87 @@ mod tests {
         let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
         // R3: x starts 0.25 and 0.5 fail, merged per row into one region; R6: windows at 0.5 hold none of L
         assert_eq!(c, [Some(1), Some(0), Some(1), Some(1), None, Some(1)], "{r:?}");
+    }
+
+    /// Rule: with BY POLYGON each polygon of the boundary layer has its own windows. Two boxes of 1 x 1 on B; L fills the
+    /// left 0.3 of the first and nothing of the second, X lies on the second's top right corner.
+    #[test]
+    fn density_by_polygon() {
+        let win = "WINDOW 0.5 STEP 0.25 BACKUP INSIDE OF LAYER B BY POLYGON";
+        let deck = format!(
+            "LAYER L 1\nLAYER B 2\nLAYER X 3\nLAYER N 4\n\
+             R0 {{ DENSITY L > 0.59 {win} }}\nR1 {{ DENSITY L > 0.6 {win} }}\nR2 {{ DENSITY L < 0.05 {win} }}\n\
+             R3 {{ DENSITY L > 59/100.0 WINDOW 0.5 STEP 0.5/2.0 INSIDE OF LAYER (B WITH WIDTH >= 0.5) BY POLYGON BACKUP }}\n\
+             R4 {{ DENSITY L B X [(AREA(L) / (!AREA(X) * AREA(B))) + ~((AREA(B) / 0.25) - 0.5)] < 0.05 {win} }}\n\
+             R5 {{ DENSITY L B X [(AREA(L) * ~(0.5 - (AREA(B) / 0.25))) / (!AREA(X) * AREA(B))] > 0.59 {win} }}\n\
+             R6 {{ DENSITY L X [AREA(L) * ~~(AREA()-AREA(X)) / AREA()] > 0.59 {win} }}\n\
+             R7 {{ DENSITY L > 0.5 WINDOW 0.5 STEP 0.25 BACKUP INSIDE OF LAYER N BY POLYGON }}\n\
+             R8 {{ DENSITY L > 0.5 WINDOW 2 STEP 1 BACKUP INSIDE OF LAYER B BY POLYGON }}\n\
+             R9 {{ DENSITY L >= 0 WINDOW 0.5 GRADIENT > 0.4 ABSOLUTE BACKUP INSIDE OF LAYER B BY POLYGON }}\n\
+             VARIABLE S (1/10 * 2.5)\nR10 {{ DENSITY L > 0.59 WINDOW 0.5 STEP S BACKUP INSIDE OF LAYER B BY POLYGON }}\n\
+             R11 {{ DENSITY L B [AREA(L)/AREA(B)] > 0.59 WINDOW 0.5 STEP S BACKUP INSIDE OF LAYER B }}\n\
+             R12 {{ DENSITY L B [AREA(L)/AREA(B)] > 0.59 WINDOW 0.5 STEP S BACKUP INSIDE OF LAYER (B INTERACT L) }}\n"
+        );
+        let shapes = vec![
+            ((2, 0), rect(0, 0, 1000, 1000)),
+            ((2, 0), rect(3000, 0, 4000, 1000)),
+            ((1, 0), rect(0, 0, 300, 1000)),
+            ((3, 0), rect(3900, 900, 4000, 1000)),
+            ((4, 0), vec![(0, 0), (1000, 0), (1000, 500), (500, 500), (500, 1000), (0, 1000)]),
+        ];
+        let r = go(&deck, &shapes);
+        let c: Vec<Option<usize>> = r.iter().map(|x| if x.1.is_none() { Some(x.2) } else { None }).collect();
+        // R0: the windows at x = 0 hold 0.6. R2: those at 0.5 hold none, and all of the second box. R4: the same, the
+        // second box less the one window with X, still one piece each
+        assert_eq!(c, [Some(1), Some(0), Some(2), Some(1), Some(2), Some(1), Some(1), None, None, None, Some(1), None, Some(1)], "{r:?}");
+        // the window with X is left out, so the second box is not whole: less than its corner
+        let l = [rect(0, 0, 500, 500)];
+        let x = [rect(400, 400, 500, 500)];
+        let rule = "DENSITY A B [AREA(A) / !AREA(B)] cmp WINDOW 0.5 STEP 0.5 BACKUP INSIDE OF LAYER A BY POLYGON";
+        for cmp in ["< 0.5", "> 0.1"] {
+            assert_eq!(one(&rule.replace("cmp", cmp), &l, &x), Ok(0), "{cmp}: a window with B is under no limit");
+        }
+        assert_eq!(one(&rule.replace("cmp", "> 0.1"), &l, &[]), Ok(1));
+    }
+
+    /// Rule: a variable may be arithmetic on numbers and on variables above it; one that is not has no value.
+    #[test]
+    fn variables_are_numbers_or_arithmetic() {
+        let dir = std::env::temp_dir().join(format!("vyges-deck-variables-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d.cal"), "VARIABLE A 0.5\nVARIABLE B (1/10 * 25)\nVARIABLE C (A * B)\nVARIABLE D (A * NONE_SUCH)\nVARIABLE E \"text\"\n").unwrap();
+        let (stmts, _, _) = crate::deck::read_deck(&dir.join("d.cal"), &HashMap::new()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let v = variables(&stmts, &crate::deck::symbols(&stmts));
+        assert_eq!(["A", "B", "C", "D", "E"].map(|n| v.get(n).copied()), [Some(0.5), Some(2.5), Some(1.25), None, None]);
+    }
+
+    /// Rule: a window's area is the same from the summed grid as from the shapes one by one, on steps that do not
+    /// divide the boundary.
+    #[test]
+    fn area_grid_is_the_sum_over_the_shapes() {
+        let mut at = 7u32;
+        let mut next = |n: u32| {
+            at = at.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((at >> 16) % n) as i32
+        };
+        let tiles: Vec<Rect> = (0..200)
+            .map(|_| {
+                let (x, y) = (next(1100) - 50, next(900) - 50);
+                Rect { x0: x, y0: y, x1: x + 1 + next(90), y1: y + 1 + next(400) }
+            })
+            .collect();
+        let m = Merged::from_tiles(&tiles);
+        let b = Rect { x0: 0, y0: 0, x1: 1000, y1: 777 };
+        let (xs, ys) = ([0, 130, 260, 390, 520, 650, 700], [0, 130, 260, 390, 477]);
+        let g = AreaGrid::new(&m, &b, &xs, &ys, 300);
+        for x in xs {
+            for y in ys {
+                let win = Rect { x0: x, y0: y, x1: x + 300, y1: y + 300 };
+                let cut = |t: &Rect| (t.x1.min(win.x1) - t.x0.max(win.x0)).max(0) as i64 * (t.y1.min(win.y1) - t.y0.max(win.y0)).max(0) as i64;
+                assert_eq!(g.of(&win), m.tiles.iter().map(cut).sum::<i64>(), "{win:?}");
+            }
+        }
     }
 
     /// Rule (as on orthogonal shapes): DENSITY on a layer with angled shapes takes L's exact area in each window.

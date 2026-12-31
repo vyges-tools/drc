@@ -1757,15 +1757,12 @@ pub fn emit(stmts: &[Stmt], prefixes: &[String]) -> Emitted {
     let sy = crate::deck::symbols(&stmts);
     let (map, _) = layer_map(&stmts);
     let defs = definitions(&stmts);
-    let mut vars = HashMap::new();
+    let vars = crate::deck_eval::variables(&stmts, &sy);
     let mut per_um = 1000.0;
     let mut precision = false;
     for st in &stmts {
         if let Stmt::Plain { toks, .. } = st {
             match &toks[..] {
-                [Tok::Word(h), Tok::Word(n), Tok::Num(v)] if h.eq_ignore_ascii_case("VARIABLE") => {
-                    vars.insert(n.clone(), *v);
-                }
                 [Tok::Word(h), Tok::Num(v)] if h.eq_ignore_ascii_case("PRECISION") => {
                     per_um = *v;
                     precision = true;
