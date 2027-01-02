@@ -2291,6 +2291,43 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// The polygon layer an operand's edges outline: the operand itself, or, for an edge layer, the polygon layer
+    /// its definition picks them from (`E = ANGLE A == 90`, `E = A COINCIDENT EDGE B`: A, through as many such
+    /// steps as it takes). None: another kind of edge layer, whose edges may come from several layers.
+    fn outlined(&mut self, it: &Item) -> Result<Option<Arc<Merged>>, String> {
+        let (locals, groups) = (self.locals.clone(), self.group_memo.clone());
+        let found = self.outline_source(it);
+        self.locals = locals;
+        self.group_memo = groups;
+        found
+    }
+
+    /// [`Self::outlined`], which puts the rule's local names back: past a deck-level definition they are not seen.
+    fn outline_source(&mut self, it: &Item) -> Result<Option<Arc<Merged>>, String> {
+        let mut it = it.clone();
+        for _ in 0..16 {
+            if let Some(m) = self.cover(&it)? {
+                return Ok(Some(m));
+            }
+            let (its, deck_level) = match &it {
+                Item::Bracket(g) | Item::Group(g) => (g.clone(), false),
+                Item::Layer(n) => match (self.locals.get(n), self.defs.get(n)) {
+                    (Some(t), _) => (items(t, self.sy), false),
+                    (None, Some(t)) => (items(t, self.sy), true),
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            };
+            let Some(from) = picked_from(&its) else { return Ok(None) };
+            if deck_level {
+                self.locals.clear();
+                self.group_memo.clear();
+            }
+            it = from.clone();
+        }
+        Ok(None)
+    }
+
     /// A projection limit option, in units: `PROJ >= p` is p; `PROJ > p` is p and one unit more, the projection
     /// being a whole number of units (the reference flow's checker rounds it so). `PROJ > 0`: the edges project
     /// onto each other by a unit at least. None: not a projection option. A limit that keeps every pair or none
@@ -2465,8 +2502,10 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut pairs = opposite_pairs(&ea, eb.as_deref().map(|v| &v[..]), internal, &range);
-        if let (true, None, Some(m)) = (internal, &eb, self.cover(first)?) {
-            within_one_polygon(&mut pairs, &ea, &m);
+        if internal && eb.is_none() {
+            if let Some(m) = self.outlined(first)? {
+                within_one_polygon(&mut pairs, &ea, &m);
+            }
         }
         if bracketed && region {
             return Err(format!("form not run: {head} REGION with an operand in brackets"));
@@ -4927,8 +4966,10 @@ impl<'a> Ctx<'a> {
             Some(b) if near => near_parts(b, &a, &range).into_iter().map(|p| Pair { a: p.b, b: p.a, ..p }).collect(),
             b => opposite_pairs(&a, b, kind == "INT", &range),
         };
-        if let ("INT", None, Some(m)) = (kind, &b, &covers[0]) {
-            within_one_polygon(&mut pairs, &a, m);
+        if let ("INT", None) = (kind, &b) {
+            if let Some(m) = self.outlined(ops[0])? {
+                within_one_polygon(&mut pairs, &a, &m);
+            }
         }
         if let Some(same) = conn {
             let nets = self.nets()?;
@@ -5812,6 +5853,24 @@ fn opposite_pairs(ea: &[Edge], eb: Option<&[Edge]>, internal: bool, r: &Range) -
         }
     }
     out
+}
+
+/// The operand an edge selection picks its edges from: L of `[NOT] ANGLE|LENGTH L ...`, `L [NOT] ANGLE|LENGTH ...`
+/// and `L [NOT] COINCIDENT|TOUCH|INSIDE|OUTSIDE [...] EDGE ...`, or of L alone. Each keeps edges of L or parts of them.
+fn picked_from(its: &[Item]) -> Option<&Item> {
+    let operand = |x: &Item| matches!(x, Item::Layer(_) | Item::Group(_));
+    let bare = |w: &[String]| w.iter().map(String::as_str).filter(|x| *x != "NOT").map(str::to_string).collect::<Vec<_>>();
+    let by_value = |w: &[String]| matches!(bare(w).iter().map(String::as_str).collect::<Vec<_>>()[..], ["ANGLE" | "LENGTH"]);
+    let by_place = |w: &[String]| {
+        let w = bare(w);
+        w.last().is_some_and(|x| x == "EDGE") && matches!(w[0].as_str(), "COIN" | "TOUCH" | "INSIDE" | "OUTSIDE")
+    };
+    match its {
+        [l] if operand(l) => Some(l),
+        [Item::Words(w), l, ..] if by_value(w) && operand(l) => Some(l),
+        [l, Item::Words(w), ..] if (by_value(w) || by_place(w)) && operand(l) => Some(l),
+        _ => None,
+    }
 }
 
 /// INT of one polygon layer measures a width: of the pairs over its edges `e`, those whose two edges bound one polygon.
@@ -10816,6 +10875,23 @@ mod tests {
         let c: Vec<(Option<String>, usize)> = go(deck, &shapes).into_iter().map(|x| (x.1, x.2)).collect();
         assert_eq!(c[..5], [(None, 0), (None, 0), (None, 2), (None, 0), (None, 2)], "{c:?}");
         assert!(c[5].0.is_none() && c[5].1 > 0, "{c:?}");
+    }
+
+    /// Rule: the same when the layer holds edges picked from a polygon layer. Bars 20 wide, 80 from one to the next: the far
+    /// sides of two neighbours are 100 apart, and a rule for widths of 90 to 110 finds the one bar of 100 and no pair of narrow ones, by
+    /// whichever steps the edges were picked. Edges of two layers joined say of no one layer where a shape is: as before.
+    #[test]
+    fn int_of_picked_edges_measures_one_polygon() {
+        let deck = "LAYER A 1\nE = ANGLE A == 90\nF = E NOT COINCIDENT EDGE Z\nLAYER Z 3\nR1 { INT E >= 0.09 < 0.11 OPPOSITE }\n\
+                    R2 { INT [E] >= 0.09 < 0.11 OPPOSITE }\nR3 { INT F >= 0.09 < 0.11 OPPOSITE }\n\
+                    R4 { G = LENGTH A > 0.5\n INT G >= 0.09 < 0.11 OPPOSITE }\nR5 { INT (ANGLE A == 90) >= 0.09 < 0.11 ABUT < 90 OPPOSITE }\n\
+                    R6 { A = ANGLE Z == 90\n INT E >= 0.09 < 0.11 OPPOSITE }\nR7 { INT E < 0.021 OPPOSITE }\n";
+        let mut shapes: Vec<_> = (0..4).map(|k| ((1, 0), rect(80 * k, 0, 80 * k + 20, 1000))).collect();
+        shapes.push(((1, 0), rect(1000, 0, 1100, 1000)));
+        let c: Vec<(Option<String>, usize)> = go(deck, &shapes).into_iter().map(|x| (x.1, x.2)).collect();
+        let one = (None, 1);
+        // R2 gives the two edges of the bar
+        assert_eq!(c, [one.clone(), (None, 2), one.clone(), one.clone(), one.clone(), one, (None, 4)], "{c:?}");
     }
 
     /// Rule (as on orthogonal shapes): HOLES on angled polygons gives each hole filled, kept by its exact area. A
